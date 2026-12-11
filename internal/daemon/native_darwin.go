@@ -3,14 +3,18 @@
 package daemon
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"my-home-ip/internal/model"
 )
 
 const macLaunchAgentLabel = "local.myhomeip.app"
@@ -120,9 +124,47 @@ func (s *Server) handlePickApp(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	var reqBody struct {
+		Title string `json:"title"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&reqBody)
+	dlgTitle := strings.TrimSpace(reqBody.Title)
+	if dlgTitle == "" {
+		dlgTitle = "选择应用程序或可执行文件"
+	}
+	dlgTitle = strings.ReplaceAll(strings.ReplaceAll(dlgTitle, `\`, `\\`), `"`, `\"`)
+	script := fmt.Sprintf(`POSIX path of (choose file with prompt "%s" default location (POSIX file "/Applications"))`, dlgTitle)
+
+	uid, _ := s.store.Owner()
+	var cmd *exec.Cmd
+	if os.Geteuid() == 0 && uid > 0 {
+		cmd = exec.CommandContext(r.Context(), "/bin/launchctl", "asuser", strconv.Itoa(uid), "/usr/bin/osascript", "-e", script)
+	} else {
+		cmd = exec.CommandContext(r.Context(), "/usr/bin/osascript", "-e", script)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.ToLower(string(out))
+		if strings.Contains(msg, "-128") || strings.Contains(msg, "cancel") {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "cancelled": true})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "unsupported": true})
+		return
+	}
+	selected := strings.TrimRight(strings.TrimSpace(string(out)), "/")
+	if selected == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "cancelled": true})
+		return
+	}
+	name := model.CrossPlatformAppName(selected)
+	if name == "" {
+		name = filepath.Base(selected)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          false,
-		"unsupported": true,
+		"ok":   true,
+		"name": name,
+		"path": selected,
 	})
 }
 

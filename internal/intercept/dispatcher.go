@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"sort"
@@ -60,6 +61,8 @@ type Dispatcher struct {
 	customRules        []model.ClashCustomRule
 	cnDomains          []string
 	bypassDomains      []string
+	bypassApps         []model.SeriesApp
+	physNIC            string
 	proxies            map[string]model.ResidentialProxy
 	upstreamHTTPPort   int
 	upstreamSOCKSPort  int
@@ -153,6 +156,18 @@ func (d *Dispatcher) SetBypassDomains(bypassDomains []string) {
 	d.bypassDomains = append([]string(nil), bypassDomains...)
 }
 
+func (d *Dispatcher) SetBypassApps(apps []model.SeriesApp) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.bypassApps = model.NormalizeBypassApps(apps)
+}
+
+func (d *Dispatcher) SetPhysicalInterface(nic string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.physNIC = strings.TrimSpace(nic)
+}
+
 func (d *Dispatcher) UpdateRouting(appRules []model.AppRule, domainGroups []model.DomainRuleGroup, proxies []model.ResidentialProxy, upstreamHTTPPort, upstreamSOCKSPort int, useLoopback2 bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -241,6 +256,8 @@ func (d *Dispatcher) handleConn(client net.Conn) {
 	customRules := d.customRules
 	cnDomains := d.cnDomains
 	bypassDomains := d.bypassDomains
+	bypassApps := d.bypassApps
+	physNIC := d.physNIC
 	proxies := d.proxies
 	httpPort := d.upstreamHTTPPort
 	socksPort := d.upstreamSOCKSPort
@@ -250,6 +267,17 @@ func (d *Dispatcher) handleConn(client net.Conn) {
 	var clientReader io.Reader = client
 	var passthroughHost string
 	var cachedProc *procmap.ProcessInfo
+
+	// 0. Highest-Priority Forced-Direct Apps & Processes (bypass Residential Series, Clash Global/Rule, and TUN)
+	if len(bypassApps) > 0 {
+		pinfo := procmap.LookupClientProcess(clientPort)
+		if matched, bypassEntry := procmap.MatchesBypassApps(pinfo, bypassApps); matched {
+			d.handleForcedDirectBypass(client, pinfo, bypassEntry, physNIC)
+			return
+		}
+		cachedProc = &pinfo
+	}
+
 	targetPort := httpPort
 	if targetPort <= 0 {
 		targetPort = socksPort
@@ -462,6 +490,207 @@ func (d *Dispatcher) ClosePassthroughConnections() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+}
+
+func (d *Dispatcher) handleForcedDirectBypass(client net.Conn, pinfo procmap.ProcessInfo, entry model.SeriesApp, physNIC string) {
+	br := bufio.NewReaderSize(client, 8192)
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	first, err := br.Peek(1)
+	if err != nil || len(first) == 0 {
+		return
+	}
+
+	dispName := strings.TrimSpace(pinfo.ProcessName)
+	if dispName == "" {
+		dispName = strings.TrimSpace(entry.AppName)
+	}
+	iconPath := strings.TrimSpace(pinfo.AppBundlePath)
+	if iconPath == "" && !model.IsBareProcessName(entry.AppPath) {
+		iconPath = strings.TrimSpace(entry.AppPath)
+	}
+	exitLabel := "直连"
+	if physNIC != "" {
+		exitLabel = "直连 (" + physNIC + ")"
+	}
+
+	if first[0] == 0x05 {
+		d.handleForcedDirectSOCKS5(client, br, pinfo.PID, dispName, iconPath, exitLabel)
+		return
+	}
+
+	req, err := http.ReadRequest(br)
+	_ = client.SetReadDeadline(time.Time{})
+	if err != nil {
+		return
+	}
+
+	if strings.EqualFold(req.Method, http.MethodConnect) {
+		authority := strings.TrimSpace(req.Host)
+		if authority == "" {
+			authority = strings.TrimSpace(req.URL.Host)
+		}
+		if authority == "" {
+			return
+		}
+		targetAddr := authority
+		if _, _, sErr := net.SplitHostPort(targetAddr); sErr != nil {
+			targetAddr = net.JoinHostPort(strings.Trim(targetAddr, "[]"), "443")
+		}
+		hostLabel := stripPortFromHost(authority)
+		if hostLabel == "" {
+			hostLabel = targetAddr
+		}
+		upstream, dErr := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+		if dErr != nil {
+			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+			return
+		}
+		d.RecordGeneralHit("direct", "强制直连", dispName, iconPath, hostLabel, exitLabel, pinfo.PID)
+		d.trackPassthrough(client, upstream, true)
+		defer func() {
+			d.trackPassthrough(client, upstream, false)
+			_ = upstream.Close()
+		}()
+		if _, wErr := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); wErr != nil {
+			return
+		}
+		pipeBidirectional(client, upstream, br)
+		return
+	}
+
+	// Standard HTTP proxy request (e.g. GET http://example.com/path HTTP/1.1)
+	authority := strings.TrimSpace(req.URL.Host)
+	if authority == "" {
+		authority = strings.TrimSpace(req.Host)
+	}
+	if authority == "" {
+		return
+	}
+	defaultPort := "80"
+	if strings.EqualFold(req.URL.Scheme, "https") {
+		defaultPort = "443"
+	}
+	targetAddr := authority
+	if _, _, sErr := net.SplitHostPort(targetAddr); sErr != nil {
+		targetAddr = net.JoinHostPort(strings.Trim(targetAddr, "[]"), defaultPort)
+	}
+	hostLabel := stripPortFromHost(authority)
+	if hostLabel == "" {
+		hostLabel = targetAddr
+	}
+	upstream, dErr := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	if dErr != nil {
+		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+		return
+	}
+	d.RecordGeneralHit("direct", "强制直连", dispName, iconPath, hostLabel, exitLabel, pinfo.PID)
+	d.trackPassthrough(client, upstream, true)
+	defer func() {
+		d.trackPassthrough(client, upstream, false)
+		_ = upstream.Close()
+	}()
+	req.RequestURI = ""
+	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
+	if wErr := req.Write(upstream); wErr != nil {
+		return
+	}
+	pipeBidirectional(client, upstream, br)
+}
+
+func (d *Dispatcher) handleForcedDirectSOCKS5(
+	client net.Conn,
+	br *bufio.Reader,
+	pid int,
+	dispName, iconPath, exitLabel string,
+) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil || hdr[0] != 0x05 || hdr[1] == 0 {
+		return
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(br, methods); err != nil {
+		return
+	}
+	supportsNoAuth := false
+	for _, m := range methods {
+		if m == 0x00 {
+			supportsNoAuth = true
+			break
+		}
+	}
+	if !supportsNoAuth {
+		_, _ = client.Write([]byte{0x05, 0xFF})
+		return
+	}
+	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+
+	var reqHdr [4]byte
+	if _, err := io.ReadFull(br, reqHdr[:]); err != nil {
+		return
+	}
+	var host string
+	switch reqHdr[3] {
+	case 0x01:
+		var ip4 [4]byte
+		if _, err := io.ReadFull(br, ip4[:]); err != nil {
+			return
+		}
+		host = net.IP(ip4[:]).String()
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(br, l[:]); err != nil {
+			return
+		}
+		dom := make([]byte, l[0])
+		if _, err := io.ReadFull(br, dom); err != nil {
+			return
+		}
+		host = string(dom)
+	case 0x04:
+		var ip6 [16]byte
+		if _, err := io.ReadFull(br, ip6[:]); err != nil {
+			return
+		}
+		host = net.IP(ip6[:]).String()
+	default:
+		_, _ = client.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	var pBytes [2]byte
+	if _, err := io.ReadFull(br, pBytes[:]); err != nil {
+		return
+	}
+	_ = client.SetReadDeadline(time.Time{})
+
+	if reqHdr[1] != 0x01 {
+		_, _ = client.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	dstPort := int(pBytes[0])<<8 | int(pBytes[1])
+	targetAddr := net.JoinHostPort(host, strconv.Itoa(dstPort))
+	upstream, dErr := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+	if dErr != nil {
+		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	if _, wErr := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); wErr != nil {
+		_ = upstream.Close()
+		return
+	}
+	hostLabel := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if hostLabel == "" {
+		hostLabel = targetAddr
+	}
+	d.RecordGeneralHit("direct", "强制直连", dispName, iconPath, hostLabel, exitLabel, pid)
+	d.trackPassthrough(client, upstream, true)
+	defer func() {
+		d.trackPassthrough(client, upstream, false)
+		_ = upstream.Close()
+	}()
+	pipeBidirectional(client, upstream, br)
 }
 
 func isSafeCNOrPrivateHost(host string, bypassDomains []string, domainGroups []model.DomainRuleGroup, customRules []model.ClashCustomRule, cnDomains []string) bool {

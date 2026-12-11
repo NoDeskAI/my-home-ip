@@ -931,6 +931,81 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 		})
 	}
 
+	// Parse custom TUN interface & subnet early so Priority-0 forced-direct rules can also answer
+	// DNS packets addressed to the synthetic TUN peer IP (e.g. 198.51.100.2:53) via dns-direct.
+	tunSpec := strings.TrimSpace(customTUNName)
+	tunIfName := tunSpec
+	tunSubnet := "198.51.100.1/30"
+	if idx := strings.IndexByte(tunSpec, '|'); idx >= 0 {
+		tunIfName = strings.TrimSpace(tunSpec[:idx])
+		if sub := strings.TrimSpace(tunSpec[idx+1:]); sub != "" {
+			tunSubnet = sub
+		}
+	}
+	if tunIfName == "" {
+		tunIfName = "utun99"
+		if runtime.GOOS == "windows" {
+			tunIfName = "MyHomeIP"
+		}
+	}
+
+	// Priority 0: User-configured Forced-Direct Apps & Processes (cfg.BypassApps).
+	// Placed AHEAD of Residential Series pinned apps, Series domain rules, TUN sniff/QUIC rules,
+	// Clash Global mode, and Clash Rule mode so matched apps/games bypass all proxies across TCP/UDP/DNS.
+	userBypassProcNames, userBypassPathRegexes := compileUserBypassProcessMatchers(cfg.BypassApps)
+	if len(userBypassProcNames) > 0 || len(userBypassPathRegexes) > 0 {
+		var topDNS []map[string]any
+		if len(userBypassProcNames) > 0 {
+			topDNS = append(topDNS, map[string]any{
+				"process_name": userBypassProcNames,
+				"server":       "dns-direct",
+			})
+		}
+		if len(userBypassPathRegexes) > 0 {
+			topDNS = append(topDNS, map[string]any{
+				"process_path_regex": userBypassPathRegexes,
+				"server":             "dns-direct",
+			})
+		}
+		dnsRules = append(topDNS, dnsRules...)
+
+		// If the OS sends a DNS query from the forced-direct app to the synthetic TUN peer IP (198.51.100.2:53),
+		// hijack ONLY that synthetic TUN subnet on port 53 so sing-box resolves it via topDNS -> dns-direct (223.5.5.5)
+		// instead of forwarding an unroutable 198.51.100.2 packet onto the physical router. Direct DNS queries to
+		// real DNS servers (e.g. 223.5.5.5:53, 114.114.114.114:53, 8.8.8.8:53) fall right through to direct-nic.
+		if allowTUN && cfg.TunEnabled {
+			if len(userBypassProcNames) > 0 {
+				routeRules = append(routeRules, map[string]any{
+					"process_name": userBypassProcNames,
+					"ip_cidr":      []string{tunSubnet},
+					"port":         []int{53},
+					"action":       "hijack-dns",
+				})
+			}
+			if len(userBypassPathRegexes) > 0 {
+				routeRules = append(routeRules, map[string]any{
+					"process_path_regex": userBypassPathRegexes,
+					"ip_cidr":            []string{tunSubnet},
+					"port":               []int{53},
+					"action":             "hijack-dns",
+				})
+			}
+		}
+
+		if len(userBypassProcNames) > 0 {
+			routeRules = append(routeRules, map[string]any{
+				"process_name": userBypassProcNames,
+				"outbound":     "direct-nic",
+			})
+		}
+		if len(userBypassPathRegexes) > 0 {
+			routeRules = append(routeRules, map[string]any{
+				"process_path_regex": userBypassPathRegexes,
+				"outbound":           "direct-nic",
+			})
+		}
+	}
+
 	// 3. Evaluate Residential Series ONLY when master residential switch (cfg.Enabled) is ON
 	var effApps []model.AppRule
 	var domGroups []model.DomainRuleGroup
@@ -1324,21 +1399,31 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 	}
 
 	if wantTUN {
-		tunSpec := strings.TrimSpace(customTUNName)
-		tunIfName := tunSpec
-		tunSubnet := "198.51.100.1/30"
-		if idx := strings.IndexByte(tunSpec, '|'); idx >= 0 {
-			tunIfName = strings.TrimSpace(tunSpec[:idx])
-			if sub := strings.TrimSpace(tunSpec[idx+1:]); sub != "" {
-				tunSubnet = sub
-			}
-		}
-		if tunIfName == "" {
-			tunIfName = "utun99"
-			if runtime.GOOS == "windows" {
-				tunIfName = "MyHomeIP"
-			}
-		}
+		// Prevent myhomeipd's own direct outbound sockets (such as Dispatcher's forced-direct bypass dials)
+		// from looping back into tun-myhomeip, without affecting Dispatcher -> in-clash loopback traffic.
+		daemonTUNNames := []string{"myhomeipd", "myhomeipd.exe"}
+		routeRules = append([]map[string]any{
+			{
+				"inbound":      []string{"tun-myhomeip"},
+				"process_name": daemonTUNNames,
+				"ip_cidr":      []string{tunSubnet},
+				"port":         []int{53},
+				"action":       "hijack-dns",
+			},
+			{
+				"inbound":      []string{"tun-myhomeip"},
+				"process_name": daemonTUNNames,
+				"outbound":     "direct-nic",
+			},
+		}, routeRules...)
+		dnsRules = append([]map[string]any{
+			{
+				"inbound":      []string{"tun-myhomeip"},
+				"process_name": daemonTUNNames,
+				"server":       "dns-direct",
+			},
+		}, dnsRules...)
+
 		inbounds = append([]map[string]any{
 			{
 				"type":                  "tun",
@@ -1754,6 +1839,71 @@ func addDomainMatchers(m map[string]any, grp model.DomainRuleGroup) {
 	if len(grp.Keyword) > 0 {
 		m["domain_keyword"] = grp.Keyword
 	}
+}
+
+func compileUserBypassProcessMatchers(apps []model.SeriesApp) (procNames []string, pathRegexes []string) {
+	if len(apps) == 0 {
+		return nil, nil
+	}
+	seenName := map[string]bool{}
+	seenRegex := map[string]bool{}
+	addName := func(n string) {
+		n = strings.TrimSpace(n)
+		if n == "" || seenName[n] {
+			return
+		}
+		seenName[n] = true
+		procNames = append(procNames, n)
+	}
+	addRegex := func(rx string) {
+		rx = strings.TrimSpace(rx)
+		if rx == "" || seenRegex[rx] {
+			return
+		}
+		seenRegex[rx] = true
+		pathRegexes = append(pathRegexes, rx)
+	}
+
+	for _, item := range model.NormalizeBypassApps(apps) {
+		p := strings.TrimSpace(item.AppPath)
+		if p == "" {
+			continue
+		}
+		if model.IsBareProcessName(p) {
+			stem := p
+			if runtime.GOOS == "windows" {
+				lower := strings.ToLower(p)
+				if strings.HasSuffix(lower, ".exe") && len(p) > 4 {
+					addName(p)
+					if lower != p {
+						addName(lower)
+					}
+					stem = p[:len(p)-4]
+				} else {
+					addName(p + ".exe")
+					addName(p)
+				}
+			} else {
+				if strings.HasSuffix(strings.ToLower(stem), ".exe") && len(stem) > 4 {
+					addName(stem)
+					stem = stem[:len(stem)-4]
+				}
+				addName(stem)
+			}
+			// Emit a case-insensitive basename regex across all platforms so bare process names match regardless of casing.
+			if stem != "" {
+				addRegex(`(?i)(^|[/\\])` + regexp.QuoteMeta(stem) + `(\.exe)?$`)
+			}
+			continue
+		}
+		addRegex(appPathRegex(p))
+		if !strings.Contains(p, `\`) && !(len(p) >= 2 && p[1] == ':') {
+			if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" && resolved != p {
+				addRegex(appPathRegex(resolved))
+			}
+		}
+	}
+	return procNames, pathRegexes
 }
 
 func appPathRegex(appPath string) string {

@@ -1,6 +1,7 @@
 package internal_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -19,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4557,5 +4559,374 @@ func TestRuleModeGeositeGeoipResolveAndTUNGamingDirectPath(t *testing.T) {
 		if len(afterTargets) != beforeCnt {
 			t.Fatalf("expected ZERO proxy hits for Douyin & domestic game targets, but proxy received new targets: %+v", afterTargets[beforeCnt:])
 		}
+	}
+}
+
+func TestForcedDirectBypassAppsOverridesGlobalSeriesTUNAndDispatcher(t *testing.T) {
+	// 1. Normalization & Cross-Platform Process Matching (macOS .app helpers, Windows install dir child exes, bare process names)
+	normalized := model.NormalizeBypassApps([]model.SeriesApp{
+		{AppName: "", AppPath: `"/Applications/DemoGame.app/Contents/Frameworks/DemoGame Helper.app/Contents/MacOS/DemoGame Helper"`},
+		{AppName: "Duplicate Bundle", AppPath: `/Applications/DemoGame.app`},
+		{AppName: "", AppPath: `D:\SteamLibrary\steamapps\common\CS2\game\bin\win64\cs2.exe`},
+		{AppName: "Dup Win", AppPath: `d:/steamlibrary/steamapps/common/cs2/game/bin/win64/CS2.EXE`},
+		{AppName: "", AppPath: `VALORANT.exe`},
+		{AppName: "Dup Bare", AppPath: `valorant`},
+	})
+	if len(normalized) != 3 {
+		t.Fatalf("expected 3 normalized deduplicated bypass apps, got %d: %+v", len(normalized), normalized)
+	}
+	if normalized[0].AppPath != "/Applications/DemoGame.app" || normalized[0].AppName != "DemoGame" {
+		t.Fatalf("expected macOS inner helper collapsed to outer .app bundle, got %+v", normalized[0])
+	}
+	if normalized[1].AppName != "cs2" || !strings.HasSuffix(strings.ToLower(normalized[1].AppPath), `\cs2.exe`) {
+		t.Fatalf("unexpected Windows .exe normalization: %+v", normalized[1])
+	}
+	if normalized[2].AppName != "VALORANT" || normalized[2].AppPath != "VALORANT.exe" {
+		t.Fatalf("unexpected bare process normalization: %+v", normalized[2])
+	}
+
+	// Verify procmap.MatchesBypassApps across macOS helpers, Windows sibling/child executables, and bare names
+	if ok, _ := procmap.MatchesBypassApps(procmap.ProcessInfo{
+		PID:           1001,
+		ProcessName:   "DemoGame Helper",
+		AppBundlePath: "/Applications/DemoGame.app",
+		ExecPath:      "/Applications/DemoGame.app/Contents/MacOS/DemoGame Helper",
+	}, normalized); !ok {
+		t.Fatal("expected macOS inner helper binary to match /Applications/DemoGame.app")
+	}
+	if ok, _ := procmap.MatchesBypassApps(procmap.ProcessInfo{
+		PID:         1002,
+		ProcessName: "cs2_launcher",
+		ExecPath:    `D:\SteamLibrary\steamapps\common\CS2\game\bin\win64\cs2_launcher.exe`,
+	}, normalized); !ok {
+		t.Fatal("expected sibling child process in dedicated Windows game folder to match cs2.exe entry")
+	}
+	if ok, _ := procmap.MatchesBypassApps(procmap.ProcessInfo{
+		PID:         1003,
+		ProcessName: "valorant",
+		ExecPath:    `C:\Riot Games\VALORANT\live\VALORANT.exe`,
+	}, normalized); !ok {
+		t.Fatal("expected bare process name VALORANT.exe to match case-insensitively")
+	}
+	if ok, _ := procmap.MatchesBypassApps(procmap.ProcessInfo{
+		PID:         1004,
+		ProcessName: "OtherApp",
+		ExecPath:    "/Applications/OtherApp.app/Contents/MacOS/OtherApp",
+	}, normalized); ok {
+		t.Fatal("unexpected match for unrelated application")
+	}
+
+	// 2. /api/settings add_bypass_app / remove_bypass_app / GET round-trip
+	tmpDir := t.TempDir()
+	store, err := model.NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := daemon.NewServer(store, filepath.Join(tmpDir, "sb"), tmpDir)
+	defer srv.Shutdown()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	recAdd1 := doReq(http.MethodPost, "/api/settings", `{"add_bypass_app":{"app_name":"","app_path":"/Applications/DemoGame.app/Contents/MacOS/DemoGame"}}`)
+	if recAdd1.Code != http.StatusOK {
+		t.Fatalf("add_bypass_app #1 failed (%d): %s", recAdd1.Code, recAdd1.Body.String())
+	}
+	recAdd2 := doReq(http.MethodPost, "/api/settings", `{"add_bypass_app":{"app_name":"","app_path":"gameclient.exe"}}`)
+	if recAdd2.Code != http.StatusOK {
+		t.Fatalf("add_bypass_app #2 failed (%d): %s", recAdd2.Code, recAdd2.Body.String())
+	}
+	if got := store.Snapshot().BypassApps; len(got) != 2 || got[0].AppPath != "/Applications/DemoGame.app" || got[1].AppName != "gameclient" {
+		t.Fatalf("unexpected persisted BypassApps: %+v", got)
+	}
+	recRem := doReq(http.MethodPost, "/api/settings", `{"remove_bypass_app":"/Applications/DemoGame.app"}`)
+	if recRem.Code != http.StatusOK {
+		t.Fatalf("remove_bypass_app failed (%d): %s", recRem.Code, recRem.Body.String())
+	}
+	if got := store.Snapshot().BypassApps; len(got) != 1 || got[0].AppPath != "gameclient.exe" {
+		t.Fatalf("expected only gameclient.exe remaining after remove, got %+v", got)
+	}
+
+	// 3. Priority-0 sing-box config generation + sing-box check + live Global/Series override verification
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.Proxies = []model.ResidentialProxy{
+		{
+			ID:          "res-us-1",
+			Name:        "US Home",
+			Protocol:    "socks5",
+			Server:      "127.0.0.1",
+			Port:        19081,
+			LocalPort:   21925,
+			TransitMode: model.TransitModeDirect,
+		},
+	}
+	// Even if the same executable is ALSO pinned inside an enabled Residential Series AND Series claims api.openai.com,
+	// AND Clash is in Global mode with TUN enabled, BypassApps MUST take Priority 0!
+	cfg.Series = []model.Series{
+		{
+			ID:      "ser-work",
+			Name:    "Work AI",
+			ProxyID: "res-us-1",
+			Enabled: true,
+			Apps:    []model.SeriesApp{{AppName: "SelfTest", AppPath: selfExe}},
+			Domains: []string{"openai.com"},
+		},
+	}
+	cfg.BypassApps = []model.SeriesApp{
+		{AppName: "SelfTest", AppPath: selfExe},
+		{AppName: "GameBare", AppPath: "helldivers2.exe"},
+	}
+	parsedNodes, _, _, _, pErr := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "Global-Proxy"
+    type: socks5
+    server: 127.0.0.1
+    port: 19082
+`, "sub-global")
+	if pErr != nil {
+		t.Fatal(pErr)
+	}
+	cfg.Clash.Enabled = true
+	cfg.Clash.Mode = "global"
+	cfg.Clash.ListenPort = singbox.PickFreeLoopbackPort(24610, map[int]bool{})
+	cfg.Clash.Nodes = parsedNodes
+
+	if eff := model.EffectiveAppRules(cfg); len(eff) != 0 {
+		t.Fatalf("expected BypassApps to exclude SelfTest from EffectiveAppRules, got %+v", eff)
+	}
+
+	workDir := t.TempDir()
+	envSnap := netenv.EnvironmentSnapshot{PhysicalInterface: "en0"}
+	sbMap, err := singbox.BuildConfigWithWorkDir(cfg, envSnap, true, 0, 0, "", "", workDir)
+	if err != nil {
+		t.Fatalf("BuildConfigWithWorkDir(TUN+Global+Series+BypassApps) failed: %v", err)
+	}
+	rawJSON, err := json.MarshalIndent(sbMap, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify DNS priority: forced-direct process rules -> dns-direct MUST precede Series dns-res-us-1!
+	dnsObj := sbMap["dns"].(map[string]any)
+	if dnsObj["final"] != "dns-clash" {
+		t.Fatalf("expected global mode dns.final=dns-clash, got %v", dnsObj["final"])
+	}
+	dnsRules := dnsObj["rules"].([]map[string]any)
+	bypassDNSIdx, seriesDNSIdx := -1, -1
+	for i, dr := range dnsRules {
+		if dr["server"] == "dns-direct" && dr["process_path_regex"] != nil {
+			if bypassDNSIdx < 0 {
+				bypassDNSIdx = i
+			}
+		}
+		if dr["server"] == "dns-res-us-1" {
+			if seriesDNSIdx < 0 {
+				seriesDNSIdx = i
+			}
+		}
+	}
+	if bypassDNSIdx < 0 || seriesDNSIdx < 0 || bypassDNSIdx >= seriesDNSIdx {
+		t.Fatalf("expected forced-direct dnsRule (idx=%d) BEFORE series dnsRule (idx=%d):\n%s", bypassDNSIdx, seriesDNSIdx, string(rawJSON))
+	}
+
+	// Verify Route priority: forced-direct process rules -> direct-nic MUST precede Series out-res-us-1 & Clash Global clash-select!
+	routeObj := sbMap["route"].(map[string]any)
+	routeRules := routeObj["rules"].([]map[string]any)
+	bypassRouteIdx, seriesRouteIdx, clashRouteIdx := -1, -1, -1
+	for i, rr := range routeRules {
+		if rr["outbound"] == "direct-nic" && rr["process_path_regex"] != nil {
+			b, _ := json.Marshal(rr["process_path_regex"])
+			if strings.Contains(string(b), "helldivers2") {
+				bypassRouteIdx = i
+			}
+		}
+		if rr["outbound"] == "out-res-us-1" && rr["domain_suffix"] != nil && seriesRouteIdx < 0 {
+			seriesRouteIdx = i
+		}
+		if rr["outbound"] == "clash-select" && clashRouteIdx < 0 {
+			clashRouteIdx = i
+		}
+	}
+	if bypassRouteIdx < 0 || seriesRouteIdx < 0 || clashRouteIdx < 0 || bypassRouteIdx >= seriesRouteIdx || bypassRouteIdx >= clashRouteIdx {
+		t.Fatalf("expected forced-direct routeRule (idx=%d) BEFORE series (idx=%d) and clash-global (idx=%d):\n%s",
+			bypassRouteIdx, seriesRouteIdx, clashRouteIdx, string(rawJSON))
+	}
+
+	if sbBin := singbox.FindBinary(""); sbBin != "" {
+		chkPath := filepath.Join(workDir, "sb-forced-direct-tun.json")
+		_ = os.WriteFile(chkPath, rawJSON, 0o600)
+		if out, cErr := exec.Command(sbBin, "check", "-c", chkPath).CombinedOutput(); cErr != nil {
+			t.Fatalf("sing-box check failed: %s (%v)\n%s", string(out), cErr, string(rawJSON))
+		}
+	}
+
+	// 4. Live Dispatcher System-Proxy Verification (HTTP CONNECT, plain HTTP GET, and SOCKS5 CONNECT)
+	targetLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetLn.Close()
+	targetAddr := targetLn.Addr().String()
+	_, targetPortStr, _ := net.SplitHostPort(targetAddr)
+	targetPortNum, _ := strconv.Atoi(targetPortStr)
+
+	go func() {
+		for {
+			c, aErr := targetLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				buf := make([]byte, 512)
+				n, _ := conn.Read(buf)
+				reqText := string(buf[:n])
+				if strings.HasPrefix(reqText, "GET ") {
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nHTTP_DIRECT_OK")
+					return
+				}
+				_, _ = io.WriteString(conn, "TUNNEL_DIRECT_OK")
+			}(c)
+		}
+	}()
+
+	// Trap proxy listener — must receive ZERO connections because selfExe is in BypassApps!
+	trapProxyLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trapProxyLn.Close()
+	var trapHits int
+	var trapMu sync.Mutex
+	go func() {
+		for {
+			c, aErr := trapProxyLn.Accept()
+			if aErr != nil {
+				return
+			}
+			trapMu.Lock()
+			trapHits++
+			trapMu.Unlock()
+			_ = c.Close()
+		}
+	}()
+	trapPort := trapProxyLn.Addr().(*net.TCPAddr).Port
+
+	disp := intercept.NewDispatcher()
+	dispPort := singbox.PickFreeLoopbackPort(24650, map[int]bool{})
+	if err := disp.Start(dispPort); err != nil {
+		t.Fatal(err)
+	}
+	defer disp.Stop()
+
+	disp.SetBypassApps([]model.SeriesApp{{AppName: "SelfTest", AppPath: selfExe}})
+	disp.SetPhysicalInterface("en0")
+	disp.UpdateRouting(
+		[]model.AppRule{{ID: "ser-trap", AppName: "TrapSeries", AppPath: selfExe, ProxyID: "p-trap", Enabled: true}},
+		[]model.DomainRuleGroup{{SeriesID: "ser-trap", SeriesName: "TrapSeries", ProxyID: "p-trap", Full: []string{"localhost"}}},
+		[]model.ResidentialProxy{{ID: "p-trap", Name: "TrapRes", LocalPort: trapPort}},
+		trapPort,
+		trapPort,
+		false,
+	)
+
+	dispAddr := fmt.Sprintf("127.0.0.1:%d", dispPort)
+
+	// 4a. HTTP CONNECT via Dispatcher
+	{
+		c, dErr := net.DialTimeout("tcp4", dispAddr, 2*time.Second)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr)
+		br := bufio.NewReader(c)
+		resp, rErr := http.ReadResponse(br, nil)
+		if rErr != nil || resp.StatusCode != 200 {
+			_ = c.Close()
+			t.Fatalf("expected HTTP CONNECT 200 from forced-direct Dispatcher, got resp=%+v err=%v", resp, rErr)
+		}
+		_, _ = io.WriteString(c, "PING")
+		out, _ := io.ReadAll(br)
+		_ = c.Close()
+		if string(out) != "TUNNEL_DIRECT_OK" {
+			t.Fatalf("expected TUNNEL_DIRECT_OK over HTTP CONNECT direct bypass, got %q", string(out))
+		}
+	}
+
+	// 4b. Plain HTTP Proxy GET via Dispatcher
+	{
+		c, dErr := net.DialTimeout("tcp4", dispAddr, 2*time.Second)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(c, "GET http://%s/health HTTP/1.1\r\nHost: %s\r\nProxy-Connection: keep-alive\r\n\r\n", targetAddr, targetAddr)
+		br := bufio.NewReader(c)
+		resp, rErr := http.ReadResponse(br, nil)
+		if rErr != nil || resp.StatusCode != 200 {
+			_ = c.Close()
+			t.Fatalf("expected plain HTTP 200 from forced-direct Dispatcher, got resp=%+v err=%v", resp, rErr)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		_ = c.Close()
+		if string(body) != "HTTP_DIRECT_OK" {
+			t.Fatalf("expected HTTP_DIRECT_OK over plain HTTP direct bypass, got %q", string(body))
+		}
+	}
+
+	// 4c. SOCKS5 CONNECT via Dispatcher
+	{
+		c, dErr := net.DialTimeout("tcp4", dispAddr, 2*time.Second)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = c.Write([]byte{0x05, 0x01, 0x00})
+		var greet [2]byte
+		if _, rErr := io.ReadFull(c, greet[:]); rErr != nil || greet != [2]byte{0x05, 0x00} {
+			_ = c.Close()
+			t.Fatalf("SOCKS5 greeting failed: %v %v", greet, rErr)
+		}
+		req := []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, byte(targetPortNum >> 8), byte(targetPortNum & 0xFF)}
+		_, _ = c.Write(req)
+		var reply [10]byte
+		if _, rErr := io.ReadFull(c, reply[:]); rErr != nil || reply[1] != 0x00 {
+			_ = c.Close()
+			t.Fatalf("SOCKS5 CONNECT failed: %v %v", reply, rErr)
+		}
+		_, _ = io.WriteString(c, "PING")
+		out, _ := io.ReadAll(c)
+		_ = c.Close()
+		if string(out) != "TUNNEL_DIRECT_OK" {
+			t.Fatalf("expected TUNNEL_DIRECT_OK over SOCKS5 direct bypass, got %q", string(out))
+		}
+	}
+
+	trapMu.Lock()
+	gotTrapHits := trapHits
+	trapMu.Unlock()
+	if gotTrapHits != 0 {
+		t.Fatalf("expected 0 hits on upstream residential/clash proxy for forced-direct process, got %d", gotTrapHits)
+	}
+	stats := disp.Stats()
+	if stats.DirectHits < 3 || len(stats.GeneralEvents) == 0 || stats.GeneralEvents[0].SeriesName != "强制直连" {
+		t.Fatalf("expected >=3 强制直连 direct hits recorded in Dispatcher stats, got %+v", stats)
 	}
 }

@@ -733,7 +733,16 @@ func (s *Server) sampleMonitorTick() {
 				ruleLabel = "企业 VPN"
 			} else {
 				exitName = "直连 (" + physNIC + ")"
-				ruleLabel = summarizeDirectRule(c.Rule, cfg.Clash.Mode, cnDomains)
+				if matched, _ := procmap.MatchesBypassApps(procmap.ProcessInfo{
+					PID:           pid,
+					ProcessName:   srcApp,
+					AppBundlePath: srcIcon,
+					ExecPath:      execPath,
+				}, cfg.BypassApps); matched {
+					ruleLabel = "强制直连"
+				} else {
+					ruleLabel = summarizeDirectRule(c.Rule, cfg.Clash.Mode, cnDomains)
+				}
 			}
 
 			activeItems = append(activeItems, ActiveConnectionItem{

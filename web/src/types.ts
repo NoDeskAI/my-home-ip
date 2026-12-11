@@ -327,6 +327,7 @@ export interface StatusResponse {
     auto_transit_interval_min?: number;
     bypass_entries?: string[];
     bypass_customized?: boolean;
+    bypass_apps?: SeriesApp[];
     proxies: ResidentialProxy[];
     series: Series[];
     clash: ClashConfig;

@@ -30,7 +30,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "2.3.0"
+const DaemonVersion = "2.3.1"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -594,6 +594,8 @@ func (s *Server) Reconcile() error {
 	s.disp.SetCustomRules(cfg.Clash.CustomRules)
 	s.disp.SetCNDomains(model.ToASCIIDomainSlice(model.EffectiveCNDomains(cfg.Clash)))
 	s.disp.SetBypassDomains(bypassDomains)
+	s.disp.SetBypassApps(cfg.BypassApps)
+	s.disp.SetPhysicalInterface(env.PhysicalInterface)
 	s.disp.UpdateRouting(effApps, domGroups, cfg.Proxies, upHTTP, upSOCKS, wantPF && s.pf.Active())
 	s.setLastError("")
 	if tunStartErr != nil {
@@ -1125,7 +1127,17 @@ func (s *Server) ingestGeneralHistoryFromKernel(conns []singbox.KernelConnection
 				ruleLabel = "企业 VPN"
 			} else {
 				exitName = "直连 (" + physNIC + ")"
-				ruleLabel = summarizeDirectRule(c.Rule, cfg.Clash.Mode, cnDomains)
+				execCandidate := stripKernelProcUser(c.Metadata.ProcessPath)
+				if matched, _ := procmap.MatchesBypassApps(procmap.ProcessInfo{
+					PID:           pid,
+					ProcessName:   srcApp,
+					AppBundlePath: srcIcon,
+					ExecPath:      execCandidate,
+				}, cfg.BypassApps); matched {
+					ruleLabel = "强制直连"
+				} else {
+					ruleLabel = summarizeDirectRule(c.Rule, cfg.Clash.Mode, cnDomains)
+				}
 			}
 			s.disp.RecordGeneralHit("direct", ruleLabel, srcApp, srcIcon, target, exitName, pid)
 			continue
@@ -3228,6 +3240,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"bypass_entries":            model.EffectiveBypassEntries(cfg),
 			"bypass_customized":         cfg.BypassCustomized,
 			"default_bypass_entries":    model.DefaultBypassEntries,
+			"bypass_apps":               model.NormalizeBypassApps(cfg.BypassApps),
 			"set_system_proxy":          cfg.Clash.SetSystemProxy,
 			"residential_transit_mode":  cfg.ResidentialTransitMode,
 			"residential_transit_uri":   cfg.ResidentialTransitURI,
@@ -3236,16 +3249,19 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost:
 		var req struct {
-			AutoStart              *bool     `json:"auto_start"`
-			BypassEntries          *[]string `json:"bypass_entries"`
-			BypassText             *string   `json:"bypass_text"`
-			AddBypass              *string   `json:"add_bypass"`
-			RemoveBypass           *string   `json:"remove_bypass"`
-			ResetBypass            bool      `json:"reset_bypass"`
-			SetSystemProxy         *bool     `json:"set_system_proxy"`
-			ResidentialTransitMode *string   `json:"residential_transit_mode"`
-			ResidentialTransitURI  *string   `json:"residential_transit_uri"`
-			AutoTransitIntervalMin *int      `json:"auto_transit_interval_min"`
+			AutoStart              *bool              `json:"auto_start"`
+			BypassEntries          *[]string          `json:"bypass_entries"`
+			BypassText             *string            `json:"bypass_text"`
+			AddBypass              *string            `json:"add_bypass"`
+			RemoveBypass           *string            `json:"remove_bypass"`
+			ResetBypass            bool               `json:"reset_bypass"`
+			BypassApps             *[]model.SeriesApp `json:"bypass_apps"`
+			AddBypassApp           *model.SeriesApp   `json:"add_bypass_app"`
+			RemoveBypassApp        *string            `json:"remove_bypass_app"`
+			SetSystemProxy         *bool              `json:"set_system_proxy"`
+			ResidentialTransitMode *string            `json:"residential_transit_mode"`
+			ResidentialTransitURI  *string            `json:"residential_transit_uri"`
+			AutoTransitIntervalMin *int               `json:"auto_transit_interval_min"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
@@ -3296,6 +3312,30 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				}
 				cfg.BypassEntries = next
 				cfg.BypassCustomized = true
+			}
+
+			if req.BypassApps != nil {
+				cfg.BypassApps = model.NormalizeBypassApps(*req.BypassApps)
+			} else if req.AddBypassApp != nil {
+				norm, ok := model.NormalizeBypassAppEntry(*req.AddBypassApp)
+				if !ok {
+					return errors.New("请输入有效的应用路径或进程名称（如 game.exe、curl）")
+				}
+				cfg.BypassApps = model.NormalizeBypassApps(append(append([]model.SeriesApp(nil), cfg.BypassApps...), norm))
+			} else if req.RemoveBypassApp != nil {
+				targetKey := model.BypassAppKey(*req.RemoveBypassApp)
+				cur := model.NormalizeBypassApps(cfg.BypassApps)
+				next := make([]model.SeriesApp, 0, len(cur))
+				for _, item := range cur {
+					if targetKey != "" && model.BypassAppKey(item.AppPath) == targetKey {
+						continue
+					}
+					if strings.EqualFold(strings.TrimSpace(item.AppPath), strings.TrimSpace(*req.RemoveBypassApp)) {
+						continue
+					}
+					next = append(next, item)
+				}
+				cfg.BypassApps = next
 			}
 
 			if req.SetSystemProxy != nil {
@@ -3354,7 +3394,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		needReconcile := req.ResetBypass || req.BypassEntries != nil || req.BypassText != nil ||
-			req.AddBypass != nil || req.RemoveBypass != nil || req.SetSystemProxy != nil ||
+			req.AddBypass != nil || req.RemoveBypass != nil ||
+			req.BypassApps != nil || req.AddBypassApp != nil || req.RemoveBypassApp != nil ||
+			req.SetSystemProxy != nil ||
 			req.ResidentialTransitMode != nil || req.ResidentialTransitURI != nil
 		if needReconcile {
 			if err := s.Reconcile(); err != nil {
@@ -3378,6 +3420,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"auto_start":                s.isAutoStartEnabled(),
 			"bypass_entries":            model.EffectiveBypassEntries(updatedCfg),
 			"bypass_customized":         updatedCfg.BypassCustomized,
+			"bypass_apps":               model.NormalizeBypassApps(updatedCfg.BypassApps),
 			"set_system_proxy":          updatedCfg.Clash.SetSystemProxy,
 			"residential_transit_mode":  updatedCfg.ResidentialTransitMode,
 			"residential_transit_uri":   updatedCfg.ResidentialTransitURI,

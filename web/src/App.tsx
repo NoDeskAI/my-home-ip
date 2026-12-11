@@ -838,6 +838,7 @@ export default function App() {
     preferredName?: string;
     replacePath?: string;
     directSeries?: Series;
+    forBypassApps?: boolean;
   } | null>(null);
 
   // Residential Node Dialog & Card State
@@ -872,6 +873,9 @@ export default function App() {
   const [bypassInput, setBypassInput] = useState("");
   const [bypassBatchMode, setBypassBatchMode] = useState(false);
   const [bypassBatchDraft, setBypassBatchDraft] = useState("");
+  const [bypassAppInput, setBypassAppInput] = useState("");
+  const [bypassAppPicker, setBypassAppPicker] = useState("");
+  const bypassAppInputRef = useRef<HTMLInputElement | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [optimizingTransit, setOptimizingTransit] = useState(false);
   const [customIntervalDraft, setCustomIntervalDraft] = useState("");
@@ -1099,6 +1103,27 @@ export default function App() {
           ? prev
           : [{ name: finalName, path }, ...prev]
       );
+
+      if (target?.forBypassApps) {
+        void (async () => {
+          setSavingSettings(true);
+          try {
+            await api("/api/settings", "POST", {
+              add_bypass_app: { app_name: finalName, app_path: path },
+            });
+            setBypassAppInput("");
+            setBypassAppPicker("");
+            await refreshStatus();
+            showMsg(`已将「${finalName}」设为强制直连`, "success");
+          } catch (e) {
+            showMsg(e instanceof Error ? e.message : "添加强制直连失败", "destructive");
+          } finally {
+            setSavingSettings(false);
+          }
+        })();
+        return;
+      }
+
       setSeriesAppPicker(path);
 
       if (target?.directSeries) {
@@ -1426,11 +1451,14 @@ export default function App() {
     preferredName?: string;
     replacePath?: string;
     directSeries?: Series;
+    forBypassApps?: boolean;
   }) => {
     pickAppTargetRef.current = opts || null;
-    const title = opts?.preferredName
-      ? `选择 ${opts.preferredName} 安装路径`
-      : "选择要关联的应用程序";
+    const title = opts?.forBypassApps
+      ? "选择强制直连的应用程序或可执行文件"
+      : opts?.preferredName
+        ? `选择 ${opts.preferredName} 安装路径`
+        : "选择要关联的应用程序";
 
     if (window.webkit?.messageHandlers?.nativeBridge) {
       window.webkit.messageHandlers.nativeBridge.postMessage({ action: "pickApp", title });
@@ -1440,30 +1468,35 @@ export default function App() {
       sendWinShellAction({ action: "pickApp", title });
       return;
     }
-    if (isWindows) {
-      try {
-        const res = await api<{
-          ok: boolean;
-          cancelled?: boolean;
-          unsupported?: boolean;
-          name?: string;
-          path?: string;
-        }>("/api/apps/pick", "POST", { title });
-        if (res.cancelled) {
-          pickAppTargetRef.current = null;
-          return;
-        }
-        if (res.ok && res.path && res.name) {
-          window.__onPickedApp?.(res.path, res.name);
-          return;
-        }
-      } catch (e) {
+    try {
+      const res = await api<{
+        ok: boolean;
+        cancelled?: boolean;
+        unsupported?: boolean;
+        name?: string;
+        path?: string;
+      }>("/api/apps/pick", "POST", { title });
+      if (res.cancelled) {
         pickAppTargetRef.current = null;
+        return;
+      }
+      if (res.ok && res.path && res.name) {
+        window.__onPickedApp?.(res.path, res.name);
+        return;
+      }
+    } catch (e) {
+      pickAppTargetRef.current = null;
+      if (opts?.forBypassApps || isWindows) {
         showMsg(e instanceof Error ? e.message : "打开文件选择器失败", "destructive");
         return;
       }
     }
     pickAppTargetRef.current = null;
+    if (opts?.forBypassApps) {
+      bypassAppInputRef.current?.focus();
+      showMsg("请在输入框中粘贴可执行文件路径或进程名称", "warning");
+      return;
+    }
     if (opts?.directSeries) {
       openEditSeriesDialog(opts.directSeries);
     }
@@ -2266,7 +2299,7 @@ export default function App() {
     }
   };
 
-  const currentUpdateVer = updateInfo?.current_version || status?.version || "2.3.0";
+  const currentUpdateVer = updateInfo?.current_version || status?.version || "2.3.1";
   const availableReleases = updateInfo?.releases || [];
   const hasCurrentInReleases = useMemo(
     () => availableReleases.some((r) => r.version === currentUpdateVer),
@@ -2416,7 +2449,120 @@ export default function App() {
     "100.64.0.0/10",
   ];
   const bypassCustomized = Boolean(status?.config.bypass_customized);
+  const bypassApps = useMemo(() => status?.config.bypass_apps || [], [status?.config.bypass_apps]);
   const autoTransitIntervalMin = status?.config.auto_transit_interval_min || 10;
+
+  const normalizeBypassAppKey = useCallback((rawPath: string): string => {
+    const trimmed = rawPath.trim().replace(/^['"]+|['"]+$/g, "");
+    if (!trimmed) return "";
+    if (!/[/\\:]/.test(trimmed)) {
+      const stem = trimmed.toLowerCase().replace(/\.(app|exe)$/i, "");
+      return stem ? `proc:${stem}` : "";
+    }
+    const isWinPath = trimmed.includes("\\") || /^[a-zA-Z]:/.test(trimmed) || /\.exe$/i.test(trimmed);
+    if (isWinPath) {
+      return `path:${trimmed.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase()}`;
+    }
+    let clean = trimmed.replace(/\/+$/, "");
+    const appIdx = clean.toLowerCase().indexOf(".app/");
+    if (appIdx >= 0) {
+      clean = clean.slice(0, appIdx + 4);
+    }
+    return clean ? `path:${clean.toLowerCase()}` : "";
+  }, []);
+
+  const bypassAppKeySet = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of bypassApps) {
+      const k = normalizeBypassAppKey(item.app_path);
+      if (k) set.add(k);
+    }
+    return set;
+  }, [bypassApps, normalizeBypassAppKey]);
+
+  const availableBypassInstalledApps = useMemo(
+    () => installedApps.filter((a) => !bypassAppKeySet.has(normalizeBypassAppKey(a.path))),
+    [installedApps, bypassAppKeySet, normalizeBypassAppKey]
+  );
+
+  const inspectedConnBypassTarget = useMemo(() => {
+    if (!inspectedConn) return null;
+    const rawIcon = (inspectedConn.source_icon || "").trim();
+    const rawProc = (inspectedConn.process_path || "").trim();
+    const rawApp = (inspectedConn.source_app || "").trim();
+    let candidatePath = "";
+    if (rawIcon && /[/\\:]/.test(rawIcon)) {
+      candidatePath = rawIcon;
+    } else if (rawProc) {
+      candidatePath = rawProc;
+    } else if (rawApp && rawApp !== "本机进程" && rawApp !== "系统进程") {
+      candidatePath = rawApp;
+    }
+    if (!candidatePath) return null;
+    const key = normalizeBypassAppKey(candidatePath);
+    if (!key) return null;
+    const fallbackName =
+      candidatePath
+        .replace(/[\\/]+$/, "")
+        .split(/[\\/]/)
+        .pop()
+        ?.replace(/\.(app|exe)$/i, "") || candidatePath;
+    const displayName =
+      rawApp && rawApp !== "本机进程" && rawApp !== "系统进程" ? rawApp : fallbackName;
+    return {
+      app_name: displayName,
+      app_path: candidatePath,
+      alreadyAdded: bypassAppKeySet.has(key),
+    };
+  }, [inspectedConn, bypassAppKeySet, normalizeBypassAppKey]);
+
+  const handleAddBypassApp = async (entry?: { app_name?: string; app_path: string }) => {
+    const rawPath = (entry ? entry.app_path : bypassAppInput).trim();
+    if (!rawPath) {
+      showMsg("请选择应用，或输入可执行文件路径与进程名", "warning");
+      return;
+    }
+    setSavingSettings(true);
+    try {
+      await api("/api/settings", "POST", {
+        add_bypass_app: {
+          app_name: entry?.app_name?.trim() || "",
+          app_path: rawPath,
+        },
+      });
+      if (!entry) {
+        setBypassAppInput("");
+      }
+      setBypassAppPicker("");
+      await refreshStatus();
+      const label =
+        entry?.app_name?.trim() ||
+        rawPath
+          .replace(/^['"]+|['"]+$/g, "")
+          .replace(/[\\/]+$/, "")
+          .split(/[\\/]/)
+          .pop() ||
+        rawPath;
+      showMsg(`已将「${label}」设为强制直连`, "success");
+    } catch (e) {
+      showMsg(e instanceof Error ? e.message : "添加强制直连失败", "destructive");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleRemoveBypassApp = async (appPath: string, appName?: string) => {
+    setSavingSettings(true);
+    try {
+      await api("/api/settings", "POST", { remove_bypass_app: appPath });
+      await refreshStatus();
+      showMsg(`已移除强制直连项「${appName || appPath}」`, "success");
+    } catch (e) {
+      showMsg(e instanceof Error ? e.message : "移除失败", "destructive");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
 
   const handleChangeAutoTransitInterval = async (minutes: number) => {
     const val = Math.round(minutes);
@@ -2790,7 +2936,7 @@ export default function App() {
                 data-tip-desc="点击查看更新说明并一键完成升级"
                 className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 hover:bg-emerald-500/25 dark:text-emerald-400 transition-colors cursor-pointer"
               >
-                <span>v{status?.version || "2.3.0"}</span>
+                <span>v{status?.version || "2.3.1"}</span>
                 <ArrowUp className="h-2.5 w-2.5 stroke-[2.5]" />
               </button>
             ) : (
@@ -2802,7 +2948,7 @@ export default function App() {
                 data-tip-desc="点击检查 GitHub Release 新版本"
                 className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:bg-muted/80 hover:text-foreground transition-colors cursor-pointer"
               >
-                v{status?.version || "2.3.0"}
+                v{status?.version || "2.3.1"}
               </button>
             )}
           </div>
@@ -5484,6 +5630,138 @@ export default function App() {
                 </CardContent>
               </Card>
 
+              {/* Card 1.2: Priority-0 Forced-Direct Apps & Processes */}
+              <Card>
+                <CardContent className="p-4 space-y-3">
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-xs font-semibold">强制直连应用与进程</h3>
+                      <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px]">
+                        {bypassApps.length} 项
+                      </Badge>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      指定的应用、可执行文件或进程将完全跳过 TUN 虚拟网卡、系统代理、家宽锁定与常规代理（含全局模式），直走物理网卡。
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {availableBypassInstalledApps.length > 0 && (
+                      <Select
+                        value={bypassAppPicker}
+                        disabled={savingSettings}
+                        onValueChange={(val) => {
+                          setBypassAppPicker("");
+                          const matched = installedApps.find((a) => a.path === val);
+                          if (matched) {
+                            void handleAddBypassApp({ app_name: matched.name, app_path: matched.path });
+                          }
+                        }}
+                      >
+                        <SelectTrigger className="h-8 w-[196px] text-xs">
+                          <SelectValue placeholder="选择已安装应用..." />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {availableBypassInstalledApps.map((app) => (
+                            <SelectItem key={app.path} value={app.path} className="text-xs">
+                              <span className="inline-flex items-center gap-2">
+                                <AppIconBadge path={app.path} size="xs" />
+                                <span className="truncate max-w-[140px]">{app.name}</span>
+                              </span>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={savingSettings}
+                      onClick={() => void browseAppNative({ forBypassApps: true })}
+                      className="h-8 shrink-0 text-xs"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      浏览文件...
+                    </Button>
+
+                    <div className="flex min-w-[240px] flex-1 items-center gap-2 max-w-xl">
+                      <Input
+                        ref={bypassAppInputRef}
+                        value={bypassAppInput}
+                        onChange={(e) => setBypassAppInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleAddBypassApp();
+                          }
+                        }}
+                        placeholder={
+                          isWindows
+                            ? "或输入进程名 / 路径（如 game.exe、D:\\Games\\App）"
+                            : "或输入进程名 / 路径（如 curl、/Applications/App.app）"
+                        }
+                        className="h-8 font-mono text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={savingSettings || !bypassAppInput.trim()}
+                        onClick={() => void handleAddBypassApp()}
+                        className="h-8 shrink-0"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        添加
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border bg-muted/20 p-2.5">
+                    {bypassApps.length === 0 ? (
+                      <span className="text-[11px] text-muted-foreground">
+                        尚未添加强制直连项，需要跳过全部代理的游戏、客户端或命令行工具可在此添加
+                      </span>
+                    ) : (
+                      bypassApps.map((item) => {
+                        const isBareProc = !/[/\\:]/.test(item.app_path);
+                        const showPathSub =
+                          item.app_path.toLowerCase() !== item.app_name.toLowerCase();
+                        return (
+                          <span
+                            key={item.app_path}
+                            className="inline-flex max-w-full items-center gap-1.5 rounded-md border bg-background px-2 py-1 text-[11px]"
+                          >
+                            <AppIconBadge path={isBareProc ? undefined : item.app_path} size="xs" />
+                            <span className="font-medium text-foreground shrink-0">
+                              {item.app_name}
+                            </span>
+                            {showPathSub && (
+                              <span
+                                className="max-w-[260px] truncate font-mono text-[10.5px] text-muted-foreground select-text"
+                                data-tip={item.app_path}
+                                data-tip-overflow="true"
+                              >
+                                {item.app_path}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={savingSettings}
+                              onClick={() => void handleRemoveBypassApp(item.app_path, item.app_name)}
+                              data-tip={`移除 ${item.app_name}`}
+                              className="rounded p-0.5 opacity-65 hover:bg-destructive/15 hover:text-destructive hover:opacity-100 transition-colors cursor-pointer"
+                            >
+                              <X className="h-2.5 w-2.5" />
+                            </button>
+                          </span>
+                        );
+                      })
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+
               {/* Card 1.5: Smart Auto-Optimize Residential Transit Patrol Interval */}
               <Card>
                 <CardContent className="p-4">
@@ -5806,7 +6084,7 @@ export default function App() {
                       <div className="flex items-center justify-between gap-2 px-3 py-2">
                         <div className="flex items-center gap-2">
                           <span className="text-muted-foreground">当前版本</span>
-                          <code className="font-mono font-semibold">v{status?.version || "2.3.0"}</code>
+                          <code className="font-mono font-semibold">v{status?.version || "2.3.1"}</code>
                           {updateInfo?.has_update && updateInfo.latest_version && (
                             <Badge variant="success" className="px-1.5 py-0 font-mono text-[10px]">
                               可升级 v{updateInfo.latest_version}
@@ -5820,7 +6098,7 @@ export default function App() {
                           className="h-6 px-2.5 text-[10.5px]"
                           onClick={openUpdateDialog}
                         >
-                          检查更新 / 鉴权设置
+                          检查更新
                         </Button>
                       </div>
                     </div>
@@ -6862,7 +7140,7 @@ export default function App() {
               </div>
 
               <DialogFooter className="sm:justify-between">
-                <div>
+                <div className="flex flex-wrap items-center gap-2">
                   {isSelectedConnActive && (
                     <Button
                       type="button"
@@ -6873,6 +7151,29 @@ export default function App() {
                     >
                       {closingConnId === inspectedConn.id && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                       断开此连接
+                    </Button>
+                  )}
+                  {inspectedConnBypassTarget && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={savingSettings || inspectedConnBypassTarget.alreadyAdded}
+                      onClick={() =>
+                        void handleAddBypassApp({
+                          app_name: inspectedConnBypassTarget.app_name,
+                          app_path: inspectedConnBypassTarget.app_path,
+                        })
+                      }
+                    >
+                      {inspectedConnBypassTarget.alreadyAdded ? (
+                        <>
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          已设为强制直连
+                        </>
+                      ) : (
+                        "加入强制直连"
+                      )}
                     </Button>
                   )}
                 </div>

@@ -155,6 +155,7 @@ type AppConfig struct {
 	AutoTransitIntervalMin int                `json:"auto_transit_interval_min,omitempty"`
 	BypassEntries          []string           `json:"bypass_entries,omitempty"`
 	BypassCustomized       bool               `json:"bypass_customized,omitempty"`
+	BypassApps             []SeriesApp        `json:"bypass_apps,omitempty"`
 	Proxies                []ResidentialProxy `json:"proxies"`
 	Rules                  []AppRule          `json:"rules"`
 	Series                 []Series           `json:"series"`
@@ -540,6 +541,7 @@ func (s *Store) load() error {
 		cfg.Series = []Series{}
 	}
 	MigrateLegacyRulesIntoSeries(&cfg)
+	cfg.BypassApps = NormalizeBypassApps(cfg.BypassApps)
 	NormalizeUpdateConfig(&cfg.Update)
 	s.cfg = cfg
 	return s.saveLocked()
@@ -604,6 +606,117 @@ func CrossPlatformAppName(raw string) string {
 		return base[:len(base)-4]
 	}
 	return strings.TrimSuffix(base, filepath.Ext(base))
+}
+
+// IsBareProcessName reports whether raw specifies a bare process/executable name (e.g. "game.exe", "curl")
+// rather than a filesystem path containing directory separators or a Windows drive colon.
+func IsBareProcessName(raw string) bool {
+	s := strings.Trim(strings.TrimSpace(raw), `"'`)
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	return !strings.ContainsAny(s, `/\:`)
+}
+
+// NormalizeBypassAppEntry normalizes a forced-direct app/process entry (supporting macOS .app bundles,
+// Windows .exe / install directories, Unix executables/directories, and bare process names).
+func NormalizeBypassAppEntry(raw SeriesApp) (SeriesApp, bool) {
+	rawPath := strings.Trim(strings.TrimSpace(raw.AppPath), `"'`)
+	rawName := strings.Trim(strings.TrimSpace(raw.AppName), `"'`)
+	if rawPath == "" || rawPath == "." || rawPath == ".." || rawPath == "/" || rawPath == `\` {
+		return SeriesApp{}, false
+	}
+
+	if IsBareProcessName(rawPath) {
+		proc := rawPath
+		lowerProc := strings.ToLower(proc)
+		if strings.HasSuffix(lowerProc, ".app") && len(proc) > 4 {
+			proc = proc[:len(proc)-4]
+			lowerProc = strings.ToLower(proc)
+		}
+		if proc == "" {
+			return SeriesApp{}, false
+		}
+		name := rawName
+		if name == "" {
+			if strings.HasSuffix(lowerProc, ".exe") && len(proc) > 4 {
+				name = proc[:len(proc)-4]
+			} else {
+				name = proc
+			}
+		}
+		return SeriesApp{AppName: name, AppPath: proc}, true
+	}
+
+	clean := CleanCrossPlatformAppPath(rawPath)
+	if clean == "" || clean == "/" || clean == `\` {
+		return SeriesApp{}, false
+	}
+	// If a macOS inner bundle binary path was passed (e.g. from Connection Monitor process_path
+	// "/Applications/Foo.app/Contents/MacOS/Foo Helper"), normalize to the outer .app bundle so all helpers bypass together.
+	if !isWindowsStylePath(clean) {
+		if idx := strings.Index(strings.ToLower(clean), ".app/"); idx >= 0 {
+			clean = clean[:idx+4]
+		}
+	}
+	name := rawName
+	if name == "" {
+		name = CrossPlatformAppName(clean)
+	}
+	if name == "" {
+		name = clean
+	}
+	return SeriesApp{AppName: name, AppPath: clean}, true
+}
+
+// BypassAppKey returns a stable case-normalized deduplication key for a forced-direct app/process entry.
+func BypassAppKey(appPath string) string {
+	trimmed := strings.Trim(strings.TrimSpace(appPath), `"'`)
+	if trimmed == "" {
+		return ""
+	}
+	if IsBareProcessName(trimmed) {
+		stem := strings.ToLower(trimmed)
+		stem = strings.TrimSuffix(stem, ".app")
+		stem = strings.TrimSuffix(stem, ".exe")
+		if stem == "" {
+			return ""
+		}
+		return "proc:" + stem
+	}
+	clean := CleanCrossPlatformAppPath(trimmed)
+	if clean == "" {
+		return ""
+	}
+	if !isWindowsStylePath(clean) {
+		if idx := strings.Index(strings.ToLower(clean), ".app/"); idx >= 0 {
+			clean = clean[:idx+4]
+		}
+		return "path:" + strings.ToLower(clean)
+	}
+	return "path:" + strings.ToLower(clean)
+}
+
+// NormalizeBypassApps normalizes and deduplicates a slice of forced-direct apps/processes while preserving order.
+func NormalizeBypassApps(apps []SeriesApp) []SeriesApp {
+	if len(apps) == 0 {
+		return []SeriesApp{}
+	}
+	seen := make(map[string]bool, len(apps))
+	out := make([]SeriesApp, 0, len(apps))
+	for _, item := range apps {
+		norm, ok := NormalizeBypassAppEntry(item)
+		if !ok {
+			continue
+		}
+		key := BypassAppKey(norm.AppPath)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, norm)
+	}
+	return out
 }
 
 // MigrateLegacyRulesIntoSeries merges any standalone AppRule entries into Series and clears Rules
@@ -1157,8 +1270,29 @@ func NormalizeDomainList(items []string) []string {
 	return out
 }
 
-// EffectiveAppRules merges enabled Series.Apps and standalone AppRules, deduplicating by cleaned AppPath.
+// EffectiveAppRules merges enabled Series.Apps and standalone AppRules, deduplicating by cleaned AppPath
+// and skipping any application that is explicitly configured in BypassApps (forced-direct).
 func EffectiveAppRules(cfg AppConfig) []AppRule {
+	bypassSet := make(map[string]bool, len(cfg.BypassApps)*2)
+	for _, ba := range cfg.BypassApps {
+		if k := BypassAppKey(ba.AppPath); k != "" {
+			bypassSet[k] = true
+		}
+	}
+	isBypassedPath := func(cleanPath string) bool {
+		if len(bypassSet) == 0 {
+			return false
+		}
+		if bypassSet[BypassAppKey(cleanPath)] {
+			return true
+		}
+		base := CrossPlatformAppName(cleanPath)
+		if base != "" && bypassSet["proc:"+strings.ToLower(base)] {
+			return true
+		}
+		return false
+	}
+
 	seen := map[string]bool{}
 	var out []AppRule
 	for _, s := range cfg.Series {
@@ -1168,7 +1302,7 @@ func EffectiveAppRules(cfg AppConfig) []AppRule {
 		for _, a := range s.Apps {
 			clean := CleanCrossPlatformAppPath(a.AppPath)
 			key := CrossPlatformAppKey(clean)
-			if clean == "" || key == "" || seen[key] {
+			if clean == "" || key == "" || seen[key] || isBypassedPath(clean) {
 				continue
 			}
 			seen[key] = true
@@ -1191,7 +1325,7 @@ func EffectiveAppRules(cfg AppConfig) []AppRule {
 		}
 		clean := CleanCrossPlatformAppPath(r.AppPath)
 		key := CrossPlatformAppKey(clean)
-		if clean == "" || key == "" || seen[key] {
+		if clean == "" || key == "" || seen[key] || isBypassedPath(clean) {
 			continue
 		}
 		seen[key] = true
