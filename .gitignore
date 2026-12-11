@@ -1,0 +1,11 @@
+dist/
+.cache/
+*.syso
+cmd/myhomeip-setup/payload/*
+!cmd/myhomeip-setup/payload/.gitkeep
+web/node_modules/
+web/*.tsbuildinfo
+internal/daemon/ui_dist/*
+!internal/daemon/ui_dist/.gitkeep
+*.log
+.DS_Store

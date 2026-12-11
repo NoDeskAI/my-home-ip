@@ -1,0 +1,146 @@
+package procmap
+
+import (
+	"path/filepath"
+	"strings"
+
+	"my-home-ip/internal/model"
+)
+
+type MatchResult struct {
+	Matched  bool
+	Rule     model.AppRule
+	PID      int
+	ExecPath string
+}
+
+type ProcessInfo struct {
+	PID           int
+	ProcessName   string
+	AppBundlePath string
+	ExecPath      string
+}
+
+func winOrUnixBase(p string) string {
+	idxSlash := strings.LastIndexByte(p, '/')
+	idxBack := strings.LastIndexByte(p, '\\')
+	idx := idxSlash
+	if idxBack > idx {
+		idx = idxBack
+	}
+	if idx >= 0 {
+		return p[idx+1:]
+	}
+	return p
+}
+
+// BaseName extracts the trailing filename from either a Windows ('\') or Unix ('/') path.
+func BaseName(p string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(p), `\/`)
+	if trimmed == "" {
+		return ""
+	}
+	return winOrUnixBase(trimmed)
+}
+
+// IsInternalEngineProcess reports whether a process name or executable path belongs to MyHomeIP's
+// own daemon or sing-box kernel (e.g. myhomeipd, myhomeipd.exe, sing-box, sing-box.exe) across macOS and Windows.
+func IsInternalEngineProcess(nameOrPath string) bool {
+	base := strings.ToLower(strings.TrimSpace(BaseName(nameOrPath)))
+	base = strings.TrimSuffix(base, ".exe")
+	switch base {
+	case "myhomeipd", "sing-box":
+		return true
+	default:
+		return false
+	}
+}
+
+// NtohsPort converts a Win32 MIB_TCPROW / MIB_TCP6ROW network-byte-order DWORD port into host uint16 port.
+// Note: raw must be masked and widened to uint16 BEFORE shifting left by 8 bits so the high byte is never truncated.
+func NtohsPort(raw uint32) uint16 {
+	return uint16(raw&0xFF)<<8 | uint16((raw>>8)&0xFF)
+}
+
+// ExtractOuterAppBundle finds the outermost macOS ".app" bundle path (or Windows ".exe" path)
+// and clean display name from an executable path.
+func ExtractOuterAppBundle(execPath string) (bundlePath, displayName string) {
+	trimmed := strings.TrimSpace(execPath)
+	if trimmed == "" || trimmed == "." {
+		return "", ""
+	}
+	// Handle Windows paths seamlessly even when tested on Unix
+	if strings.Contains(trimmed, `\`) || (len(trimmed) >= 2 && trimmed[1] == ':') || strings.HasSuffix(strings.ToLower(trimmed), ".exe") {
+		base := winOrUnixBase(strings.TrimRight(trimmed, `\/`))
+		if base == "" {
+			return "", ""
+		}
+		lowerBase := strings.ToLower(base)
+		name := base
+		if strings.HasSuffix(lowerBase, ".exe") {
+			name = base[:len(base)-4]
+		}
+		return trimmed, name
+	}
+
+	clean := filepath.Clean(trimmed)
+	if clean == "" || clean == "." {
+		return "", ""
+	}
+	lower := strings.ToLower(clean)
+	if strings.HasSuffix(lower, ".app") {
+		base := filepath.Base(clean)
+		return clean, strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	if idx := strings.Index(lower, ".app/"); idx >= 0 {
+		bundle := clean[:idx+4]
+		base := filepath.Base(bundle)
+		return bundle, strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	return "", filepath.Base(clean)
+}
+
+// WindowsAppInstallDir returns the normalized lowercase directory prefix (with trailing '\')
+// if a Windows executable resides in its own dedicated application directory rather than a shared system/user folder.
+func WindowsAppInstallDir(appPath string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(appPath), "/", `\`)
+	s = strings.TrimRight(s, `\`)
+	if s == "" {
+		return ""
+	}
+	dir := s
+	if strings.HasSuffix(strings.ToLower(s), ".exe") {
+		idx := strings.LastIndexByte(s, '\\')
+		if idx <= 2 {
+			return ""
+		}
+		dir = s[:idx]
+	}
+	lowerDir := strings.ToLower(dir)
+	// Reject drive roots or shared OS / user folders where unrelated binaries coexist
+	parts := strings.Split(lowerDir, `\`)
+	if len(parts) <= 2 {
+		// e.g. "c:\windows", "c:\program files", "c:\program files (x86)", "c:\users"
+		return ""
+	}
+	leaf := parts[len(parts)-1]
+	switch leaf {
+	case "system32", "syswow64", "windows", "windowsapps", "downloads", "desktop", "documents", "temp", "tmp", "local", "roaming", "programs":
+		return ""
+	case "bin", "client":
+		// Step up to parent app directory for layouts like "Android Studio\bin\studio64.exe" or "Google Earth Pro\client\googleearth.exe"
+		if len(parts) >= 4 {
+			parent := parts[len(parts)-2]
+			switch parent {
+			case "windows", "program files", "program files (x86)", "programs", "local", "roaming", "users", "appdata":
+			default:
+				return strings.Join(parts[:len(parts)-1], `\`) + `\`
+			}
+		}
+	}
+	if len(parts) == 3 && parts[1] == "users" {
+		// e.g. "c:\users\alice"
+		return ""
+	}
+	return lowerDir + `\`
+}

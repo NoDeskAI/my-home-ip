@@ -1,0 +1,883 @@
+package intercept
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"my-home-ip/internal/model"
+	"my-home-ip/internal/procmap"
+)
+
+type RecentEvent struct {
+	Seq        uint64 `json:"seq,omitempty"`
+	Category   string `json:"category,omitempty"` // "residential", "proxy", "direct"
+	Time       string `json:"time"`
+	MatchType  string `json:"match_type"` // "domain", "app", "tun", "proxy", "direct"
+	SeriesID   string `json:"series_id,omitempty"`
+	SeriesName string `json:"series_name"`
+	SourceApp  string `json:"source_app,omitempty"`
+	SourceIcon string `json:"source_icon,omitempty"`
+	Target     string `json:"target"`
+	ProxyName  string `json:"proxy_name"`
+	PID        int    `json:"pid"`
+}
+
+type PassthroughPortMeta struct {
+	Host         string
+	Proc         procmap.ProcessInfo
+	SeenByKernel bool
+	ClosedAtUnix int64
+}
+
+type ResidentialPortMeta struct {
+	MatchType    string
+	SeriesID     string
+	SeriesName   string
+	Host         string
+	ProxyID      string
+	ProxyName    string
+	Proc         procmap.ProcessInfo
+	ClosedAtUnix int64
+}
+
+type Dispatcher struct {
+	mu                 sync.RWMutex
+	ln                 net.Listener
+	listenPort         int
+	rules              []model.AppRule
+	domainGroups       []model.DomainRuleGroup
+	customRules        []model.ClashCustomRule
+	cnDomains          []string
+	bypassDomains      []string
+	proxies            map[string]model.ResidentialProxy
+	upstreamHTTPPort   int
+	upstreamSOCKSPort  int
+	useLoopback2       bool
+	eventSeq           atomic.Uint64
+	pinnedHits         atomic.Uint64
+	passthroughHits    atomic.Uint64
+	proxyHits          atomic.Uint64
+	directHits         atomic.Uint64
+	ruleHits           map[string]uint64
+	recent             []RecentEvent // Dedicated Buffer 1: Residential Series hits (never evicted by Clash/Direct)
+	proxyRecent        []RecentEvent // Dedicated Buffer 2a: General Clash proxy hits
+	directRecent       []RecentEvent // Dedicated Buffer 2b: Direct / VPN hits
+	ptMu               sync.Mutex
+	ptConns            map[net.Conn]struct{}
+	ptPortMeta         map[uint16]*PassthroughPortMeta
+	resPortMeta        map[uint16]*ResidentialPortMeta
+	onShortPassthrough func(host string, proc procmap.ProcessInfo)
+}
+
+func NewDispatcher() *Dispatcher {
+	return &Dispatcher{
+		proxies:     map[string]model.ResidentialProxy{},
+		cnDomains:   append([]string(nil), model.DefaultCNDomainSuffixes...),
+		ruleHits:    map[string]uint64{},
+		ptConns:     map[net.Conn]struct{}{},
+		ptPortMeta:  map[uint16]*PassthroughPortMeta{},
+		resPortMeta: map[uint16]*ResidentialPortMeta{},
+	}
+}
+
+func (d *Dispatcher) SetShortPassthroughHandler(fn func(host string, proc procmap.ProcessInfo)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onShortPassthrough = fn
+}
+
+func (d *Dispatcher) Port() int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.ln == nil {
+		return 0
+	}
+	return d.listenPort
+}
+
+func (d *Dispatcher) Start(port int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ln != nil && d.listenPort == port {
+		return nil
+	}
+	if d.ln != nil {
+		_ = d.ln.Close()
+		d.ln = nil
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+	if err != nil {
+		return fmt.Errorf("监听本地分流端口 %d 失败: %w", port, err)
+	}
+	d.ln = ln
+	d.listenPort = port
+	go d.acceptLoop(ln)
+	return nil
+}
+
+func (d *Dispatcher) Stop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ln != nil {
+		_ = d.ln.Close()
+		d.ln = nil
+	}
+}
+
+func (d *Dispatcher) SetCustomRules(customRules []model.ClashCustomRule) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.customRules = append([]model.ClashCustomRule(nil), customRules...)
+}
+
+func (d *Dispatcher) SetCNDomains(cnDomains []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cnDomains = append([]string(nil), cnDomains...)
+}
+
+func (d *Dispatcher) SetBypassDomains(bypassDomains []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.bypassDomains = append([]string(nil), bypassDomains...)
+}
+
+func (d *Dispatcher) UpdateRouting(appRules []model.AppRule, domainGroups []model.DomainRuleGroup, proxies []model.ResidentialProxy, upstreamHTTPPort, upstreamSOCKSPort int, useLoopback2 bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.rules = append([]model.AppRule(nil), appRules...)
+	d.domainGroups = append([]model.DomainRuleGroup(nil), domainGroups...)
+	pm := make(map[string]model.ResidentialProxy, len(proxies))
+	for _, p := range proxies {
+		pm[p.ID] = p
+	}
+	d.proxies = pm
+	d.upstreamHTTPPort = upstreamHTTPPort
+	d.upstreamSOCKSPort = upstreamSOCKSPort
+	d.useLoopback2 = useLoopback2
+}
+
+func (d *Dispatcher) ClearStats() {
+	d.pinnedHits.Store(0)
+	d.passthroughHits.Store(0)
+	d.proxyHits.Store(0)
+	d.directHits.Store(0)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.ruleHits = map[string]uint64{}
+	d.recent = nil
+	d.proxyRecent = nil
+	d.directRecent = nil
+}
+
+type StatsSnapshot struct {
+	PinnedHits      uint64            `json:"pinned_hits"`
+	PassthroughHits uint64            `json:"passthrough_hits"`
+	ProxyHits       uint64            `json:"proxy_hits"`
+	DirectHits      uint64            `json:"direct_hits"`
+	RuleHits        map[string]uint64 `json:"rule_hits"`
+	RecentEvents    []RecentEvent     `json:"recent_events"`
+	GeneralEvents   []RecentEvent     `json:"general_events"`
+}
+
+func (d *Dispatcher) Stats() StatsSnapshot {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	rh := make(map[string]uint64, len(d.ruleHits))
+	for k, v := range d.ruleHits {
+		rh[k] = v
+	}
+	ev := append([]RecentEvent(nil), d.recent...)
+	gen := make([]RecentEvent, 0, len(d.proxyRecent)+len(d.directRecent))
+	gen = append(gen, d.proxyRecent...)
+	gen = append(gen, d.directRecent...)
+	sort.Slice(gen, func(i, j int) bool {
+		return gen[i].Seq > gen[j].Seq
+	})
+	return StatsSnapshot{
+		PinnedHits:      d.pinnedHits.Load(),
+		PassthroughHits: d.passthroughHits.Load(),
+		ProxyHits:       d.proxyHits.Load(),
+		DirectHits:      d.directHits.Load(),
+		RuleHits:        rh,
+		RecentEvents:    ev,
+		GeneralEvents:   gen,
+	}
+}
+
+func (d *Dispatcher) acceptLoop(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go d.handleConn(conn)
+	}
+}
+
+func (d *Dispatcher) handleConn(client net.Conn) {
+	defer client.Close()
+
+	tcpAddr, ok := client.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return
+	}
+	clientPort := uint16(tcpAddr.Port)
+
+	d.mu.RLock()
+	rules := d.rules
+	domainGroups := d.domainGroups
+	customRules := d.customRules
+	cnDomains := d.cnDomains
+	bypassDomains := d.bypassDomains
+	proxies := d.proxies
+	httpPort := d.upstreamHTTPPort
+	socksPort := d.upstreamSOCKSPort
+	useLo2 := d.useLoopback2
+	d.mu.RUnlock()
+
+	var clientReader io.Reader = client
+	var passthroughHost string
+	var cachedProc *procmap.ProcessInfo
+	targetPort := httpPort
+	if targetPort <= 0 {
+		targetPort = socksPort
+	}
+
+	// 1. Pinned App attribution first (with safe CN / private-IP bypass when an upstream Clash/direct port is available)
+	match := procmap.MatchClientPort(clientPort, rules)
+	if match.Matched {
+		if proxyCfg, exists := proxies[match.Rule.ProxyID]; exists && proxyCfg.LocalPort > 0 {
+			useRes := true
+			br := bufio.NewReaderSize(client, 8192)
+			_ = client.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+			first, peekErr := br.Peek(1)
+			_ = client.SetReadDeadline(time.Time{})
+			clientReader = br
+
+			if peekErr == nil && len(first) == 1 && first[0] != 0x05 && first[0] != 0x04 {
+				prefixBytes, host := peekHTTPProxyHost(br)
+				passthroughHost = host
+				clientReader = io.MultiReader(bytes.NewReader(prefixBytes), br)
+				if targetPort > 0 && isSafeCNOrPrivateHost(host, bypassDomains, domainGroups, customRules, cnDomains) {
+					useRes = false
+					bundle, dispName := procmap.ExtractOuterAppBundle(match.ExecPath)
+					cachedProc = &procmap.ProcessInfo{
+						PID:           match.PID,
+						ProcessName:   dispName,
+						AppBundlePath: bundle,
+						ExecPath:      match.ExecPath,
+					}
+				}
+			}
+			if useRes {
+				bundle, dispName := procmap.ExtractOuterAppBundle(match.ExecPath)
+				targetLabel := passthroughHost
+				if targetLabel == "" {
+					targetLabel = filepath.Base(match.ExecPath)
+				}
+				d.RecordCustomHit("app", match.Rule.ID, match.Rule.AppName, dispName, bundle, targetLabel, proxyCfg.Name, match.PID)
+				targetAddr := "127.0.0.1:" + strconv.Itoa(proxyCfg.LocalPort)
+				upstream, err := net.DialTimeout("tcp4", targetAddr, 5*time.Second)
+				if err != nil {
+					return
+				}
+				var upPort uint16
+				if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
+					upPort = uint16(la.Port)
+				}
+				d.RegisterResidentialPort(upPort, ResidentialPortMeta{
+					MatchType:  "app",
+					SeriesID:   match.Rule.ID,
+					SeriesName: match.Rule.AppName,
+					Host:       passthroughHost,
+					ProxyID:    proxyCfg.ID,
+					ProxyName:  proxyCfg.Name,
+					Proc: procmap.ProcessInfo{
+						PID:           match.PID,
+						ProcessName:   dispName,
+						AppBundlePath: bundle,
+						ExecPath:      match.ExecPath,
+					},
+				})
+				defer func() {
+					_ = upstream.Close()
+					d.FinishResidentialPort(upPort)
+				}()
+				pipeBidirectional(client, upstream, clientReader)
+				return
+			}
+		}
+	}
+
+	// 2. Domain-based routing (from enabled Series) for unpinned apps such as browsers
+	if len(domainGroups) > 0 && passthroughHost == "" {
+		br := bufio.NewReaderSize(client, 8192)
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		first, peekErr := br.Peek(1)
+		if peekErr == nil && len(first) == 1 {
+			if first[0] == 0x05 {
+				handled := d.handleSOCKS5DomainDispatch(client, br, clientPort, bypassDomains, domainGroups, proxies, socksPort, httpPort, useLo2)
+				if handled {
+					return
+				}
+				_ = client.SetReadDeadline(time.Time{})
+				clientReader = br
+			} else if first[0] != 0x04 {
+				prefixBytes, host := peekHTTPProxyHost(br)
+				passthroughHost = host
+				_ = client.SetReadDeadline(time.Time{})
+				clientReader = io.MultiReader(bytes.NewReader(prefixBytes), br)
+				if host != "" && !model.MatchDomainSuffixList(host, bypassDomains) {
+					if matched, grp := model.MatchDomain(host, domainGroups); matched {
+						if proxyCfg, exists := proxies[grp.ProxyID]; exists && proxyCfg.LocalPort > 0 {
+							pinfo := procmap.LookupClientProcess(clientPort)
+							d.RecordCustomHit("domain", grp.SeriesID, grp.SeriesName, pinfo.ProcessName, pinfo.AppBundlePath, host, proxyCfg.Name, pinfo.PID)
+							upstream, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(proxyCfg.LocalPort), 5*time.Second)
+							if err != nil {
+								return
+							}
+							var upPort uint16
+							if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
+								upPort = uint16(la.Port)
+							}
+							d.RegisterResidentialPort(upPort, ResidentialPortMeta{
+								MatchType:  "domain",
+								SeriesID:   grp.SeriesID,
+								SeriesName: grp.SeriesName,
+								Host:       host,
+								ProxyID:    proxyCfg.ID,
+								ProxyName:  proxyCfg.Name,
+								Proc:       pinfo,
+							})
+							defer func() {
+								_ = upstream.Close()
+								d.FinishResidentialPort(upPort)
+							}()
+							pipeBidirectional(client, upstream, clientReader)
+							return
+						}
+					}
+				}
+			} else {
+				_ = client.SetReadDeadline(time.Time{})
+				if socksPort > 0 {
+					targetPort = socksPort
+				}
+				clientReader = br
+			}
+		} else {
+			_ = client.SetReadDeadline(time.Time{})
+			clientReader = br
+		}
+	} else if len(domainGroups) == 0 && passthroughHost == "" && targetPort > 0 {
+		br := bufio.NewReaderSize(client, 8192)
+		_ = client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if b, err := br.Peek(1); err == nil && len(b) == 1 {
+			if b[0] == 0x04 || b[0] == 0x05 {
+				if socksPort > 0 {
+					targetPort = socksPort
+				}
+				_ = client.SetReadDeadline(time.Time{})
+				clientReader = br
+			} else {
+				prefixBytes, host := peekHTTPProxyHost(br)
+				passthroughHost = host
+				_ = client.SetReadDeadline(time.Time{})
+				clientReader = io.MultiReader(bytes.NewReader(prefixBytes), br)
+			}
+		} else {
+			_ = client.SetReadDeadline(time.Time{})
+			clientReader = br
+		}
+	}
+
+	if targetPort <= 0 {
+		return
+	}
+	d.passthroughHits.Add(1)
+	var pinfo procmap.ProcessInfo
+	if cachedProc != nil {
+		pinfo = *cachedProc
+	} else {
+		pinfo = procmap.LookupClientProcess(clientPort)
+	}
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	if useLo2 {
+		dialer.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 0}
+	}
+	upstream, err := dialer.Dial("tcp4", "127.0.0.1:"+strconv.Itoa(targetPort))
+	if err != nil {
+		return
+	}
+	var upPort uint16
+	if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
+		upPort = uint16(la.Port)
+	}
+	meta := d.registerPassthroughPort(upPort, passthroughHost, pinfo)
+	d.trackPassthrough(client, upstream, true)
+	defer func() {
+		d.trackPassthrough(client, upstream, false)
+		_ = upstream.Close()
+		d.finishPassthroughPort(upPort, meta)
+	}()
+	pipeBidirectional(client, upstream, clientReader)
+}
+
+func (d *Dispatcher) trackPassthrough(c1, c2 net.Conn, add bool) {
+	d.ptMu.Lock()
+	defer d.ptMu.Unlock()
+	if d.ptConns == nil {
+		d.ptConns = map[net.Conn]struct{}{}
+	}
+	if add {
+		d.ptConns[c1] = struct{}{}
+		d.ptConns[c2] = struct{}{}
+	} else {
+		delete(d.ptConns, c1)
+		delete(d.ptConns, c2)
+	}
+}
+
+// ClosePassthroughConnections closes idle/pooled passthrough connections so browsers cut over immediately when switching nodes/modes.
+func (d *Dispatcher) ClosePassthroughConnections() {
+	d.ptMu.Lock()
+	conns := make([]net.Conn, 0, len(d.ptConns))
+	for c := range d.ptConns {
+		conns = append(conns, c)
+	}
+	d.ptConns = map[net.Conn]struct{}{}
+	d.ptMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func isSafeCNOrPrivateHost(host string, bypassDomains []string, domainGroups []model.DomainRuleGroup, customRules []model.ClashCustomRule, cnDomains []string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+	}
+	if model.MatchDomainSuffixList(h, bypassDomains) {
+		return true
+	}
+	if matched, _ := model.MatchDomain(h, domainGroups); matched {
+		return false
+	}
+	if model.MatchCustomDirectHost(h, customRules) {
+		return true
+	}
+	return model.MatchCNDomain(h, cnDomains)
+}
+
+func (d *Dispatcher) handleSOCKS5DomainDispatch(
+	client net.Conn,
+	br *bufio.Reader,
+	clientPort uint16,
+	bypassDomains []string,
+	domainGroups []model.DomainRuleGroup,
+	proxies map[string]model.ResidentialProxy,
+	socksPort, httpPort int,
+	useLo2 bool,
+) bool {
+	var hdr [2]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil || hdr[0] != 0x05 || hdr[1] == 0 {
+		return false
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(br, methods); err != nil {
+		return false
+	}
+	supportsNoAuth := false
+	for _, m := range methods {
+		if m == 0x00 {
+			supportsNoAuth = true
+			break
+		}
+	}
+	if !supportsNoAuth {
+		_, _ = client.Write([]byte{0x05, 0xFF})
+		return true
+	}
+	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+		return true
+	}
+
+	var reqHdr [4]byte
+	if _, err := io.ReadFull(br, reqHdr[:]); err != nil {
+		return true
+	}
+	var rawReq bytes.Buffer
+	rawReq.Write(reqHdr[:])
+
+	var host string
+	switch reqHdr[3] {
+	case 0x01:
+		var ip4 [4]byte
+		if _, err := io.ReadFull(br, ip4[:]); err != nil {
+			return true
+		}
+		rawReq.Write(ip4[:])
+		host = net.IP(ip4[:]).String()
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(br, l[:]); err != nil {
+			return true
+		}
+		dom := make([]byte, l[0])
+		if _, err := io.ReadFull(br, dom); err != nil {
+			return true
+		}
+		rawReq.WriteByte(l[0])
+		rawReq.Write(dom)
+		host = string(dom)
+	case 0x04:
+		var ip6 [16]byte
+		if _, err := io.ReadFull(br, ip6[:]); err != nil {
+			return true
+		}
+		rawReq.Write(ip6[:])
+		host = net.IP(ip6[:]).String()
+	default:
+		return true
+	}
+	var pBytes [2]byte
+	if _, err := io.ReadFull(br, pBytes[:]); err != nil {
+		return true
+	}
+	rawReq.Write(pBytes[:])
+	_ = client.SetReadDeadline(time.Time{})
+
+	var upstream net.Conn
+	var err error
+	if reqHdr[1] == 0x01 && !model.MatchDomainSuffixList(host, bypassDomains) {
+		if matched, grp := model.MatchDomain(host, domainGroups); matched {
+			if proxyCfg, exists := proxies[grp.ProxyID]; exists && proxyCfg.LocalPort > 0 {
+				pinfo := procmap.LookupClientProcess(clientPort)
+				d.RecordCustomHit("domain", grp.SeriesID, grp.SeriesName, pinfo.ProcessName, pinfo.AppBundlePath, host, proxyCfg.Name, pinfo.PID)
+				upstream, err = net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(proxyCfg.LocalPort), 5*time.Second)
+				if err != nil {
+					return true
+				}
+				var upPort uint16
+				if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
+					upPort = uint16(la.Port)
+				}
+				d.RegisterResidentialPort(upPort, ResidentialPortMeta{
+					MatchType:  "domain",
+					SeriesID:   grp.SeriesID,
+					SeriesName: grp.SeriesName,
+					Host:       host,
+					ProxyID:    proxyCfg.ID,
+					ProxyName:  proxyCfg.Name,
+					Proc:       pinfo,
+				})
+				defer func() {
+					_ = upstream.Close()
+					d.FinishResidentialPort(upPort)
+				}()
+				if !forwardSOCKS5Request(upstream, rawReq.Bytes()) {
+					return true
+				}
+				pipeBidirectional(client, upstream, br)
+				return true
+			}
+		}
+	}
+
+	fbPort := socksPort
+	if fbPort <= 0 {
+		fbPort = httpPort
+	}
+	if fbPort <= 0 {
+		return true
+	}
+	d.passthroughHits.Add(1)
+	pinfo := procmap.LookupClientProcess(clientPort)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	if useLo2 {
+		dialer.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 0}
+	}
+	upstream, err = dialer.Dial("tcp4", "127.0.0.1:"+strconv.Itoa(fbPort))
+	if err != nil {
+		return true
+	}
+	var upPort uint16
+	if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
+		upPort = uint16(la.Port)
+	}
+	meta := d.registerPassthroughPort(upPort, host, pinfo)
+	defer func() {
+		_ = upstream.Close()
+		d.finishPassthroughPort(upPort, meta)
+	}()
+	if !forwardSOCKS5Request(upstream, rawReq.Bytes()) {
+		return true
+	}
+	pipeBidirectional(client, upstream, br)
+	return true
+}
+
+func forwardSOCKS5Request(upstream net.Conn, rawReq []byte) bool {
+	if _, err := upstream.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return false
+	}
+	var resp [2]byte
+	if _, err := io.ReadFull(upstream, resp[:]); err != nil || resp[0] != 0x05 || resp[1] != 0x00 {
+		return false
+	}
+	_, err := upstream.Write(rawReq)
+	return err == nil
+}
+
+func peekHTTPProxyHost(br *bufio.Reader) ([]byte, string) {
+	var buf bytes.Buffer
+	var reqTargetHost, hostHeader string
+	lineIdx := 0
+	for buf.Len() < 8192 {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			buf.Write(line)
+			trimmed := strings.TrimRight(string(line), "\r\n")
+			if lineIdx == 0 {
+				fields := strings.Fields(trimmed)
+				if len(fields) >= 2 {
+					if strings.EqualFold(fields[0], "CONNECT") {
+						reqTargetHost = stripPortFromHost(fields[1])
+					} else if strings.Contains(fields[1], "://") {
+						if u, uErr := url.Parse(fields[1]); uErr == nil && u.Hostname() != "" {
+							reqTargetHost = strings.ToLower(u.Hostname())
+						}
+					}
+				}
+			} else if trimmed == "" {
+				break
+			} else if len(trimmed) > 5 && strings.EqualFold(trimmed[:5], "host:") {
+				hostHeader = stripPortFromHost(strings.TrimSpace(trimmed[5:]))
+			}
+			lineIdx++
+		}
+		if err != nil {
+			break
+		}
+	}
+	host := reqTargetHost
+	if host == "" {
+		host = hostHeader
+	}
+	return buf.Bytes(), host
+}
+
+func stripPortFromHost(v string) string {
+	v = strings.TrimSpace(v)
+	if h, _, err := net.SplitHostPort(v); err == nil {
+		v = h
+	}
+	return strings.ToLower(strings.Trim(v, "[]"))
+}
+
+func (d *Dispatcher) registerPassthroughPort(upPort uint16, host string, proc procmap.ProcessInfo) *PassthroughPortMeta {
+	if upPort == 0 {
+		return nil
+	}
+	meta := &PassthroughPortMeta{
+		Host: host,
+		Proc: proc,
+	}
+	now := time.Now().Unix()
+	d.ptMu.Lock()
+	if d.ptPortMeta == nil {
+		d.ptPortMeta = map[uint16]*PassthroughPortMeta{}
+	}
+	// Prune stale closed entries older than 6 seconds
+	if len(d.ptPortMeta) > 256 {
+		for k, v := range d.ptPortMeta {
+			if v.ClosedAtUnix > 0 && now-v.ClosedAtUnix > 6 {
+				delete(d.ptPortMeta, k)
+			}
+		}
+	}
+	d.ptPortMeta[upPort] = meta
+	d.ptMu.Unlock()
+	return meta
+}
+
+func (d *Dispatcher) finishPassthroughPort(upPort uint16, meta *PassthroughPortMeta) {
+	if meta == nil {
+		return
+	}
+	d.ptMu.Lock()
+	seen := meta.SeenByKernel
+	meta.ClosedAtUnix = time.Now().Unix()
+	d.ptMu.Unlock()
+
+	if !seen && meta.Host != "" {
+		d.mu.RLock()
+		fn := d.onShortPassthrough
+		d.mu.RUnlock()
+		if fn != nil {
+			fn(meta.Host, meta.Proc)
+		}
+	}
+}
+
+// ResolvePassthroughPort returns the original client ProcessInfo for a local Dispatcher->sing-box socket port
+// and marks it as seen by sing-box so short-lived fallback won't duplicate it.
+func (d *Dispatcher) ResolvePassthroughPort(upPort uint16) (procmap.ProcessInfo, bool) {
+	if upPort == 0 {
+		return procmap.ProcessInfo{}, false
+	}
+	d.ptMu.Lock()
+	defer d.ptMu.Unlock()
+	meta, ok := d.ptPortMeta[upPort]
+	if !ok || meta == nil {
+		return procmap.ProcessInfo{}, false
+	}
+	meta.SeenByKernel = true
+	return meta.Proc, true
+}
+
+func (d *Dispatcher) RegisterResidentialPort(upPort uint16, meta ResidentialPortMeta) {
+	if upPort == 0 {
+		return
+	}
+	now := time.Now().Unix()
+	cp := meta
+	d.ptMu.Lock()
+	if d.resPortMeta == nil {
+		d.resPortMeta = map[uint16]*ResidentialPortMeta{}
+	}
+	if len(d.resPortMeta) > 256 {
+		for k, v := range d.resPortMeta {
+			if v.ClosedAtUnix > 0 && now-v.ClosedAtUnix > 12 {
+				delete(d.resPortMeta, k)
+			}
+		}
+	}
+	d.resPortMeta[upPort] = &cp
+	d.ptMu.Unlock()
+}
+
+func (d *Dispatcher) FinishResidentialPort(upPort uint16) {
+	if upPort == 0 {
+		return
+	}
+	d.ptMu.Lock()
+	if meta, ok := d.resPortMeta[upPort]; ok && meta != nil {
+		meta.ClosedAtUnix = time.Now().Unix()
+	}
+	d.ptMu.Unlock()
+}
+
+func (d *Dispatcher) ResolveResidentialPort(upPort uint16) (ResidentialPortMeta, bool) {
+	if upPort == 0 {
+		return ResidentialPortMeta{}, false
+	}
+	d.ptMu.Lock()
+	defer d.ptMu.Unlock()
+	meta, ok := d.resPortMeta[upPort]
+	if !ok || meta == nil {
+		return ResidentialPortMeta{}, false
+	}
+	return *meta, true
+}
+
+func (d *Dispatcher) RecordCustomHit(matchType, seriesID, seriesName, sourceApp, sourceIcon, target, proxyName string, pid int) {
+	seq := d.eventSeq.Add(1)
+	d.pinnedHits.Add(1)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if seriesID != "" {
+		d.ruleHits[seriesID]++
+	}
+	ev := RecentEvent{
+		Seq:        seq,
+		Category:   "residential",
+		Time:       time.Now().Format("15:04:05"),
+		MatchType:  matchType,
+		SeriesID:   seriesID,
+		SeriesName: seriesName,
+		SourceApp:  sourceApp,
+		SourceIcon: sourceIcon,
+		Target:     target,
+		ProxyName:  proxyName,
+		PID:        pid,
+	}
+	d.recent = append([]RecentEvent{ev}, d.recent...)
+	if len(d.recent) > 120 {
+		d.recent = d.recent[:120]
+	}
+}
+
+// RecordGeneralHit appends a general proxy ("proxy") or direct ("direct") connection into its isolated ring buffer.
+func (d *Dispatcher) RecordGeneralHit(category, ruleLabel, sourceApp, sourceIcon, target, exitName string, pid int) {
+	seq := d.eventSeq.Add(1)
+	if category == "direct" {
+		d.directHits.Add(1)
+	} else {
+		category = "proxy"
+		d.proxyHits.Add(1)
+	}
+	ev := RecentEvent{
+		Seq:        seq,
+		Category:   category,
+		Time:       time.Now().Format("15:04:05"),
+		MatchType:  category,
+		SeriesName: ruleLabel,
+		SourceApp:  sourceApp,
+		SourceIcon: sourceIcon,
+		Target:     target,
+		ProxyName:  exitName,
+		PID:        pid,
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if category == "direct" {
+		d.directRecent = append([]RecentEvent{ev}, d.directRecent...)
+		if len(d.directRecent) > 120 {
+			d.directRecent = d.directRecent[:120]
+		}
+	} else {
+		d.proxyRecent = append([]RecentEvent{ev}, d.proxyRecent...)
+		if len(d.proxyRecent) > 120 {
+			d.proxyRecent = d.proxyRecent[:120]
+		}
+	}
+}
+
+func pipeBidirectional(client, upstream net.Conn, clientReader io.Reader) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(upstream, clientReader)
+		if tc, ok := upstream.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(client, upstream)
+		if tc, ok := client.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wg.Wait()
+}

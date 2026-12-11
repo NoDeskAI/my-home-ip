@@ -1,0 +1,3825 @@
+package singbox
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"my-home-ip/internal/model"
+	"my-home-ip/internal/netenv"
+	"my-home-ip/internal/procmap"
+)
+
+// HighPriorityTUNRoutes strictly out-prioritize Mihomo/Clash auto-route CIDRs
+// (1.0.0.0/8, 2.0.0.0/7, 4.0.0.0/6, 8.0.0.0/5, 16.0.0.0/4, 32.0.0.0/3, 64.0.0.0/2, 128.0.0.0/1)
+// in the macOS kernel routing table via Longest-Prefix Match (+1 prefix length on every block).
+var HighPriorityTUNRoutes = []string{
+	"1.0.0.0/9", "1.128.0.0/9",
+	"2.0.0.0/8", "3.0.0.0/8",
+	"4.0.0.0/7", "6.0.0.0/7",
+	"8.0.0.0/6", "12.0.0.0/6",
+	"16.0.0.0/5", "24.0.0.0/5",
+	"32.0.0.0/4", "48.0.0.0/4",
+	"64.0.0.0/3", "96.0.0.0/3",
+	"128.0.0.0/2", "192.0.0.0/2",
+}
+
+type Manager struct {
+	mu                sync.Mutex
+	binPath           string
+	workDir           string
+	cfgPath           string
+	logPath           string
+	cmd               *exec.Cmd
+	procDone          chan struct{}
+	lastHash          string
+	lastSelectID      string
+	lastResTransits   map[string]string
+	clashAPIPort      int
+	clashAPISecret    string
+	clashHTTPClient   *http.Client
+	privileged          bool
+	activeTUN           bool
+	tunIfName           string
+	preferredWinTUNName string
+	tunSubnet           string
+	tunFallbackWarn     string
+	ownerUID          int
+	ownerGID          int
+	carryTrafficBytes int64
+	lastKernelBytes   int64
+	logMu             sync.Mutex
+	logReadOffset     int64
+}
+
+func NewManager(binPath, workDir string, privileged bool) *Manager {
+	secBuf := make([]byte, 16)
+	_, _ = rand.Read(secBuf)
+	return &Manager{
+		binPath:        binPath,
+		workDir:        workDir,
+		cfgPath:        filepath.Join(workDir, "sing-box-runtime.json"),
+		logPath:        filepath.Join(workDir, "sing-box.log"),
+		clashAPIPort:   21903,
+		clashAPISecret: hex.EncodeToString(secBuf),
+		clashHTTPClient: &http.Client{
+			Transport: &http.Transport{
+				Proxy:               nil,
+				MaxIdleConns:        8,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     30 * time.Second,
+			},
+			Timeout: 3 * time.Second,
+		},
+		privileged: privileged,
+		ownerUID:   -1,
+		ownerGID:   -1,
+	}
+}
+
+// IsLoopbackPortFree reports whether 127.0.0.1:port can be bound right now.
+func IsLoopbackPortFree(port int) bool {
+	if port <= 0 || port > 65535 {
+		return false
+	}
+	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+// PickFreeLoopbackPort returns preferred if free and not in reserved; otherwise picks an available port in 21920..21996 (fallback 22900..22990).
+func PickFreeLoopbackPort(preferred int, reserved map[int]bool) int {
+	if preferred > 0 && !reserved[preferred] && IsLoopbackPortFree(preferred) {
+		reserved[preferred] = true
+		return preferred
+	}
+	for _, rng := range [][2]int{{21920, 21996}, {22900, 22990}} {
+		for p := rng[0]; p <= rng[1]; p++ {
+			if !reserved[p] && IsLoopbackPortFree(p) {
+				reserved[p] = true
+				return p
+			}
+		}
+	}
+	return preferred
+}
+
+func pickFreeLoopbackPortPair(preferred int, reserved map[int]bool) int {
+	if preferred > 0 && preferred < 65535 &&
+		!reserved[preferred] && !reserved[preferred+1] &&
+		IsLoopbackPortFree(preferred) && IsLoopbackPortFree(preferred+1) {
+		reserved[preferred] = true
+		reserved[preferred+1] = true
+		return preferred
+	}
+	for _, rng := range [][2]int{{21920, 21995}, {22900, 22989}} {
+		for p := rng[0]; p <= rng[1]; p++ {
+			if !reserved[p] && !reserved[p+1] && IsLoopbackPortFree(p) && IsLoopbackPortFree(p+1) {
+				reserved[p] = true
+				reserved[p+1] = true
+				return p
+			}
+		}
+	}
+	return preferred
+}
+
+// IsSameDirSingBoxExecutable reports whether candidatePath points to sing-box (including Windows
+// renamed sing-box.exe.old* in-memory binaries) inside targetDir, normalizing mixed slashes and case.
+func IsSameDirSingBoxExecutable(candidatePath, targetDir string) bool {
+	cand := strings.TrimSpace(strings.ReplaceAll(candidatePath, `\`, "/"))
+	dir := strings.TrimSpace(strings.ReplaceAll(targetDir, `\`, "/"))
+	if cand == "" || dir == "" {
+		return false
+	}
+	cand = strings.TrimRight(cand, "/")
+	dir = strings.TrimRight(dir, "/")
+	slashIdx := strings.LastIndexByte(cand, '/')
+	if slashIdx <= 0 {
+		return false
+	}
+	candDir := cand[:slashIdx]
+	candBase := strings.ToLower(cand[slashIdx+1:])
+	if !strings.EqualFold(candDir, dir) {
+		return false
+	}
+	return candBase == "sing-box.exe" ||
+		candBase == "sing-box" ||
+		strings.HasPrefix(candBase, "sing-box.exe.old") ||
+		strings.HasPrefix(candBase, "sing-box.old")
+}
+
+// IsSameDirDaemonExecutable reports whether candidatePath points to myhomeipd (including Windows
+// renamed myhomeipd.exe.old* in-memory binaries) inside targetDir, normalizing mixed slashes and case.
+func IsSameDirDaemonExecutable(candidatePath, targetDir string) bool {
+	cand := strings.TrimSpace(strings.ReplaceAll(candidatePath, `\`, "/"))
+	dir := strings.TrimSpace(strings.ReplaceAll(targetDir, `\`, "/"))
+	if cand == "" || dir == "" {
+		return false
+	}
+	cand = strings.TrimRight(cand, "/")
+	dir = strings.TrimRight(dir, "/")
+	slashIdx := strings.LastIndexByte(cand, '/')
+	if slashIdx <= 0 {
+		return false
+	}
+	candDir := cand[:slashIdx]
+	candBase := strings.ToLower(cand[slashIdx+1:])
+	if !strings.EqualFold(candDir, dir) {
+		return false
+	}
+	return candBase == "myhomeipd.exe" ||
+		candBase == "myhomeipd" ||
+		strings.HasPrefix(candBase, "myhomeipd.exe.old") ||
+		strings.HasPrefix(candBase, "myhomeipd.old")
+}
+
+func isIPv4AssignedLocally(wantIP string) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip4 := ip.To4(); ip4 != nil && ip4.String() == wantIP {
+			return true
+		}
+	}
+	return false
+}
+
+// SelectCleanTUNSubnet returns the preferred RFC 5737 /30 TUN subnet, falling back to an unused
+// sibling /30 block if 198.51.100.1 is currently bound to another adapter on the host.
+func SelectCleanTUNSubnet(current string, alive bool, isAssigned func(ip string) bool) string {
+	if alive && current != "" {
+		return current
+	}
+	candidates := [][2]string{
+		{"198.51.100.1/30", "198.51.100.1"},
+		{"198.51.100.5/30", "198.51.100.5"},
+		{"198.51.100.9/30", "198.51.100.9"},
+		{"198.51.100.13/30", "198.51.100.13"},
+	}
+	if isAssigned != nil {
+		for _, c := range candidates {
+			if !isAssigned(c[1]) {
+				return c[0]
+			}
+		}
+	}
+	return "198.51.100.1/30"
+}
+
+var knownMyHomeIPTUNNames = []string{
+	"MyHomeIP",
+	"MyHomeIP-Tun1",
+	"MyHomeIP-Tun2",
+	"MyHomeIP-Tun3",
+	"MyHomeIP2",
+	"MyHomeIP3",
+	"MyHomeIP4",
+}
+
+// ComputeSingTunWindowsGUID reproduces SagerNet/sing-tun's deterministic Windows WinTun device GUID
+// (`(*windows.GUID)(unsafe.Pointer(&md5("wintun" + name)[0]))` on little-endian Windows), formatted as
+// lowercase "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}".
+func ComputeSingTunWindowsGUID(name string) string {
+	sum := md5.Sum([]byte("wintun" + name))
+	d1 := binary.LittleEndian.Uint32(sum[0:4])
+	d2 := binary.LittleEndian.Uint16(sum[4:6])
+	d3 := binary.LittleEndian.Uint16(sum[6:8])
+	return fmt.Sprintf("{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+		d1, d2, d3,
+		sum[8], sum[9],
+		sum[10], sum[11], sum[12], sum[13], sum[14], sum[15],
+	)
+}
+
+// IsMyHomeIPWinTunDevice reports whether a Windows SetupAPI network device node is a MyHomeIP-owned
+// WinTun virtual adapter (either by MyHomeIP* friendly name or by exact deterministic sing-tun SWD\WINTUN GUID).
+// Strictly ignores all non-WinTun adapters and third-party WinTun instances (Tailscale, Clash, WireGuard, etc.).
+func IsMyHomeIPWinTunDevice(instanceID, hardwareID, friendlyName, deviceDesc string) bool {
+	instLower := strings.ToLower(strings.TrimSpace(instanceID))
+	hwLower := strings.ToLower(strings.TrimSpace(hardwareID))
+	friendlyLower := strings.ToLower(strings.TrimSpace(friendlyName))
+	descLower := strings.ToLower(strings.TrimSpace(deviceDesc))
+
+	isWinTun := strings.HasPrefix(instLower, `swd\wintun\`) ||
+		strings.Contains(hwLower, "wintun") ||
+		strings.Contains(descLower, "wintun")
+	if !isWinTun {
+		return false
+	}
+	if strings.HasPrefix(friendlyLower, "myhomeip") {
+		return true
+	}
+	for _, cand := range knownMyHomeIPTUNNames {
+		bareGUID := strings.Trim(ComputeSingTunWindowsGUID(cand), "{}")
+		if bareGUID != "" && strings.Contains(instLower, bareGUID) {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildWindowsTUNCandidates returns the ordered list of Windows WinTun adapter names to try.
+// Each name hashes to a distinct sing-tun deterministic SWD\WINTUN GUID, allowing automatic
+// self-healing rotation if an earlier force-killed process wedged a previous GUID in Windows PnP.
+func BuildWindowsTUNCandidates(preferred string) []string {
+	base := []string{"MyHomeIP", "MyHomeIP-Tun1", "MyHomeIP-Tun2", "MyHomeIP-Tun3"}
+	pref := strings.TrimSpace(preferred)
+	if pref == "" {
+		return base
+	}
+	out := make([]string, 0, len(base)+1)
+	out = append(out, pref)
+	for _, c := range base {
+		if !strings.EqualFold(c, pref) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func pickCleanWindowsTUNName(current, preferred string, activeTUNAlive bool) string {
+	if runtime.GOOS != "windows" {
+		return "utun99"
+	}
+	if activeTUNAlive && strings.TrimSpace(current) != "" {
+		return strings.TrimSpace(current)
+	}
+	return BuildWindowsTUNCandidates(preferred)[0]
+}
+
+// EnsureNoOrphans reaps any stale sing-box process from this installation directory when our own managed child is not running.
+func (m *Manager) EnsureNoOrphans() {
+	m.mu.Lock()
+	alive := m.isCmdAliveLocked()
+	bin := m.binPath
+	var keepPID int
+	if alive && m.cmd != nil && m.cmd.Process != nil {
+		keepPID = m.cmd.Process.Pid
+	}
+	m.mu.Unlock()
+	if !alive {
+		ReapOrphanedSingBox(bin, keepPID)
+	}
+}
+
+func (m *Manager) SetOwner(uid, gid int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ownerUID = uid
+	m.ownerGID = gid
+}
+
+func (m *Manager) BinPath() string {
+	return m.binPath
+}
+
+func (m *Manager) fixOwnerLocked(path string) {
+	if os.Geteuid() == 0 && m.ownerUID > 0 {
+		gid := m.ownerGID
+		if gid < 0 {
+			gid = 20
+		}
+		_ = os.Chown(path, m.ownerUID, gid)
+	}
+}
+
+func FindBinary(explicit string) string {
+	if runtime.GOOS == "windows" {
+		candidates := []string{explicit}
+		if exe, err := os.Executable(); err == nil {
+			candidates = append(candidates, filepath.Join(filepath.Dir(exe), "sing-box.exe"))
+		}
+		candidates = append(candidates, "sing-box.exe")
+		for _, c := range candidates {
+			if c == "" {
+				continue
+			}
+			if st, err := os.Stat(c); err == nil && !st.IsDir() {
+				return c
+			}
+		}
+		if p, err := exec.LookPath("sing-box.exe"); err == nil {
+			return p
+		}
+		return ""
+	}
+
+	candidates := []string{explicit}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "sing-box"))
+	}
+	candidates = append(candidates,
+		"/Applications/MyHomeIP.app/Contents/MacOS/sing-box",
+		"/opt/homebrew/bin/sing-box",
+		"/usr/local/bin/sing-box",
+	)
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if st, err := os.Stat(c); err == nil && !st.IsDir() && (st.Mode()&0o111) != 0 {
+			return c
+		}
+	}
+	return ""
+}
+
+func (m *Manager) isCmdAliveLocked() bool {
+	if m.cmd == nil || m.cmd.Process == nil || m.procDone == nil {
+		return false
+	}
+	select {
+	case <-m.procDone:
+		return false
+	default:
+		return true
+	}
+}
+
+func (m *Manager) Running() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.isCmdAliveLocked()
+}
+
+func (m *Manager) TUNRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.isCmdAliveLocked() && m.activeTUN
+}
+
+func (m *Manager) TUNWarning() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.tunFallbackWarn
+}
+
+func (m *Manager) ClearTUNWarning() {
+	m.mu.Lock()
+	m.tunFallbackWarn = ""
+	m.mu.Unlock()
+}
+
+// TUNStartError indicates that starting sing-box with TUN failed while the non-TUN proxy engine
+// remained online so existing system-proxy connectivity is preserved.
+type TUNStartError struct {
+	Err error
+}
+
+func (e *TUNStartError) Error() string {
+	if e == nil || e.Err == nil {
+		return "TUN 虚拟网卡启动失败"
+	}
+	return "TUN 虚拟网卡启动失败: " + e.Err.Error()
+}
+
+func (e *TUNStartError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// SingBoxStartupTimeout returns the maximum readiness wait for sing-box's clash_api control endpoint.
+// On Windows 10/11, wintun.dll has an internal 15s PnP device creation timeout plus NDIS IPv4/route
+// binding time (and sing-box starts clash_api only after all inbounds finish Start()), so 22s gives
+// sufficient headroom while process exit errors are still caught within 55ms.
+func SingBoxStartupTimeout(goos string, withTUN bool) time.Duration {
+	if withTUN {
+		if goos == "windows" {
+			return 22 * time.Second
+		}
+		return 6 * time.Second
+	}
+	return 4 * time.Second
+}
+
+// TUNInterfaceName returns the active or platform-default TUN adapter name ("utun99" on macOS, "MyHomeIP" on Windows).
+func (m *Manager) TUNInterfaceName() string {
+	m.mu.Lock()
+	name := strings.TrimSpace(m.tunIfName)
+	m.mu.Unlock()
+	if name != "" {
+		return name
+	}
+	if runtime.GOOS == "windows" {
+		return "MyHomeIP"
+	}
+	return "utun99"
+}
+
+// BuildConfig constructs a validated sing-box 1.13 configuration supporting BOTH:
+// 1) High-priority Residential Series pinning (apps + domains) when cfg.Enabled is true
+// 2) Built-in standard Clash proxy (rule / global / direct) when cfg.Clash.Enabled is true.
+func BuildConfig(cfg model.AppConfig, env netenv.EnvironmentSnapshot, allowTUN bool, sniBridgePort int) (map[string]any, error) {
+	return BuildConfigWithClashAPI(cfg, env, allowTUN, sniBridgePort, 0, "")
+}
+
+// BuildConfigWithClashAPI builds the sing-box 1.13 runtime config and optionally enables experimental.clash_api.
+func BuildConfigWithClashAPI(cfg model.AppConfig, env netenv.EnvironmentSnapshot, allowTUN bool, sniBridgePort int, clashAPIPort int, clashAPISecret string) (map[string]any, error) {
+	return BuildConfigWithOptions(cfg, env, allowTUN, sniBridgePort, clashAPIPort, clashAPISecret, "")
+}
+
+// BuildConfigWithOptions builds the sing-box 1.13 runtime config with optional custom TUN interface name (or "ifName|subnet").
+func BuildConfigWithOptions(cfg model.AppConfig, env netenv.EnvironmentSnapshot, allowTUN bool, sniBridgePort int, clashAPIPort int, clashAPISecret string, customTUNName string) (map[string]any, error) {
+	return BuildConfigWithWorkDir(cfg, env, allowTUN, sniBridgePort, clashAPIPort, clashAPISecret, customTUNName, "")
+}
+
+// BuildConfigWithWorkDir builds the sing-box 1.13 runtime config, materializing embedded offline GeoSite/GeoIP
+// binary rule-sets (.srs) inside workDir/rulesets (or a shared temp directory when workDir is empty).
+func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot, allowTUN bool, sniBridgePort int, clashAPIPort int, clashAPISecret string, customTUNName string, workDir string) (map[string]any, error) {
+	physNIC := env.PhysicalInterface
+	if physNIC == "" {
+		if runtime.GOOS == "windows" {
+			physNIC = "Ethernet"
+		} else {
+			physNIC = "en0"
+		}
+	}
+	model.NormalizeClashConfig(&cfg.Clash)
+
+	dnsServers := []map[string]any{
+		{
+			"type":   "udp",
+			"tag":    "dns-direct",
+			"server": "223.5.5.5",
+			"detour": "direct-nic",
+		},
+	}
+	dnsRules := []map[string]any{}
+	inbounds := []map[string]any{}
+	outbounds := []map[string]any{
+		{
+			"type":           "direct",
+			"tag":            "direct-nic",
+			"bind_interface": physNIC,
+		},
+	}
+	routeRules := []map[string]any{}
+
+	// 1. Built-in Clash nodes, auto urltest, AI urltest, and live-switchable selectors
+	// Built ahead of residential outbounds so residential proxies in "clash" transit mode can detour directly via "clash-select".
+	var clashNodeTags []string
+	clashTagByID := map[string]string{}
+	for _, cn := range cfg.Clash.Nodes {
+		cTag := clashNodeTag(cn.ID)
+		ob, err := model.BuildClashNodeOutbound(cn, cTag, physNIC)
+		if err != nil || ob == nil {
+			continue
+		}
+		outbounds = append(outbounds, ob)
+		clashNodeTags = append(clashNodeTags, cTag)
+		clashTagByID[cn.ID] = cTag
+	}
+	hasClashNodes := len(clashNodeTags) > 0
+	if hasClashNodes {
+		selOptions := make([]string, 0, len(clashNodeTags)+1)
+		selOptions = append(selOptions, "clash-auto")
+		selOptions = append(selOptions, clashNodeTags...)
+
+		outbounds = append(outbounds,
+			map[string]any{
+				"type":                        "urltest",
+				"tag":                         "clash-auto",
+				"outbounds":                   clashNodeTags,
+				"url":                         "http://www.gstatic.com/generate_204",
+				"interval":                    "3m",
+				"tolerance":                   50,
+				"idle_timeout":                "30m",
+				"interrupt_exist_connections": true,
+			},
+			map[string]any{
+				"type":                        "selector",
+				"tag":                         "clash-select",
+				"outbounds":                   selOptions,
+				"default":                     "clash-auto",
+				"interrupt_exist_connections": true,
+			},
+		)
+	}
+
+	// 2. Residential proxies & dedicated local ports
+	proxyByID := map[string]model.ResidentialProxy{}
+	var localInTags []string
+	var extClashTransitTag string
+	for _, p := range cfg.Proxies {
+		proxyByID[p.ID] = p
+
+		inTag := "in-" + p.ID
+		outTag := "out-" + p.ID
+		dnsTag := "dns-" + p.ID
+		localInTags = append(localInTags, inTag)
+
+		inbounds = append(inbounds, map[string]any{
+			"type":        "mixed",
+			"tag":         inTag,
+			"listen":      "127.0.0.1",
+			"listen_port": p.LocalPort,
+		})
+
+		var detourTag string
+		switch model.EffectiveTransitMode(p) {
+		case model.TransitModeCustom:
+			tTag := "transit-" + p.ID
+			transitOb, err := model.BuildTransitOutbound(p.TransitURI, tTag, physNIC)
+			if err != nil {
+				return nil, fmt.Errorf("住宅代理 [%s] 的前置节点无效: %w", p.Name, err)
+			}
+			outbounds = append(outbounds, transitOb)
+			detourTag = tTag
+		case model.TransitModeDirect:
+			detourTag = ""
+		case model.TransitModeAuto:
+			if hasClashNodes {
+				resSelTag := "res-transit-" + p.ID
+				resSelOpts := make([]string, 0, len(clashNodeTags)+1)
+				resSelOpts = append(resSelOpts, "clash-select")
+				resSelOpts = append(resSelOpts, clashNodeTags...)
+				initDefault := PickInitialResidentialTransitTag(p, cfg.Clash.Nodes, clashTagByID)
+				outbounds = append(outbounds, map[string]any{
+					"type":                        "selector",
+					"tag":                         resSelTag,
+					"outbounds":                   resSelOpts,
+					"default":                     initDefault,
+					"interrupt_exist_connections": true,
+				})
+				detourTag = resSelTag
+			} else if fbPort, isSocks := env.ClashFallbackPort(); fbPort > 0 {
+				if extClashTransitTag == "" {
+					extClashTransitTag = "transit-external-clash"
+					fbOb := map[string]any{
+						"tag":         extClashTransitTag,
+						"server":      "127.0.0.1",
+						"server_port": fbPort,
+					}
+					if isSocks {
+						fbOb["type"] = "socks"
+						fbOb["version"] = "5"
+					} else {
+						fbOb["type"] = "http"
+					}
+					outbounds = append(outbounds, fbOb)
+				}
+				detourTag = extClashTransitTag
+			}
+		default: // model.TransitModeClash: follow current Clash ("常规代理") node dynamically
+			if hasClashNodes {
+				detourTag = "clash-select"
+			} else if fbPort, isSocks := env.ClashFallbackPort(); fbPort > 0 {
+				if extClashTransitTag == "" {
+					extClashTransitTag = "transit-external-clash"
+					fbOb := map[string]any{
+						"tag":         extClashTransitTag,
+						"server":      "127.0.0.1",
+						"server_port": fbPort,
+					}
+					if isSocks {
+						fbOb["type"] = "socks"
+						fbOb["version"] = "5"
+					} else {
+						fbOb["type"] = "http"
+					}
+					outbounds = append(outbounds, fbOb)
+				}
+				detourTag = extClashTransitTag
+			}
+		}
+
+		resOb := buildResidentialOutbound(p, outTag, physNIC, detourTag)
+		outbounds = append(outbounds, resOb)
+
+		dnsServers = append(dnsServers, map[string]any{
+			"type":   "tcp",
+			"tag":    dnsTag,
+			"server": "1.1.1.1",
+			"detour": outTag,
+		})
+	}
+
+	if hasClashNodes {
+		inbounds = append(inbounds, map[string]any{
+			"type":        "mixed",
+			"tag":         "in-clash",
+			"listen":      "127.0.0.1",
+			"listen_port": cfg.Clash.ListenPort,
+		})
+		localInTags = append(localInTags, "in-clash")
+	}
+
+	if len(localInTags) > 0 {
+		routeRules = append(routeRules, map[string]any{
+			"inbound": localInTags,
+			"action":  "sniff",
+		})
+	}
+	for _, p := range cfg.Proxies {
+		routeRules = append(routeRules, map[string]any{
+			"inbound":  []string{"in-" + p.ID},
+			"outbound": "out-" + p.ID,
+		})
+	}
+
+	// Authenticated loopback SOCKS5 probe channel ("in-delay-probe") for Mihomo-style unified-delay 1-RTT measurement
+	// directly over the live sing-box instance without switching clash-select or spawning extra processes.
+	if hasClashNodes && clashAPIPort > 0 && clashAPISecret != "" {
+		probeUsers := make([]map[string]any, 0, len(clashNodeTags))
+		for _, cTag := range clashNodeTags {
+			probeUsers = append(probeUsers, map[string]any{
+				"username": cTag,
+				"password": clashAPISecret,
+			})
+			routeRules = append(routeRules, map[string]any{
+				"inbound":   []string{"in-delay-probe"},
+				"auth_user": []string{cTag},
+				"outbound":  cTag,
+			})
+		}
+		inbounds = append(inbounds, map[string]any{
+			"type":        "socks",
+			"tag":         "in-delay-probe",
+			"listen":      "127.0.0.1",
+			"listen_port": clashAPIPort + 1,
+			"users":       probeUsers,
+		})
+	}
+
+	// Never let proxy/VPN daemons themselves get re-routed or looped when TUN is active.
+	// Combines baseline daemon names, macOS SystemExtensions, built-in VPN daemons, and kernel-discovered
+	// tunnel socket owners (`env.TunnelProcessPaths`) so unknown/custom corporate VPNs never loop into utun99.
+	baseDaemonNames := []string{
+		"verge-mihomo",
+		"mihomo",
+		"clash",
+		"clash-meta",
+		"ClashX",
+		"ClashX Pro",
+		"Surge",
+		"openvpn",
+		"ovpnagent",
+		"ovpnhelper",
+		"ovpncli",
+		"OpenVPN Connect",
+		"OpenVPN Connect Helper",
+		"Tunnelblick",
+		"openvpnstart",
+		"Viscosity",
+		"ViscosityHelper",
+		"WireGuard",
+		"wireguard-go",
+		"tailscaled",
+		"Tailscale",
+		"zerotier-one",
+		"vpnagentd",
+		"anyconnect",
+		"GlobalProtect",
+		"PanGPS",
+		"FortiClient",
+		"Corplink",
+		"CorplinkHelper",
+		"feilian",
+		"EasyConnect",
+		"svpnservice",
+		"ECAgent",
+		"aTrust",
+		"aTrustAgent",
+		"openconnect",
+		"pppd",
+		"racoon",
+	}
+	seenProcName := make(map[string]bool, len(baseDaemonNames)+len(env.TunnelProcessPaths))
+	var procNames []string
+	for _, n := range baseDaemonNames {
+		if n != "" && !seenProcName[n] {
+			seenProcName[n] = true
+			procNames = append(procNames, n)
+		}
+	}
+
+	baseDaemonPaths := []string{
+		"/usr/sbin/pppd",
+		"/usr/sbin/racoon",
+		"/usr/libexec/nesessionmanager",
+		"/usr/libexec/neagent",
+	}
+	seenProcPath := make(map[string]bool, len(baseDaemonPaths)+len(env.TunnelProcessPaths)+len(env.VPNTunnels))
+	var procPaths []string
+	addDaemonPath := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || !strings.HasPrefix(p, "/") {
+			return
+		}
+		if !seenProcPath[p] {
+			seenProcPath[p] = true
+			procPaths = append(procPaths, p)
+		}
+		if base := filepath.Base(p); base != "" && base != "." && base != "/" && !seenProcName[base] {
+			seenProcName[base] = true
+			procNames = append(procNames, base)
+		}
+	}
+	for _, p := range baseDaemonPaths {
+		addDaemonPath(p)
+	}
+	for _, p := range env.TunnelProcessPaths {
+		addDaemonPath(p)
+	}
+	for _, vt := range env.VPNTunnels {
+		addDaemonPath(vt.OwnerPath)
+	}
+
+	if runtime.GOOS == "windows" {
+		winDaemonNames := []string{
+			"sing-box.exe",
+			"verge-mihomo.exe",
+			"mihomo.exe",
+			"clash.exe",
+			"clash-meta.exe",
+			"Clash for Windows.exe",
+			"v2rayN.exe",
+			"openvpn.exe",
+			"openvpnserv.exe",
+			"ovpnagent.exe",
+			"wireguard.exe",
+			"tailscaled.exe",
+			"tailscale-ipn.exe",
+			"zerotier-one_x64.exe",
+			"vpnagent.exe",
+			"vpnui.exe",
+			"PanGPS.exe",
+			"PanGPA.exe",
+			"FortiTray.exe",
+			"FortiESNAC.exe",
+			"SangforPromoteService.exe",
+			"EasyConnect.exe",
+			"ECAgent.exe",
+			"aTrustAgent.exe",
+			"Corplink.exe",
+			"feilian.exe",
+		}
+		routeRules = append(routeRules, map[string]any{
+			"process_name": winDaemonNames,
+			"outbound":     "direct-nic",
+		})
+	} else {
+		routeRules = append(routeRules,
+			map[string]any{
+				"process_name": procNames,
+				"outbound":     "direct-nic",
+			},
+			map[string]any{
+				"process_path": procPaths,
+				"outbound":     "direct-nic",
+			},
+			map[string]any{
+				"process_path_regex": []string{
+					`^/Library/SystemExtensions/`,
+					`^/Applications/OpenVPN Connect/`,
+					`^/Library/Frameworks/OpenVPNConnect\.framework/`,
+					`^/Library/Frameworks/OVPNHelper\.framework/`,
+					`^/Applications/Tunnelblick\.app/`,
+					`^/Applications/Viscosity\.app/`,
+					`^/Applications/WireGuard\.app/`,
+					`^/Applications/Tailscale\.app/`,
+					`^/opt/cisco/`,
+				},
+				"outbound": "direct-nic",
+			},
+		)
+	}
+
+	bypassDomains, bypassCIDRs := model.SplitBypassDomainsAndCIDRs(model.EffectiveBypassEntries(cfg))
+	if len(bypassDomains) > 0 {
+		dnsRules = append(dnsRules, map[string]any{
+			"domain_suffix": bypassDomains,
+			"server":        "dns-direct",
+		})
+		// Resolve bypass domains ahead of VPN tunnel CIDR rules so internal corporate domains
+		// (e.g. oa.corp.internal -> 10.4.0.10 on utun5) automatically match vt.Routes and bind to utun5!
+		routeRules = append(routeRules, map[string]any{
+			"domain_suffix": bypassDomains,
+			"action":        "resolve",
+		})
+	}
+
+	// Active corporate/third-party VPN tunnels (e.g. OpenVPN Connect utun5) keep their pushed routes & Split-DNS
+	// bound directly to their utun interface ahead of ip_is_private, pinned apps, and Clash rules.
+	for _, vt := range env.VPNTunnels {
+		if vt.Interface == "" || len(vt.Routes) == 0 {
+			continue
+		}
+		vpnOutTag := "direct-vpn-" + vt.Interface
+		outbounds = append(outbounds, map[string]any{
+			"type":           "direct",
+			"tag":            vpnOutTag,
+			"bind_interface": vt.Interface,
+		})
+		if len(vt.DNSServers) > 0 && len(vt.DNSDomains) > 0 {
+			vpnDNSTag := "dns-vpn-" + vt.Interface
+			dnsServers = append(dnsServers, map[string]any{
+				"type":   "udp",
+				"tag":    vpnDNSTag,
+				"server": vt.DNSServers[0],
+				"detour": vpnOutTag,
+			})
+			dnsRules = append([]map[string]any{{
+				"domain_suffix": vt.DNSDomains,
+				"server":        vpnDNSTag,
+			}}, dnsRules...)
+			routeRules = append(routeRules, map[string]any{
+				"domain_suffix": vt.DNSDomains,
+				"outbound":      vpnOutTag,
+			})
+		}
+		routeRules = append(routeRules, map[string]any{
+			"ip_cidr":  vt.Routes,
+			"outbound": vpnOutTag,
+		})
+	}
+
+	// Private LAN / loopback & explicit bypass pool always direct — must precede pinned app rules and series rules.
+	routeRules = append(routeRules, map[string]any{
+		"ip_is_private": true,
+		"outbound":      "direct-nic",
+	})
+	if len(bypassDomains) > 0 {
+		routeRules = append(routeRules, map[string]any{
+			"domain_suffix": bypassDomains,
+			"outbound":      "direct-nic",
+		})
+	}
+	if len(bypassCIDRs) > 0 {
+		routeRules = append(routeRules, map[string]any{
+			"ip_cidr":  bypassCIDRs,
+			"outbound": "direct-nic",
+		})
+	}
+
+	// 3. Evaluate Residential Series ONLY when master residential switch (cfg.Enabled) is ON
+	var effApps []model.AppRule
+	var domGroups []model.DomainRuleGroup
+	if cfg.Enabled {
+		effApps = model.EffectiveAppRules(cfg)
+		domGroups = model.EffectiveDomainRules(cfg)
+	}
+
+	var pinnedRegexes []string
+	var pinnedRouteRules []map[string]any
+	addedBridgeOutbounds := map[string]bool{}
+	for _, r := range effApps {
+		p, ok := proxyByID[r.ProxyID]
+		if !ok {
+			continue
+		}
+		regexStr := appPathRegex(r.AppPath)
+		pinnedRegexes = append(pinnedRegexes, regexStr)
+		dnsRules = append(dnsRules, map[string]any{
+			"process_path_regex": []string{regexStr},
+			"server":             "dns-" + p.ID,
+		})
+		if sniBridgePort > 0 {
+			bridgeTag := "sni-bridge-" + r.ID
+			if !addedBridgeOutbounds[bridgeTag] {
+				addedBridgeOutbounds[bridgeTag] = true
+				outbounds = append(outbounds, map[string]any{
+					"type":        "socks",
+					"tag":         bridgeTag,
+					"server":      "127.0.0.1",
+					"server_port": sniBridgePort,
+					"version":     "5",
+					"username":    r.ID,
+					"password":    p.ID,
+				})
+			}
+			pinnedRouteRules = append(pinnedRouteRules,
+				map[string]any{
+					"process_path_regex": []string{regexStr},
+					"network":            []string{"tcp"},
+					"outbound":           bridgeTag,
+				},
+				map[string]any{
+					"process_path_regex": []string{regexStr},
+					"outbound":           "out-" + p.ID,
+				},
+			)
+		} else {
+			pinnedRouteRules = append(pinnedRouteRules, map[string]any{
+				"process_path_regex": []string{regexStr},
+				"outbound":           "out-" + p.ID,
+			})
+		}
+	}
+
+	clashActive := cfg.Clash.Enabled && hasClashNodes
+	resNeedTUN := cfg.Enabled && cfg.TunEnabled && (len(pinnedRegexes) > 0 || len(domGroups) > 0)
+	clashNeedTUN := clashActive && cfg.TunEnabled
+	wantTUN := allowTUN && (resNeedTUN || clashNeedTUN)
+
+	if wantTUN && (len(domGroups) > 0 || clashNeedTUN) {
+		routeRules = append(routeRules,
+			map[string]any{
+				"inbound":  []string{"tun-myhomeip"},
+				"protocol": "dns",
+				"action":   "hijack-dns",
+			},
+			map[string]any{
+				"inbound": []string{"tun-myhomeip"},
+				"network": []string{"tcp", "udp"},
+				"port":    []int{80, 443},
+				"action":  "sniff",
+			},
+		)
+		if len(bypassDomains) > 0 {
+			routeRules = append(routeRules, map[string]any{
+				"inbound":       []string{"tun-myhomeip"},
+				"domain_suffix": bypassDomains,
+				"outbound":      "direct-nic",
+			})
+		}
+	}
+
+	// Build safe CN suffix list from user's editable CN domain list (converted to wire-level Punycode ASCII),
+	// excluding any domain claimed by an enabled Residential Series.
+	safeCNSuffixes := excludeSeriesMatched(model.ToASCIIDomainSlice(model.EffectiveCNDomains(cfg.Clash)), domGroups)
+
+	// Before Pinned Apps: keep domestic CN domains & custom DIRECT domains on direct-nic for pinned apps
+	// so e.g. Antigravity calling npmmirror.com or gcloudcache.com never gets rejected by US residential SOCKS5.
+	if len(pinnedRegexes) > 0 {
+		safePinnedCN := excludeCustomNonDirect(safeCNSuffixes, cfg.Clash.CustomRules)
+		allowPinnedHanziRegex := len(safePinnedCN) > 0 && !hasNonDirectHanziRule(domGroups, cfg.Clash.CustomRules)
+		if !clashActive && len(safePinnedCN) > 0 {
+			dnsRules = append(dnsRules, map[string]any{
+				"domain_suffix": safePinnedCN,
+				"server":        "dns-direct",
+			})
+			if allowPinnedHanziRegex {
+				dnsRules = append(dnsRules, map[string]any{
+					"domain_regex": []string{model.ChineseHanziPunycodeRegex},
+					"server":       "dns-direct",
+				})
+			}
+		}
+		appendCustomPinnedDirectRules(&dnsRules, &routeRules, pinnedRegexes, cfg.Clash.CustomRules, domGroups)
+		if len(safePinnedCN) > 0 {
+			routeRules = append(routeRules, map[string]any{
+				"process_path_regex": pinnedRegexes,
+				"domain_suffix":      safePinnedCN,
+				"outbound":           "direct-nic",
+			})
+			if allowPinnedHanziRegex {
+				routeRules = append(routeRules, map[string]any{
+					"process_path_regex": pinnedRegexes,
+					"domain_regex":       []string{model.ChineseHanziPunycodeRegex},
+					"outbound":           "direct-nic",
+				})
+			}
+		}
+	}
+
+	// Priority 1a: Pinned Apps (strictly scoped DNS hijack & QUIC-to-TCP fallback)
+	if len(pinnedRegexes) > 0 {
+		routeRules = append(routeRules,
+			map[string]any{
+				"process_path_regex": pinnedRegexes,
+				"protocol":           "dns",
+				"action":             "hijack-dns",
+			},
+			map[string]any{
+				"process_path_regex": pinnedRegexes,
+				"network":            []string{"udp"},
+				"port":               []int{443},
+				"action":             "reject",
+			},
+		)
+		routeRules = append(routeRules, pinnedRouteRules...)
+	}
+
+	// Priority 1b: Series domain rules (evaluate AFTER pinned apps, BEFORE Clash rules!)
+	if len(domGroups) > 0 {
+		for _, grp := range domGroups {
+			p, ok := proxyByID[grp.ProxyID]
+			if !ok {
+				continue
+			}
+			dnsRule := map[string]any{"server": "dns-" + p.ID}
+			addDomainMatchers(dnsRule, grp)
+			dnsRules = append(dnsRules, dnsRule)
+
+			quicRule := map[string]any{
+				"network": []string{"udp"},
+				"port":    []int{443},
+				"action":  "reject",
+			}
+			addDomainMatchers(quicRule, grp)
+			routeRules = append(routeRules, quicRule)
+
+			if sniBridgePort > 0 {
+				bridgeTag := "sni-bridge-dom-" + grp.SeriesID
+				if !addedBridgeOutbounds[bridgeTag] {
+					addedBridgeOutbounds[bridgeTag] = true
+					outbounds = append(outbounds, map[string]any{
+						"type":        "socks",
+						"tag":         bridgeTag,
+						"server":      "127.0.0.1",
+						"server_port": sniBridgePort,
+						"version":     "5",
+						"username":    grp.SeriesID,
+						"password":    p.ID,
+					})
+				}
+				tcpRule := map[string]any{
+					"network":  []string{"tcp"},
+					"outbound": bridgeTag,
+				}
+				addDomainMatchers(tcpRule, grp)
+				otherRule := map[string]any{
+					"outbound": "out-" + p.ID,
+				}
+				addDomainMatchers(otherRule, grp)
+				routeRules = append(routeRules, tcpRule, otherRule)
+			} else {
+				domRule := map[string]any{"outbound": "out-" + p.ID}
+				addDomainMatchers(domRule, grp)
+				routeRules = append(routeRules, domRule)
+			}
+		}
+	}
+
+	finalOutbound := "direct-nic"
+	dnsFinal := "dns-direct"
+	var routeRuleSets []map[string]any
+
+	if clashActive {
+		switch cfg.Clash.Mode {
+		case "direct":
+			routeRules = append(routeRules, map[string]any{
+				"inbound":  []string{"in-clash"},
+				"outbound": "direct-nic",
+			})
+			finalOutbound = "direct-nic"
+			dnsFinal = "dns-direct"
+
+		case "global":
+			dnsServers = append(dnsServers, map[string]any{
+				"type":   "tcp",
+				"tag":    "dns-clash",
+				"server": "1.1.1.1",
+				"detour": "clash-select",
+			})
+			dnsFinal = "dns-clash"
+			routeRules = append(routeRules, map[string]any{
+				"inbound":  []string{"in-clash"},
+				"outbound": "clash-select",
+			})
+			if wantTUN {
+				// Route TUN TCP/UDP directly to clash-select using sing-box's native zero-delay port 80/443 sniff
+				// (without looping game TCP connections through sni-bridge-clash or rejecting UDP 443).
+				finalOutbound = "clash-select"
+			}
+
+		default: // "rule"
+			dnsServers = append(dnsServers,
+				map[string]any{
+					"type":   "tcp",
+					"tag":    "dns-clash",
+					"server": "1.1.1.1",
+					"detour": "clash-select",
+				},
+			)
+			// Domestic-first default DNS (matching Clash Verge): known overseas domains match explicit proxy rules
+			// or geosite-noncn -> dns-clash (1.1.1.1 via proxy), while domestic & unlisted game/CDN domains resolve
+			// directly via 223.5.5.5 with Mainland China ECS so GEOIP-CN accurately identifies domestic servers.
+			dnsFinal = "dns-direct"
+
+			rsPaths, rsErr := EnsureEmbeddedRuleSets(workDir)
+			useGeositeCN := rsErr == nil && rsPaths.GeositeCN != "" && !cfg.Clash.CNDomainsCustomized && len(safeCNSuffixes) > 0
+			useGeositeNonCN := rsErr == nil && rsPaths.GeositeNonCN != ""
+			useGeoipCN := rsErr == nil && rsPaths.GeoipCN != ""
+
+			if useGeositeCN {
+				routeRuleSets = append(routeRuleSets, map[string]any{
+					"type":   "local",
+					"tag":    "geosite-cn",
+					"format": "binary",
+					"path":   rsPaths.GeositeCN,
+				})
+			}
+			if useGeositeNonCN {
+				routeRuleSets = append(routeRuleSets, map[string]any{
+					"type":   "local",
+					"tag":    "geosite-noncn",
+					"format": "binary",
+					"path":   rsPaths.GeositeNonCN,
+				})
+			}
+			if useGeoipCN {
+				routeRuleSets = append(routeRuleSets, map[string]any{
+					"type":   "local",
+					"tag":    "geoip-cn",
+					"format": "binary",
+					"path":   rsPaths.GeoipCN,
+				})
+			}
+
+			var prependRules, appendRules []model.ClashCustomRule
+			for _, cr := range cfg.Clash.CustomRules {
+				if model.NormalizeClashRulePosition(cr.Position) == "append" {
+					appendRules = append(appendRules, cr)
+				} else {
+					prependRules = append(prependRules, cr)
+				}
+			}
+
+			// Priority 2a: User's Prepend Custom Rules (highest precedence in Clash rule mode)
+			appendClashCustomRules(&dnsRules, &routeRules, prependRules)
+
+			// Priority 2b: Subscription rules (RuleChunks)
+			for _, chunk := range cfg.Clash.RuleChunks {
+				if dMap := clashChunkToDNSRule(chunk); dMap != nil {
+					dnsRules = append(dnsRules, dMap)
+				}
+				if rMap := clashChunkToRouteRule(chunk); rMap != nil {
+					routeRules = append(routeRules, rMap)
+				}
+			}
+
+			// Priority 2c: User's Append Custom Rules (after subscription rules, before bottom CN / MATCH fallback)
+			appendClashCustomRules(&dnsRules, &routeRules, appendRules)
+
+			// Priority 2d: Bottom Fallback — Mainland China domains (editable list + 9,680+ geosite-cn) -> direct,
+			// known overseas domains (24,000+ geosite-noncn) -> proxy, then domestic DNS resolve + complete geoip-cn
+			// (8,100+ CIDRs) -> direct, else MATCH -> proxy.
+			if len(safeCNSuffixes) > 0 {
+				dnsRules = append(dnsRules,
+					map[string]any{
+						"domain_suffix": safeCNSuffixes,
+						"server":        "dns-direct",
+					},
+					map[string]any{
+						"domain_regex": []string{model.ChineseHanziPunycodeRegex},
+						"server":       "dns-direct",
+					},
+				)
+				routeRules = append(routeRules,
+					map[string]any{
+						"domain_suffix": safeCNSuffixes,
+						"outbound":      "direct-nic",
+					},
+					map[string]any{
+						"domain_regex": []string{model.ChineseHanziPunycodeRegex},
+						"outbound":     "direct-nic",
+					},
+				)
+			}
+			if useGeositeCN {
+				dnsRules = append(dnsRules, map[string]any{
+					"rule_set": []string{"geosite-cn"},
+					"server":   "dns-direct",
+				})
+				routeRules = append(routeRules, map[string]any{
+					"rule_set": []string{"geosite-cn"},
+					"outbound": "direct-nic",
+				})
+			}
+			if useGeositeNonCN {
+				dnsRules = append(dnsRules, map[string]any{
+					"rule_set": []string{"geosite-noncn"},
+					"server":   "dns-clash",
+				})
+				routeRules = append(routeRules, map[string]any{
+					"rule_set": []string{"geosite-noncn"},
+					"outbound": "clash-select",
+				})
+			}
+
+			// Explicitly resolve any remaining unmatched domain via domestic DNS before evaluating GEOIP-CN,
+			// because sing-box 1.13 ip_cidr / geoip rule-sets do not implicitly trigger DNS resolution on domain requests.
+			routeRules = append(routeRules, map[string]any{
+				"action":   "resolve",
+				"server":   "dns-direct",
+				"strategy": "ipv4_only",
+			})
+			if useGeoipCN {
+				routeRules = append(routeRules, map[string]any{
+					"rule_set": []string{"geoip-cn"},
+					"outbound": "direct-nic",
+				})
+			} else {
+				routeRules = append(routeRules, map[string]any{
+					"ip_cidr":  CNIPv4CIDRs,
+					"outbound": "direct-nic",
+				})
+			}
+			routeRules = append(routeRules, map[string]any{
+				"inbound":  []string{"in-clash"},
+				"outbound": "clash-select",
+			})
+			if wantTUN {
+				// Route TUN TCP/UDP directly to clash-select without sni-bridge-clash (eliminates 200ms game TCP
+				// server-speaks-first stall) and without rejecting UDP 443 (preserves game UDP/QUIC connectivity).
+				finalOutbound = "clash-select"
+			}
+		}
+	} else {
+		if hasClashNodes {
+			routeRules = append(routeRules, map[string]any{
+				"inbound":  []string{"in-clash"},
+				"outbound": "direct-nic",
+			})
+		}
+		if wantTUN && env.OtherProxyTUN != "" {
+			if fbPort, isSocks := env.ClashFallbackPort(); fbPort > 0 {
+				fbOb := map[string]any{
+					"tag":                "fallback-clash",
+					"server":             "127.0.0.1",
+					"server_port":        fbPort,
+					"inet4_bind_address": "127.0.0.2",
+				}
+				if isSocks {
+					fbOb["type"] = "socks"
+					fbOb["version"] = "5"
+				} else {
+					fbOb["type"] = "http"
+				}
+				outbounds = append(outbounds, fbOb)
+				finalOutbound = "fallback-clash"
+			}
+		}
+	}
+
+	if wantTUN {
+		tunSpec := strings.TrimSpace(customTUNName)
+		tunIfName := tunSpec
+		tunSubnet := "198.51.100.1/30"
+		if idx := strings.IndexByte(tunSpec, '|'); idx >= 0 {
+			tunIfName = strings.TrimSpace(tunSpec[:idx])
+			if sub := strings.TrimSpace(tunSpec[idx+1:]); sub != "" {
+				tunSubnet = sub
+			}
+		}
+		if tunIfName == "" {
+			tunIfName = "utun99"
+			if runtime.GOOS == "windows" {
+				tunIfName = "MyHomeIP"
+			}
+		}
+		inbounds = append([]map[string]any{
+			{
+				"type":                  "tun",
+				"tag":                   "tun-myhomeip",
+				"interface_name":        tunIfName,
+				"address":               []string{tunSubnet},
+				"mtu":                   1500,
+				"auto_route":            true,
+				"strict_route":          false,
+				"stack":                 "mixed",
+				"route_address":         HighPriorityTUNRoutes,
+				"route_exclude_address": env.LocalSubnets,
+			},
+		}, inbounds...)
+	}
+
+	routeObj := map[string]any{
+		"rules":                   routeRules,
+		"final":                   finalOutbound,
+		"default_domain_resolver": "dns-direct",
+	}
+	if len(routeRuleSets) > 0 {
+		routeObj["rule_set"] = routeRuleSets
+	}
+
+	root := map[string]any{
+		"log": map[string]any{
+			"level":     "warn",
+			"timestamp": true,
+		},
+		"dns": map[string]any{
+			"strategy": "ipv4_only",
+			"servers":  dnsServers,
+			"rules":    dnsRules,
+			"final":    dnsFinal,
+		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route":     routeObj,
+	}
+	if clashAPIPort > 0 {
+		root["experimental"] = map[string]any{
+			"clash_api": map[string]any{
+				"external_controller": fmt.Sprintf("127.0.0.1:%d", clashAPIPort),
+				"secret":              clashAPISecret,
+			},
+		}
+	}
+	return root, nil
+}
+
+func clashNodeTag(nodeID string) string {
+	if strings.HasPrefix(nodeID, "cnode-") {
+		return nodeID
+	}
+	return "cnode-" + nodeID
+}
+
+func hasNonDirectHanziRule(domGroups []model.DomainRuleGroup, customRules []model.ClashCustomRule) bool {
+	for _, g := range domGroups {
+		for _, d := range g.Full {
+			if model.ContainsChineseHanzi(d) {
+				return true
+			}
+		}
+		for _, d := range g.Suffix {
+			if model.ContainsChineseHanzi(d) {
+				return true
+			}
+		}
+		for _, kw := range g.Keyword {
+			if model.ContainsChineseHanzi(kw) {
+				return true
+			}
+		}
+	}
+	for _, cr := range customRules {
+		if !cr.Enabled || cr.Action == "direct" {
+			continue
+		}
+		if model.ContainsChineseHanzi(cr.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+func excludeSeriesMatched(list []string, domGroups []model.DomainRuleGroup) []string {
+	if len(domGroups) == 0 {
+		return list
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		if matched, _ := model.MatchDomain(item, domGroups); matched {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func excludeCustomNonDirect(list []string, customRules []model.ClashCustomRule) []string {
+	if len(customRules) == 0 {
+		return list
+	}
+	out := make([]string, 0, len(list))
+	for _, rawItem := range list {
+		item := model.CanonicalHostFast(rawItem)
+		overridden := false
+		for _, cr := range customRules {
+			if !cr.Enabled || cr.Action == "direct" {
+				continue
+			}
+			switch cr.Type {
+			case "DOMAIN":
+				if item == model.CanonicalHostFast(cr.Value) {
+					overridden = true
+				}
+			case "DOMAIN-SUFFIX":
+				cv := model.CanonicalHostFast(cr.Value)
+				if item == cv || strings.HasSuffix(item, "."+cv) {
+					overridden = true
+				}
+			case "DOMAIN-KEYWORD":
+				for _, kw := range model.ExpandKeywordForWire(cr.Value) {
+					if strings.Contains(item, kw) {
+						overridden = true
+						break
+					}
+				}
+			}
+			if overridden {
+				break
+			}
+		}
+		if !overridden {
+			out = append(out, rawItem)
+		}
+	}
+	return out
+}
+
+func appendCustomPinnedDirectRules(dnsRules *[]map[string]any, routeRules *[]map[string]any, pinnedRegexes []string, customRules []model.ClashCustomRule, domGroups []model.DomainRuleGroup) {
+	for _, cr := range customRules {
+		if !cr.Enabled || cr.Action != "direct" || cr.Value == "" {
+			continue
+		}
+		if (cr.Type == "DOMAIN" || cr.Type == "DOMAIN-SUFFIX") && len(domGroups) > 0 {
+			if matched, _ := model.MatchDomain(cr.Value, domGroups); matched {
+				continue
+			}
+		}
+		switch cr.Type {
+		case "DOMAIN":
+			wireVal := model.CanonicalHostFast(cr.Value)
+			*dnsRules = append(*dnsRules, map[string]any{
+				"domain": []string{wireVal},
+				"server": "dns-direct",
+			})
+			*routeRules = append(*routeRules, map[string]any{
+				"process_path_regex": pinnedRegexes,
+				"domain":             []string{wireVal},
+				"outbound":           "direct-nic",
+			})
+		case "DOMAIN-SUFFIX":
+			wireVal := model.CanonicalHostFast(cr.Value)
+			*dnsRules = append(*dnsRules, map[string]any{
+				"domain_suffix": []string{wireVal},
+				"server":        "dns-direct",
+			})
+			*routeRules = append(*routeRules, map[string]any{
+				"process_path_regex": pinnedRegexes,
+				"domain_suffix":      []string{wireVal},
+				"outbound":           "direct-nic",
+			})
+		case "DOMAIN-KEYWORD":
+			wireKws := model.ExpandKeywordForWire(cr.Value)
+			*dnsRules = append(*dnsRules, map[string]any{
+				"domain_keyword": wireKws,
+				"server":         "dns-direct",
+			})
+			*routeRules = append(*routeRules, map[string]any{
+				"process_path_regex": pinnedRegexes,
+				"domain_keyword":     wireKws,
+				"outbound":           "direct-nic",
+			})
+		case "IP-CIDR":
+			*routeRules = append(*routeRules, map[string]any{
+				"process_path_regex": pinnedRegexes,
+				"ip_cidr":            []string{cr.Value},
+				"outbound":           "direct-nic",
+			})
+		case "DST-PORT":
+			if ports, portRanges := parseSingBoxPortMatcher(cr.Value); len(ports) > 0 || len(portRanges) > 0 {
+				rMap := map[string]any{
+					"process_path_regex": pinnedRegexes,
+					"outbound":           "direct-nic",
+				}
+				if len(ports) > 0 {
+					rMap["port"] = ports
+				} else {
+					rMap["port_range"] = portRanges
+				}
+				*routeRules = append(*routeRules, rMap)
+			}
+		}
+	}
+}
+
+func appendClashCustomRules(dnsRules *[]map[string]any, routeRules *[]map[string]any, customRules []model.ClashCustomRule) {
+	for _, cr := range customRules {
+		if !cr.Enabled || cr.Value == "" {
+			continue
+		}
+		rMap := map[string]any{}
+		var dnsKey string
+		var dnsVals []string
+		switch cr.Type {
+		case "DOMAIN":
+			dnsVals = []string{model.CanonicalHostFast(cr.Value)}
+			rMap["domain"] = dnsVals
+			dnsKey = "domain"
+		case "DOMAIN-SUFFIX":
+			dnsVals = []string{model.CanonicalHostFast(cr.Value)}
+			rMap["domain_suffix"] = dnsVals
+			dnsKey = "domain_suffix"
+		case "DOMAIN-KEYWORD":
+			dnsVals = model.ExpandKeywordForWire(cr.Value)
+			rMap["domain_keyword"] = dnsVals
+			dnsKey = "domain_keyword"
+		case "IP-CIDR":
+			rMap["ip_cidr"] = []string{cr.Value}
+		case "DST-PORT":
+			ports, portRanges := parseSingBoxPortMatcher(cr.Value)
+			if len(ports) == 0 && len(portRanges) == 0 {
+				continue
+			}
+			if len(ports) > 0 {
+				rMap["port"] = ports
+			} else {
+				rMap["port_range"] = portRanges
+			}
+		case "PROCESS-NAME":
+			pNames := []string{cr.Value}
+			if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(cr.Value), ".exe") {
+				pNames = append(pNames, cr.Value+".exe")
+			}
+			rMap["process_name"] = pNames
+		default:
+			continue
+		}
+
+		switch cr.Action {
+		case "direct":
+			if dnsKey != "" && len(dnsVals) > 0 {
+				*dnsRules = append(*dnsRules, map[string]any{
+					dnsKey:   dnsVals,
+					"server": "dns-direct",
+				})
+			}
+			rMap["outbound"] = "direct-nic"
+		case "reject":
+			rMap["action"] = "reject"
+		default:
+			if dnsKey != "" && len(dnsVals) > 0 {
+				*dnsRules = append(*dnsRules, map[string]any{
+					dnsKey:   dnsVals,
+					"server": "dns-clash",
+				})
+			}
+			rMap["outbound"] = "clash-select"
+		}
+		*routeRules = append(*routeRules, rMap)
+	}
+}
+
+func parseSingBoxPortMatcher(val string) ([]int, []string) {
+	v := strings.TrimSpace(val)
+	if p, err := strconv.Atoi(v); err == nil && p >= 1 && p <= 65535 {
+		return []int{p}, nil
+	}
+	sepIdx := strings.IndexAny(v, "-:")
+	if sepIdx <= 0 || sepIdx >= len(v)-1 {
+		return nil, nil
+	}
+	lo, err1 := strconv.Atoi(strings.TrimSpace(v[:sepIdx]))
+	hi, err2 := strconv.Atoi(strings.TrimSpace(v[sepIdx+1:]))
+	if err1 != nil || err2 != nil || lo < 1 || hi > 65535 || lo > hi {
+		return nil, nil
+	}
+	if lo == hi {
+		return []int{lo}, nil
+	}
+	return nil, []string{fmt.Sprintf("%d:%d", lo, hi)}
+}
+
+func expandKeywordsSlice(kws []string) []string {
+	if len(kws) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(kws))
+	out := make([]string, 0, len(kws))
+	for _, kw := range kws {
+		for _, w := range model.ExpandKeywordForWire(kw) {
+			if w != "" && !seen[w] {
+				seen[w] = true
+				out = append(out, w)
+			}
+		}
+	}
+	return out
+}
+
+func clashChunkToDNSRule(ch model.ClashRuleChunk) map[string]any {
+	if ch.Action == "reject" || len(ch.Domain)+len(ch.Suffix)+len(ch.Keyword) == 0 {
+		return nil
+	}
+	m := map[string]any{}
+	if doms := model.ToASCIIDomainSlice(ch.Domain); len(doms) > 0 {
+		m["domain"] = doms
+	}
+	if sfxs := model.ToASCIIDomainSlice(ch.Suffix); len(sfxs) > 0 {
+		m["domain_suffix"] = sfxs
+	}
+	if kws := expandKeywordsSlice(ch.Keyword); len(kws) > 0 {
+		m["domain_keyword"] = kws
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	if ch.Action == "direct" {
+		m["server"] = "dns-direct"
+	} else {
+		m["server"] = "dns-clash"
+	}
+	return m
+}
+
+func clashChunkToRouteRule(ch model.ClashRuleChunk) map[string]any {
+	if len(ch.Domain)+len(ch.Suffix)+len(ch.Keyword)+len(ch.IPCIDR) == 0 {
+		return nil
+	}
+	m := map[string]any{}
+	if doms := model.ToASCIIDomainSlice(ch.Domain); len(doms) > 0 {
+		m["domain"] = doms
+	}
+	if sfxs := model.ToASCIIDomainSlice(ch.Suffix); len(sfxs) > 0 {
+		m["domain_suffix"] = sfxs
+	}
+	if kws := expandKeywordsSlice(ch.Keyword); len(kws) > 0 {
+		m["domain_keyword"] = kws
+	}
+	if len(ch.IPCIDR) > 0 {
+		m["ip_cidr"] = ch.IPCIDR
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	switch ch.Action {
+	case "direct":
+		m["outbound"] = "direct-nic"
+	case "reject":
+		m["action"] = "reject"
+	default:
+		m["outbound"] = "clash-select"
+	}
+	return m
+}
+
+func buildResidentialOutbound(p model.ResidentialProxy, tag, physNIC, detourTag string) map[string]any {
+	ob := map[string]any{
+		"tag":         tag,
+		"server":      p.Server,
+		"server_port": p.Port,
+	}
+	if detourTag != "" {
+		ob["detour"] = detourTag
+	} else if physNIC != "" {
+		ob["bind_interface"] = physNIC
+	}
+
+	switch strings.ToLower(p.Protocol) {
+	case "http", "https":
+		ob["type"] = "http"
+		if p.Username != "" {
+			ob["username"] = p.Username
+			ob["password"] = p.Password
+		}
+		if strings.ToLower(p.Protocol) == "https" {
+			ob["tls"] = map[string]any{
+				"enabled":     true,
+				"server_name": p.Server,
+			}
+		}
+	default:
+		ob["type"] = "socks"
+		ob["version"] = "5"
+		if p.Username != "" {
+			ob["username"] = p.Username
+			ob["password"] = p.Password
+		}
+	}
+	return ob
+}
+
+func addDomainMatchers(m map[string]any, grp model.DomainRuleGroup) {
+	if len(grp.Full) > 0 {
+		m["domain"] = grp.Full
+	}
+	if len(grp.Suffix) > 0 {
+		m["domain_suffix"] = grp.Suffix
+	}
+	if len(grp.Keyword) > 0 {
+		m["domain_keyword"] = grp.Keyword
+	}
+}
+
+func appPathRegex(appPath string) string {
+	trimmed := strings.TrimSpace(appPath)
+	if strings.Contains(trimmed, `\`) || (len(trimmed) >= 2 && trimmed[1] == ':') || strings.HasSuffix(strings.ToLower(trimmed), ".exe") {
+		normWin := strings.ReplaceAll(trimmed, "/", `\`)
+		lowerWin := strings.ToLower(normWin)
+		if strings.Contains(lowerWin, `\microsoft\windowsapps\`) {
+			if idx := strings.LastIndexByte(normWin, '\\'); idx >= 0 && idx+1 < len(normWin) {
+				exeBase := normWin[idx+1:]
+				return `(?i)(\\windowsapps\\.*\\` + regexp.QuoteMeta(exeBase) + `$|^` + regexp.QuoteMeta(normWin) + `$)`
+			}
+		}
+		if installDir := procmap.WindowsAppInstallDir(trimmed); installDir != "" {
+			return "(?i)^" + regexp.QuoteMeta(installDir)
+		}
+		return "(?i)^" + regexp.QuoteMeta(normWin) + "$"
+	}
+	clean := filepath.Clean(trimmed)
+	escaped := regexp.QuoteMeta(clean)
+	if strings.HasSuffix(strings.ToLower(clean), ".app") {
+		return "^" + escaped + "/"
+	}
+	return "^" + escaped + "($|/)"
+}
+
+func hasTUNInbound(sbMap map[string]any) bool {
+	inbs, _ := sbMap["inbounds"].([]map[string]any)
+	for _, ib := range inbs {
+		if ib["type"] == "tun" {
+			return true
+		}
+	}
+	return false
+}
+
+func readSingBoxLogSummary(logPath string) string {
+	b, err := os.ReadFile(logPath)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	if len(b) > 4096 {
+		b = b[len(b)-4096:]
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	var lastNonEmpty string
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := strings.TrimSpace(stripANSI(lines[i]))
+		if ln == "" {
+			continue
+		}
+		if len(ln) > 220 {
+			ln = ln[:220] + "..."
+		}
+		if lastNonEmpty == "" {
+			lastNonEmpty = ln
+		}
+		upper := strings.ToUpper(ln)
+		if strings.Contains(upper, "FATAL") || strings.Contains(upper, "ERROR") || strings.Contains(upper, "WARN") {
+			return ln
+		}
+	}
+	return lastNonEmpty
+}
+
+func readSingBoxSlowTUNHint(logPath string) string {
+	b, err := os.ReadFile(logPath)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	if len(b) > 4096 {
+		b = b[len(b)-4096:]
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := strings.TrimSpace(stripANSI(lines[i]))
+		if ln == "" {
+			continue
+		}
+		lower := strings.ToLower(ln)
+		if strings.Contains(lower, "open interface take too much time") ||
+			strings.Contains(lower, "open tun interface take too much time") ||
+			strings.Contains(lower, "cannot create a file when that file already exists") ||
+			strings.Contains(lower, "failed to create adapter") ||
+			strings.Contains(lower, "create wintun") {
+			if len(ln) > 220 {
+				ln = ln[:220] + "..."
+			}
+			return ln
+		}
+	}
+	return ""
+}
+
+func isNonRotatableSingBoxStartErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.HasPrefix(msg, "sing-box 配置校验失败:") || strings.HasPrefix(msg, "启动 sing-box 失败:")
+}
+
+func (m *Manager) probeOwnClashAPILocked(timeout time.Duration) bool {
+	if m.clashAPIPort <= 0 {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	code, _, err := m.clashAPIRequestWithPortSecret(ctx, m.clashAPIPort, m.clashAPISecret, http.MethodGet, "/version", nil)
+	return err == nil && code == http.StatusOK
+}
+
+func (m *Manager) startAndVerifyLocked(raw []byte, newHash string, cfg model.AppConfig, env netenv.EnvironmentSnapshot, withTUN bool, tunName string) error {
+	return m.startAndVerifyWithOptionsLocked(raw, newHash, cfg, env, withTUN, tunName, false)
+}
+
+func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cfg model.AppConfig, env netenv.EnvironmentSnapshot, withTUN bool, tunName string, fastFailSlowTUN bool) error {
+	if err := os.WriteFile(m.cfgPath, raw, 0o600); err != nil {
+		return err
+	}
+	m.fixOwnerLocked(m.cfgPath)
+	checkCmd := exec.Command(m.binPath, "check", "-c", m.cfgPath)
+	netenv.HideSubprocessWindow(checkCmd)
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("sing-box 配置校验失败: %s (%w)", strings.TrimSpace(string(out)), err)
+	}
+
+	m.stopLocked()
+	m.purgeStaleTunGatewayRoutesLocked()
+	if withTUN {
+		CleanupStaleMyHomeIPWinTunAdapters()
+	}
+
+	logFile, err := os.OpenFile(m.logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	m.logMu.Lock()
+	m.logReadOffset = 0
+	m.logMu.Unlock()
+	m.fixOwnerLocked(m.logPath)
+	cmd := exec.Command(m.binPath, "run", "-c", m.cfgPath)
+	netenv.HideSubprocessWindow(cmd)
+	configureSingBoxCmdPlatform(cmd)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		return fmt.Errorf("启动 sing-box 失败: %w", err)
+	}
+	_ = logFile.Close()
+	bindProcessToDaemonJob(cmd.Process)
+
+	doneCh := make(chan struct{})
+	m.cmd = cmd
+	m.procDone = doneCh
+	go func(c *exec.Cmd, done chan struct{}) {
+		_ = c.Wait()
+		close(done)
+	}(cmd, doneCh)
+
+	// Wait for OUR authenticated clash_api (/version with Bearer m.clashAPISecret) to come up
+	ready := false
+	bootStart := time.Now()
+	deadline := bootStart.Add(SingBoxStartupTimeout(runtime.GOOS, withTUN))
+	for time.Now().Before(deadline) {
+		if !m.isCmdAliveLocked() {
+			detail := readSingBoxLogSummary(m.logPath)
+			if detail != "" {
+				return fmt.Errorf("sing-box 启动后退出: %s", detail)
+			}
+			return errors.New("sing-box 启动后立即退出，请检查端口或代理配置")
+		}
+		if m.clashAPIPort > 0 {
+			if m.probeOwnClashAPILocked(180 * time.Millisecond) {
+				ready = true
+				break
+			}
+			if fastFailSlowTUN && withTUN && time.Since(bootStart) >= 6500*time.Millisecond {
+				if hint := readSingBoxSlowTUNHint(m.logPath); hint != "" {
+					m.stopLocked()
+					return fmt.Errorf("WinTun 虚拟网卡节点阻塞 (%s): %s", tunName, hint)
+				}
+			}
+			time.Sleep(55 * time.Millisecond)
+			continue
+		}
+		time.Sleep(100 * time.Millisecond)
+		ready = true
+		break
+	}
+	if !ready {
+		detail := readSingBoxLogSummary(m.logPath)
+		m.stopLocked()
+		if detail != "" {
+			return fmt.Errorf("sing-box 控制接口未就绪: %s", detail)
+		}
+		return errors.New("sing-box 控制接口启动超时")
+	}
+
+	m.lastHash = newHash
+	m.activeTUN = withTUN
+	m.tunIfName = tunName
+	if withTUN && runtime.GOOS == "windows" && strings.TrimSpace(tunName) != "" {
+		m.preferredWinTUNName = strings.TrimSpace(tunName)
+	}
+
+	if len(cfg.Clash.Nodes) > 0 {
+		m.syncClashSelectionLocked(cfg.Clash.SelectedNodeID, cfg.Clash.Nodes)
+		m.lastSelectID = cfg.Clash.SelectedNodeID
+		m.lastResTransits = map[string]string{}
+		m.syncResidentialTransitsLocked(cfg.Proxies, cfg.Clash.Nodes)
+	} else {
+		m.lastSelectID = ""
+		m.lastResTransits = nil
+	}
+
+	if withTUN {
+		netenv.FlushSystemDNSCache()
+	}
+	return nil
+}
+
+func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sniBridgePort int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.binPath == "" {
+		return errors.New("未找到 sing-box 可执行文件")
+	}
+	if len(cfg.Proxies) == 0 && len(cfg.Clash.Nodes) == 0 {
+		m.stopLocked()
+		m.purgeStaleTunGatewayRoutesLocked()
+		m.lastHash = ""
+		m.activeTUN = false
+		m.tunFallbackWarn = ""
+		return nil
+	}
+
+	reserved := map[int]bool{
+		21899:              true,
+		cfg.DispatcherPort: true,
+		sniBridgePort:      true,
+	}
+	if cfg.Clash.ListenPort > 0 {
+		reserved[cfg.Clash.ListenPort] = true
+	}
+	for _, p := range cfg.Proxies {
+		if p.LocalPort > 0 {
+			reserved[p.LocalPort] = true
+		}
+	}
+
+	alive := m.isCmdAliveLocked()
+	if alive && !m.probeOwnClashAPILocked(350*time.Millisecond) {
+		// Process was unresponsive or port belonged to a stale instance; force clean restart
+		m.stopLocked()
+		alive = false
+	}
+	if !alive {
+		ReapOrphanedSingBox(m.binPath, 0)
+	}
+	if !alive || reserved[m.clashAPIPort] || reserved[m.clashAPIPort+1] {
+		m.clashAPIPort = pickFreeLoopbackPortPair(m.clashAPIPort, reserved)
+	}
+
+	allowTUN := m.privileged && netenv.IsPrivileged()
+	activeTUNAlive := alive && m.activeTUN
+	tunName := pickCleanWindowsTUNName(m.tunIfName, m.preferredWinTUNName, activeTUNAlive)
+	tunSubnet := SelectCleanTUNSubnet(m.tunSubnet, activeTUNAlive, isIPv4AssignedLocally)
+	m.tunSubnet = tunSubnet
+
+	sbMap, err := BuildConfigWithWorkDir(cfg, env, allowTUN, sniBridgePort, m.clashAPIPort, m.clashAPISecret, tunName+"|"+tunSubnet, m.workDir)
+	if err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(sbMap, "", "  ")
+	if err != nil {
+		return err
+	}
+	newHash := string(raw) + "|" + env.PhysicalIPv4
+	if newHash == m.lastHash && alive {
+		if len(cfg.Clash.Nodes) > 0 && cfg.Clash.SelectedNodeID != m.lastSelectID {
+			if m.syncClashSelectionLocked(cfg.Clash.SelectedNodeID, cfg.Clash.Nodes) {
+				m.lastSelectID = cfg.Clash.SelectedNodeID
+			}
+		}
+		if len(cfg.Clash.Nodes) > 0 {
+			m.syncResidentialTransitsLocked(cfg.Proxies, cfg.Clash.Nodes)
+		}
+		return nil
+	}
+
+	wantTUNNow := hasTUNInbound(sbMap)
+	if wantTUNNow && runtime.GOOS == "windows" {
+		cands := BuildWindowsTUNCandidates(tunName)
+		err = m.startAndVerifyWithOptionsLocked(raw, newHash, cfg, env, true, tunName, len(cands) > 1)
+		for idx := 1; idx < len(cands) && idx <= 2 && err != nil && !isNonRotatableSingBoxStartErr(err); idx++ {
+			candName := cands[idx]
+			candSubnet := SelectCleanTUNSubnet("", false, isIPv4AssignedLocally)
+			candMap, bErr := BuildConfigWithWorkDir(cfg, env, allowTUN, sniBridgePort, m.clashAPIPort, m.clashAPISecret, candName+"|"+candSubnet, m.workDir)
+			if bErr != nil {
+				break
+			}
+			candRaw, mErr := json.MarshalIndent(candMap, "", "  ")
+			if mErr != nil {
+				break
+			}
+			candHash := string(candRaw) + "|" + env.PhysicalIPv4
+			attemptStart := time.Now()
+			err = m.startAndVerifyWithOptionsLocked(candRaw, candHash, cfg, env, true, candName, false)
+			if err == nil {
+				m.tunSubnet = candSubnet
+				break
+			}
+			if time.Since(attemptStart) >= 2500*time.Millisecond {
+				break
+			}
+		}
+	} else {
+		err = m.startAndVerifyLocked(raw, newHash, cfg, env, wantTUNNow, tunName)
+	}
+	if err == nil {
+		if wantTUNNow || !allowTUN {
+			m.tunFallbackWarn = ""
+		}
+		return nil
+	}
+
+	// If TUN driver/adapter genuinely failed to initialize, keep the non-TUN proxy engine online
+	// so existing system-proxy connectivity is not severed, and return TUNStartError so the daemon
+	// immediately reverts tun_enabled = false ("success is ON, failure is OFF").
+	if wantTUNNow {
+		tunErrText := err.Error()
+		sbNoTUN, bErr := BuildConfigWithWorkDir(cfg, env, false, sniBridgePort, m.clashAPIPort, m.clashAPISecret, "", m.workDir)
+		if bErr == nil {
+			rawNoTUN, mErr := json.MarshalIndent(sbNoTUN, "", "  ")
+			if mErr == nil {
+				fbHash := string(rawNoTUN) + "|" + env.PhysicalIPv4
+				if fbErr := m.startAndVerifyLocked(rawNoTUN, fbHash, cfg, env, false, ""); fbErr == nil {
+					m.tunFallbackWarn = "TUN 模式开启失败，已自动关闭（" + tunErrText + "）"
+					return &TUNStartError{Err: err}
+				}
+			}
+		}
+	}
+	return err
+}
+
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopLocked()
+	m.purgeStaleTunGatewayRoutesLocked()
+	m.lastHash = ""
+	m.activeTUN = false
+	m.tunFallbackWarn = ""
+}
+
+func (m *Manager) stopLocked() {
+	if m.cmd == nil || m.cmd.Process == nil {
+		m.cmd = nil
+		m.procDone = nil
+		return
+	}
+	gracefulStopProcess(m.cmd.Process, m.procDone)
+	m.cmd = nil
+	m.procDone = nil
+}
+
+// purgeStaleTunGatewayRoutesLocked deletes any stale /32 host route (such as an OpenVPN bypass route
+// trapped on 198.51.100.1 from before utun99 excluded the VPN server IP) on macOS.
+func (m *Manager) purgeStaleTunGatewayRoutesLocked() {
+	if runtime.GOOS != "darwin" || !m.privileged || !netenv.IsPrivileged() {
+		return
+	}
+	out, err := exec.Command("/usr/sbin/netstat", "-rn", "-f", "inet").Output()
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		dst := fields[0]
+		gw := fields[1]
+		flags := fields[2]
+		if gw != "198.51.100.1" {
+			continue
+		}
+		if !strings.Contains(flags, "H") || strings.Contains(dst, "/") {
+			continue
+		}
+		ip := net.ParseIP(dst).To4()
+		if ip == nil || (ip[0] == 198 && ip[1] == 51 && ip[2] == 100) {
+			continue
+		}
+		if err := exec.Command("/sbin/route", "-n", "delete", "-host", ip.String(), "198.51.100.1").Run(); err != nil {
+			_ = exec.Command("/sbin/route", "-n", "delete", "-net", ip.String(), "-netmask", "255.255.255.255", "198.51.100.1").Run()
+		}
+	}
+}
+
+type ProbeResult struct {
+	Success   bool   `json:"success"`
+	ExitIP    string `json:"exit_ip,omitempty"`
+	Country   string `json:"country,omitempty"`
+	Colo      string `json:"colo,omitempty"`
+	LatencyMs int64  `json:"latency_ms,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Hint      string `json:"hint,omitempty"`
+}
+
+// ProbeLocalPort verifies exit IP & latency through a running sing-box local mixed port.
+func ProbeLocalPort(ctx context.Context, localPort int, hasTransit bool) ProbeResult {
+	res := probeLocalPortTimeout(ctx, localPort, hasTransit, 7)
+	if !res.Success && hasTransit && res.LatencyMs < 3000 && ctx.Err() == nil {
+		// Right after a config reload, sing-box's urltest ("clash-auto") may still be finishing its ~800ms initial probe.
+		select {
+		case <-time.After(1 * time.Second):
+			res = probeLocalPortTimeout(ctx, localPort, hasTransit, 7)
+		case <-ctx.Done():
+		}
+	}
+	return res
+}
+
+func probeLocalPortTimeout(ctx context.Context, localPort int, hasTransit bool, maxSec int) ProbeResult {
+	if runtime.GOOS == "windows" {
+		return probeLocalPortPureGo(ctx, localPort, hasTransit, maxSec)
+	}
+	if _, err := os.Stat("/usr/bin/curl"); err != nil {
+		return probeLocalPortPureGo(ctx, localPort, hasTransit, maxSec)
+	}
+	start := time.Now()
+	proxyArg := "http://127.0.0.1:" + strconv.Itoa(localPort)
+	cctx, cancel := context.WithTimeout(ctx, time.Duration(maxSec+1)*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(cctx, "/usr/bin/curl", "-sS", "--max-time", strconv.Itoa(maxSec), "-x", proxyArg, "-w", "\n__MHIP_TIMING__=%{time_appconnect},%{time_starttransfer}", "https://www.cloudflare.com/cdn-cgi/trace")
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if !strings.Contains(strings.ToLower(k), "proxy") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if idx := strings.Index(msg, "__MHIP_TIMING__="); idx >= 0 {
+			msg = strings.TrimSpace(msg[:idx])
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		hint := ""
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "reset by peer") || strings.Contains(lower, "empty reply") || strings.Contains(lower, "timed out") || strings.Contains(lower, "eof") {
+			if hasTransit {
+				hint = "当前前置节点连接该家宽端口失败（部分中转线路会拦截非标端口）；可在「常规代理」中切换其他节点，或在节点「前置」中指定独立节点。"
+			} else {
+				hint = "直连该家宽节点超时或被防火墙重置；请先在「常规代理」导入订阅节点作为默认前置，或配置自定义前置。"
+			}
+		}
+		return ProbeResult{
+			Success:   false,
+			LatencyMs: elapsed,
+			Error:     msg,
+			Hint:      hint,
+		}
+	}
+	var ip, loc, colo string
+	for _, line := range strings.Split(string(out), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "ip":
+			ip = v
+		case "loc":
+			loc = v
+		case "colo":
+			colo = v
+		case "__MHIP_TIMING__":
+			if aStr, tStr, ok2 := strings.Cut(v, ","); ok2 {
+				aSec, err1 := strconv.ParseFloat(strings.TrimSpace(aStr), 64)
+				tSec, err2 := strconv.ParseFloat(strings.TrimSpace(tStr), 64)
+				if err1 == nil && err2 == nil && aSec > 0 && tSec > aSec {
+					unified := int64(math.Round((tSec - aSec) * 1000.0))
+					if unified < 1 {
+						unified = 1
+					}
+					elapsed = unified
+				}
+			}
+		}
+	}
+	if ip == "" {
+		return ProbeResult{
+			Success:   false,
+			LatencyMs: elapsed,
+			Error:     "未解析到出口 IP",
+		}
+	}
+	return ProbeResult{
+		Success:   true,
+		ExitIP:    ip,
+		Country:   loc,
+		Colo:      colo,
+		LatencyMs: elapsed,
+	}
+}
+
+func probeLocalPortPureGo(ctx context.Context, localPort int, hasTransit bool, maxSec int) ProbeResult {
+	start := time.Now()
+	proxyURL, err := url.Parse("http://127.0.0.1:" + strconv.Itoa(localPort))
+	if err != nil {
+		return ProbeResult{Success: false, Error: err.Error()}
+	}
+	tr := &http.Transport{
+		Proxy:               http.ProxyURL(proxyURL),
+		TLSHandshakeTimeout: time.Duration(maxSec) * time.Second,
+		DisableKeepAlives:   true,
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   time.Duration(maxSec) * time.Second,
+	}
+
+	var tlsDone time.Time
+	var firstByte time.Time
+	trace := &httptrace.ClientTrace{
+		TLSHandshakeDone: func(_ tls.ConnectionState, tErr error) {
+			if tErr == nil {
+				tlsDone = time.Now()
+			}
+		},
+		GotFirstResponseByte: func() {
+			firstByte = time.Now()
+		},
+	}
+
+	reqCtx := httptrace.WithClientTrace(ctx, trace)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+	if err != nil {
+		return ProbeResult{Success: false, Error: err.Error()}
+	}
+	req.Header.Set("User-Agent", "curl/8.7.1")
+
+	resp, err := client.Do(req)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		msg := err.Error()
+		hint := ""
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "reset") || strings.Contains(lower, "eof") || strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") {
+			if hasTransit {
+				hint = "当前前置节点连接该家宽端口失败（部分中转线路会拦截非标端口）；可在「常规代理」中切换其他节点，或在节点「前置」中指定独立节点。"
+			} else {
+				hint = "直连该家宽节点超时或被防火墙重置；请先在「常规代理」导入订阅节点作为默认前置，或配置自定义前置。"
+			}
+		}
+		return ProbeResult{Success: false, LatencyMs: elapsed, Error: msg, Hint: hint}
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	_ = resp.Body.Close()
+
+	if !tlsDone.IsZero() && !firstByte.IsZero() && firstByte.After(tlsDone) {
+		unified := firstByte.Sub(tlsDone).Milliseconds()
+		if unified < 1 {
+			unified = 1
+		}
+		elapsed = unified
+	}
+
+	var ip, loc, colo string
+	for _, line := range strings.Split(string(bodyBytes), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "ip":
+			ip = v
+		case "loc":
+			loc = v
+		case "colo":
+			colo = v
+		}
+	}
+	if ip == "" {
+		return ProbeResult{Success: false, LatencyMs: elapsed, Error: "未解析到出口 IP"}
+	}
+	return ProbeResult{
+		Success:   true,
+		ExitIP:    ip,
+		Country:   loc,
+		Colo:      colo,
+		LatencyMs: elapsed,
+	}
+}
+
+type TransitCandidate struct {
+	Name   string `json:"name"`
+	URI    string `json:"uri"`
+	Direct bool   `json:"direct"` // true when direct overseas endpoint (not BGP/CDN port-restricted)
+}
+
+type AutoMatchResult struct {
+	Success     bool        `json:"success"`
+	CarrierName string      `json:"carrier_name,omitempty"`
+	TransitURI  string      `json:"transit_uri,omitempty"`
+	Probe       ProbeResult `json:"probe"`
+	TestedCount int         `json:"tested_count"`
+	Error       string      `json:"error,omitempty"`
+}
+
+// AutoMatchTransit concurrently tests candidate standalone encrypted nodes over physNIC against the target
+// residential proxy (e.g. 203.0.113.42:1080) and selects the fastest node that passes end-to-end verification.
+func AutoMatchTransit(ctx context.Context, binPath, physNIC string, proxy model.ResidentialProxy, candidates []TransitCandidate) (AutoMatchResult, error) {
+	if binPath == "" {
+		return AutoMatchResult{}, errors.New("未找到 sing-box 可执行文件")
+	}
+	if len(candidates) == 0 {
+		return AutoMatchResult{}, errors.New("未在本机 Clash 配置中发现可提取的独立节点，请手动粘贴一条 hy2:// / vless:// / trojan:// / ss:// 链接")
+	}
+	if physNIC == "" {
+		physNIC = "en0"
+	}
+
+	type wiredCandidate struct {
+		cand TransitCandidate
+		port int
+		tOb  map[string]any
+		rOb  map[string]any
+		inTag string
+		rTag  string
+	}
+
+	seenEndpoint := map[string]bool{}
+	var selected []wiredCandidate
+	for idx, c := range candidates {
+		if len(selected) >= 18 {
+			break
+		}
+		u, err := url.Parse(c.URI)
+		if err != nil {
+			continue
+		}
+		epKey := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		if seenEndpoint[epKey] {
+			continue
+		}
+		tTag := fmt.Sprintf("probe-t-%d", idx)
+		rTag := fmt.Sprintf("probe-r-%d", idx)
+		inTag := fmt.Sprintf("probe-in-%d", idx)
+		tOb, err := model.BuildTransitOutbound(c.URI, tTag, physNIC)
+		if err != nil || tOb == nil {
+			continue
+		}
+		seenEndpoint[epKey] = true
+		rOb := buildResidentialOutbound(proxy, rTag, physNIC, tTag)
+		selected = append(selected, wiredCandidate{
+			cand:  c,
+			tOb:   tOb,
+			rOb:   rOb,
+			inTag: inTag,
+			rTag:  rTag,
+		})
+	}
+	if len(selected) == 0 {
+		return AutoMatchResult{}, errors.New("没有可解析的独立前置节点")
+	}
+
+	// Reserve free loopback ports
+	listeners := make([]net.Listener, 0, len(selected))
+	for i := range selected {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			for _, l := range listeners {
+				_ = l.Close()
+			}
+			return AutoMatchResult{}, fmt.Errorf("分配临时测速端口失败: %w", err)
+		}
+		selected[i].port = ln.Addr().(*net.TCPAddr).Port
+		listeners = append(listeners, ln)
+	}
+	for _, l := range listeners {
+		_ = l.Close()
+	}
+
+	inbounds := make([]map[string]any, 0, len(selected))
+	outbounds := []map[string]any{
+		{
+			"type":           "direct",
+			"tag":            "direct-nic",
+			"bind_interface": physNIC,
+		},
+	}
+	rules := make([]map[string]any, 0, len(selected))
+	for _, w := range selected {
+		inbounds = append(inbounds, map[string]any{
+			"type":        "mixed",
+			"tag":         w.inTag,
+			"listen":      "127.0.0.1",
+			"listen_port": w.port,
+		})
+		outbounds = append(outbounds, w.tOb, w.rOb)
+		rules = append(rules, map[string]any{
+			"inbound":  []string{w.inTag},
+			"outbound": w.rTag,
+		})
+	}
+
+	sbCfg := map[string]any{
+		"log": map[string]any{"level": "error"},
+		"dns": map[string]any{
+			"servers": []map[string]any{
+				{
+					"type":   "udp",
+					"tag":    "dns-direct",
+					"server": "223.5.5.5",
+					"detour": "direct-nic",
+				},
+			},
+			"final": "dns-direct",
+		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route": map[string]any{
+			"default_domain_resolver": "dns-direct",
+			"rules":                   rules,
+			"final":                   "direct-nic",
+		},
+	}
+
+	tmpDir, err := os.MkdirTemp("", "myhomeip-autotest-*")
+	if err != nil {
+		return AutoMatchResult{}, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cfgFile := filepath.Join(tmpDir, "probe.json")
+	raw, err := json.Marshal(sbCfg)
+	if err != nil {
+		return AutoMatchResult{}, err
+	}
+	if err := os.WriteFile(cfgFile, raw, 0o600); err != nil {
+		return AutoMatchResult{}, err
+	}
+
+	proc := exec.CommandContext(ctx, binPath, "run", "-c", cfgFile)
+	netenv.HideSubprocessWindow(proc)
+	if err := proc.Start(); err != nil {
+		return AutoMatchResult{}, fmt.Errorf("启动临时测速内核失败: %w", err)
+	}
+	defer func() {
+		if proc.Process != nil {
+			_ = proc.Process.Kill()
+		}
+		_ = proc.Wait()
+	}()
+
+	// Wait until first inbound port is ready (usually <80ms)
+	waitDeadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(waitDeadline) {
+		c, dErr := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(selected[0].port), 80*time.Millisecond)
+		if dErr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 6500*time.Millisecond)
+	defer cancelProbe()
+
+	type itemOut struct {
+		cand TransitCandidate
+		res  ProbeResult
+	}
+	resCh := make(chan itemOut, len(selected))
+	sem := make(chan struct{}, 10)
+	var wg sync.WaitGroup
+
+	for _, w := range selected {
+		wg.Add(1)
+		go func(item wiredCandidate) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-probeCtx.Done():
+				return
+			}
+			r := probeLocalPortTimeout(probeCtx, item.port, true, 5)
+			resCh <- itemOut{cand: item.cand, res: r}
+		}(w)
+	}
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+
+	var best *itemOut
+	var graceTimer <-chan time.Time
+	for {
+		select {
+		case got, ok := <-resCh:
+			if !ok {
+				goto DONE
+			}
+			if got.res.Success {
+				cp := got
+				if best == nil || cp.res.LatencyMs < best.res.LatencyMs {
+					best = &cp
+				}
+				if graceTimer == nil {
+					// Give other fast concurrent probes 400ms to finish so we pick the lowest latency,
+					// then cut off dead/timed-out BGP nodes without waiting 5s.
+					graceTimer = time.After(400 * time.Millisecond)
+				}
+			}
+		case <-graceTimer:
+			cancelProbe()
+			goto DONE
+		}
+	}
+
+DONE:
+	if best != nil {
+		return AutoMatchResult{
+			Success:     true,
+			CarrierName: best.cand.Name,
+			TransitURI:  best.cand.URI,
+			Probe:       best.res,
+			TestedCount: len(selected),
+		}, nil
+	}
+	return AutoMatchResult{
+		Success:     false,
+		TestedCount: len(selected),
+		Error:       fmt.Sprintf("已并发实测 %d 个不重复前置节点均未跑通 %s:%d，请检查住宅代理地址/账号密码是否有效，或手动提供允许非标端口的独立节点", len(selected), proxy.Server, proxy.Port),
+	}, nil
+}
+
+// TestClashNodes measures HTTP 204 latency against https://www.gstatic.com/generate_204
+// concurrently across Clash nodes using a temporary sing-box kernel instance.
+func TestClashNodes(ctx context.Context, binPath, physNIC string, nodes []model.ClashNode) (map[string]int64, error) {
+	return TestClashNodesStream(ctx, binPath, physNIC, nodes, nil)
+}
+
+// TestClashNodesStream measures HTTP 204 latency concurrently and invokes onResult as each node completes.
+func TestClashNodesStream(ctx context.Context, binPath, physNIC string, nodes []model.ClashNode, onResult func(nodeID string, latencyMs int64)) (map[string]int64, error) {
+	if binPath == "" {
+		return nil, errors.New("未找到 sing-box 可执行文件")
+	}
+	if len(nodes) == 0 {
+		return map[string]int64{}, nil
+	}
+	if physNIC == "" {
+		physNIC = "en0"
+	}
+
+	results := make(map[string]int64, len(nodes))
+	const batchSize = 32
+	for start := 0; start < len(nodes); start += batchSize {
+		end := start + batchSize
+		if end > len(nodes) {
+			end = len(nodes)
+		}
+		batchRes, err := testClashNodeBatch(ctx, binPath, physNIC, nodes[start:end], onResult)
+		if err != nil {
+			return results, err
+		}
+		for k, v := range batchRes {
+			results[k] = v
+		}
+	}
+	return results, nil
+}
+
+func testClashNodeBatch(ctx context.Context, binPath, physNIC string, batch []model.ClashNode, onResult func(nodeID string, latencyMs int64)) (map[string]int64, error) {
+	type wiredNode struct {
+		node  model.ClashNode
+		port  int
+		inTag string
+		obTag string
+		ob    map[string]any
+	}
+	var wired []wiredNode
+	for i, n := range batch {
+		inTag := fmt.Sprintf("ct-in-%d", i)
+		obTag := fmt.Sprintf("ct-out-%d", i)
+		ob, err := model.BuildClashNodeOutbound(n, obTag, physNIC)
+		if err != nil || ob == nil {
+			if onResult != nil {
+				onResult(n.ID, -1)
+			}
+			continue
+		}
+		wired = append(wired, wiredNode{node: n, inTag: inTag, obTag: obTag, ob: ob})
+	}
+	outMap := make(map[string]int64, len(batch))
+	for _, n := range batch {
+		outMap[n.ID] = -1
+	}
+	if len(wired) == 0 {
+		return outMap, nil
+	}
+
+	listeners := make([]net.Listener, 0, len(wired))
+	for i := range wired {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			for _, l := range listeners {
+				_ = l.Close()
+			}
+			return outMap, err
+		}
+		wired[i].port = ln.Addr().(*net.TCPAddr).Port
+		listeners = append(listeners, ln)
+	}
+	for _, l := range listeners {
+		_ = l.Close()
+	}
+
+	inbounds := make([]map[string]any, 0, len(wired))
+	outbounds := []map[string]any{
+		{"type": "direct", "tag": "direct-nic", "bind_interface": physNIC},
+	}
+	rules := make([]map[string]any, 0, len(wired))
+	for _, w := range wired {
+		inbounds = append(inbounds, map[string]any{
+			"type":        "mixed",
+			"tag":         w.inTag,
+			"listen":      "127.0.0.1",
+			"listen_port": w.port,
+		})
+		outbounds = append(outbounds, w.ob)
+		rules = append(rules, map[string]any{
+			"inbound":  []string{w.inTag},
+			"outbound": w.obTag,
+		})
+	}
+
+	sbCfg := map[string]any{
+		"log": map[string]any{"level": "error"},
+		"dns": map[string]any{
+			"servers": []map[string]any{
+				{"type": "udp", "tag": "dns-direct", "server": "223.5.5.5", "detour": "direct-nic"},
+			},
+			"final": "dns-direct",
+		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route": map[string]any{
+			"default_domain_resolver": "dns-direct",
+			"rules":                   rules,
+			"final":                   "direct-nic",
+		},
+	}
+
+	tmpDir, err := os.MkdirTemp("", "myhomeip-clashtest-*")
+	if err != nil {
+		return outMap, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cfgFile := filepath.Join(tmpDir, "probe.json")
+	raw, err := json.Marshal(sbCfg)
+	if err != nil {
+		return outMap, err
+	}
+	if err := os.WriteFile(cfgFile, raw, 0o600); err != nil {
+		return outMap, err
+	}
+
+	proc := exec.CommandContext(ctx, binPath, "run", "-c", cfgFile)
+	netenv.HideSubprocessWindow(proc)
+	if err := proc.Start(); err != nil {
+		return outMap, fmt.Errorf("启动测速内核失败: %w", err)
+	}
+	defer func() {
+		if proc.Process != nil {
+			_ = proc.Process.Kill()
+		}
+		_ = proc.Wait()
+	}()
+
+	waitDeadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(waitDeadline) {
+		c, dErr := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(wired[0].port), 80*time.Millisecond)
+		if dErr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 10)
+	for _, w := range wired {
+		wg.Add(1)
+		go func(item wiredNode) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			lat := probeClashHTTP204(ctx, item.port)
+			mu.Lock()
+			outMap[item.node.ID] = lat
+			mu.Unlock()
+			if onResult != nil {
+				onResult(item.node.ID, lat)
+			}
+		}(w)
+	}
+	wg.Wait()
+	return outMap, nil
+}
+
+func probeClashHTTP204(ctx context.Context, localPort int) int64 {
+	return ProbeUnifiedDelaySOCKS5(ctx, "127.0.0.1:"+strconv.Itoa(localPort), "", "")
+}
+
+// ProbeUnifiedDelaySOCKS5 measures Mihomo-style unified-delay (1-RTT warm HTTP 204 round-trip)
+// over a SOCKS5 endpoint to http://www.gstatic.com/generate_204.
+// Request #1 absorbs DNS, TCP handshake, outer TLS/Reality/QUIC handshake, and exit TCP setup;
+// Request #2 reuses the established stream to measure pure single-RTT proxy latency.
+func ProbeUnifiedDelaySOCKS5(ctx context.Context, socksAddr, username, password string) int64 {
+	return ProbeUnifiedDelaySOCKS5Target(ctx, socksAddr, username, password, "www.gstatic.com", 80, "/generate_204")
+}
+
+// ProbeUnifiedDelaySOCKS5Target executes the 2-request Keep-Alive unified-delay probe against a specific HTTP target.
+func ProbeUnifiedDelaySOCKS5Target(ctx context.Context, socksAddr, username, password, targetHost string, targetPort int, targetPath string) int64 {
+	dialer := net.Dialer{Timeout: 4200 * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "tcp4", socksAddr)
+	if err != nil {
+		return -1
+	}
+	defer conn.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
+
+	_ = conn.SetDeadline(time.Now().Add(4500 * time.Millisecond))
+	br := bufio.NewReaderSize(conn, 4096)
+
+	// 1. SOCKS5 method negotiation & optional RFC 1929 username/password auth
+	if username != "" {
+		if len(username) > 255 || len(password) > 255 {
+			return -1
+		}
+		if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+			return -1
+		}
+		var methodRep [2]byte
+		if _, err := io.ReadFull(br, methodRep[:]); err != nil || methodRep[0] != 0x05 || methodRep[1] != 0x02 {
+			return -1
+		}
+		authPkt := make([]byte, 0, 3+len(username)+len(password))
+		authPkt = append(authPkt, 0x01, byte(len(username)))
+		authPkt = append(authPkt, username...)
+		authPkt = append(authPkt, byte(len(password)))
+		authPkt = append(authPkt, password...)
+		if _, err := conn.Write(authPkt); err != nil {
+			return -1
+		}
+		var authRep [2]byte
+		if _, err := io.ReadFull(br, authRep[:]); err != nil || authRep[0] != 0x01 || authRep[1] != 0x00 {
+			return -1
+		}
+	} else {
+		if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			return -1
+		}
+		var methodRep [2]byte
+		if _, err := io.ReadFull(br, methodRep[:]); err != nil || methodRep[0] != 0x05 || methodRep[1] != 0x00 {
+			return -1
+		}
+	}
+
+	// 2. SOCKS5 CONNECT to targetHost:targetPort
+	reqPkt := make([]byte, 0, 7+len(targetHost))
+	reqPkt = append(reqPkt, 0x05, 0x01, 0x00)
+	if ip := net.ParseIP(targetHost); ip != nil && ip.To4() != nil {
+		reqPkt = append(reqPkt, 0x01)
+		reqPkt = append(reqPkt, ip.To4()...)
+	} else {
+		if len(targetHost) == 0 || len(targetHost) > 255 {
+			return -1
+		}
+		reqPkt = append(reqPkt, 0x03, byte(len(targetHost)))
+		reqPkt = append(reqPkt, targetHost...)
+	}
+	reqPkt = append(reqPkt, byte(targetPort>>8), byte(targetPort&0xff))
+	if _, err := conn.Write(reqPkt); err != nil {
+		return -1
+	}
+
+	var repHdr [4]byte
+	if _, err := io.ReadFull(br, repHdr[:]); err != nil || repHdr[0] != 0x05 || repHdr[1] != 0x00 {
+		return -1
+	}
+	switch repHdr[3] {
+	case 0x01:
+		var skip [6]byte
+		if _, err := io.ReadFull(br, skip[:]); err != nil {
+			return -1
+		}
+	case 0x04:
+		var skip [18]byte
+		if _, err := io.ReadFull(br, skip[:]); err != nil {
+			return -1
+		}
+	case 0x03:
+		var dlen [1]byte
+		if _, err := io.ReadFull(br, dlen[:]); err != nil {
+			return -1
+		}
+		skip := make([]byte, int(dlen[0])+2)
+		if _, err := io.ReadFull(br, skip); err != nil {
+			return -1
+		}
+	default:
+		return -1
+	}
+
+	hostHdr := targetHost
+	if targetPort != 80 {
+		hostHdr = net.JoinHostPort(targetHost, strconv.Itoa(targetPort))
+	}
+	if targetPath == "" {
+		targetPath = "/generate_204"
+	}
+
+	// 3. Request #1: Warm-up request (completes lazy VLESS/Reality/Trojan/HY2 handshake + remote TCP connect)
+	req1Raw := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: curl/8.7.1\r\nConnection: keep-alive\r\n\r\n", targetPath, hostHdr)
+	tCold := time.Now()
+	if _, err := io.WriteString(conn, req1Raw); err != nil {
+		return -1
+	}
+	resp1, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		return -1
+	}
+	_, _ = io.Copy(io.Discard, resp1.Body)
+	_ = resp1.Body.Close()
+	coldMs := time.Since(tCold).Milliseconds()
+	if resp1.StatusCode != http.StatusNoContent && resp1.StatusCode != http.StatusOK {
+		return -1
+	}
+
+	// 4. Request #2: True unified-delay 1-RTT measurement over the warm tunnel
+	_ = conn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+	req2Raw := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: curl/8.7.1\r\nConnection: close\r\n\r\n", targetPath, hostHdr)
+	tWarm := time.Now()
+	if _, err := io.WriteString(conn, req2Raw); err != nil {
+		return fallbackColdEstimate(coldMs)
+	}
+	resp2, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		if ctx.Err() != nil {
+			return -1
+		}
+		return fallbackColdEstimate(coldMs)
+	}
+	warmMs := time.Since(tWarm).Milliseconds()
+	_, _ = io.Copy(io.Discard, resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusNoContent && resp2.StatusCode != http.StatusOK {
+		return -1
+	}
+	if warmMs < 1 {
+		warmMs = 1
+	}
+	return warmMs
+}
+
+func fallbackColdEstimate(coldMs int64) int64 {
+	est := coldMs / 3
+	if est < 1 {
+		est = 1
+	}
+	return est
+}
+
+func (m *Manager) clashAPIRequest(ctx context.Context, method, path string, body any) (int, []byte, error) {
+	m.mu.Lock()
+	port := m.clashAPIPort
+	secret := m.clashAPISecret
+	m.mu.Unlock()
+	return m.clashAPIRequestWithPortSecret(ctx, port, secret, method, path, body)
+}
+
+func (m *Manager) clashAPIRequestWithPortSecret(ctx context.Context, port int, secret, method, path string, body any) (int, []byte, error) {
+	if port <= 0 {
+		return 0, nil, errors.New("clash_api disabled")
+	}
+	var rBody io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		rBody = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), rBody)
+	if err != nil {
+		return 0, nil, err
+	}
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := m.clashHTTPClient
+	if client == nil {
+		client = &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}, Timeout: 3 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, data, nil
+}
+
+func (m *Manager) syncClashSelectionLocked(selectedID string, nodes []model.ClashNode) bool {
+	if m.clashAPIPort <= 0 || m.cmd == nil || m.cmd.Process == nil {
+		return false
+	}
+	genTarget := "clash-auto"
+	if selectedID != "" && selectedID != model.ClashAutoNodeID {
+		for _, n := range nodes {
+			if n.ID == selectedID {
+				genTarget = clashNodeTag(n.ID)
+				break
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	b, _ := json.Marshal(map[string]string{"name": genTarget})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("http://127.0.0.1:%d/proxies/clash-select", m.clashAPIPort), bytes.NewReader(b))
+	if err != nil {
+		return false
+	}
+	if m.clashAPISecret != "" {
+		req.Header.Set("Authorization", "Bearer "+m.clashAPISecret)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr, Timeout: 1 * time.Second}).Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+// SyncResidentialTransits hot-switches each auto-mode residential proxy's `res-transit-<id>` selector via clash_api.
+func (m *Manager) SyncResidentialTransits(proxies []model.ResidentialProxy, nodes []model.ClashNode) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.syncResidentialTransitsLocked(proxies, nodes)
+}
+
+func (m *Manager) syncResidentialTransitsLocked(proxies []model.ResidentialProxy, nodes []model.ClashNode) {
+	if m.clashAPIPort <= 0 || m.cmd == nil || m.cmd.Process == nil || len(nodes) == 0 {
+		return
+	}
+	if m.lastResTransits == nil {
+		m.lastResTransits = map[string]string{}
+	}
+	validNodeTag := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		validNodeTag[n.ID] = clashNodeTag(n.ID)
+	}
+	for _, p := range proxies {
+		if model.EffectiveTransitMode(p) != model.TransitModeAuto {
+			delete(m.lastResTransits, p.ID)
+			continue
+		}
+		targetTag := PickInitialResidentialTransitTag(p, nodes, validNodeTag)
+		if m.lastResTransits[p.ID] == targetTag {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		b, _ := json.Marshal(map[string]string{"name": targetTag})
+		req, err := http.NewRequestWithContext(
+			ctx,
+			http.MethodPut,
+			fmt.Sprintf("http://127.0.0.1:%d/proxies/%s", m.clashAPIPort, "res-transit-"+p.ID),
+			bytes.NewReader(b),
+		)
+		if err == nil {
+			if m.clashAPISecret != "" {
+				req.Header.Set("Authorization", "Bearer "+m.clashAPISecret)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+			if resp, doErr := (&http.Client{Transport: tr, Timeout: 1 * time.Second}).Do(req); doErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					m.lastResTransits[p.ID] = targetTag
+				}
+			}
+			tr.CloseIdleConnections()
+		}
+		cancel()
+	}
+}
+
+type OptimalTransitDecision struct {
+	Success       bool
+	WinnerNode    model.ClashNode
+	WinnerLatency int64
+	Switched      bool
+	TestedCount   int
+	Probe         ProbeResult
+	Error         string
+}
+
+// ShouldKeepIncumbentTransit applies anti-flap hysteresis: keep the incumbent transit node if it is healthy
+// unless the new candidate beats it by BOTH >= 35ms AND >= 15%.
+func ShouldKeepIncumbentTransit(incumbentID string, incumbentLat int64, bestID string, bestLat int64) bool {
+	if incumbentID == "" || incumbentLat <= 0 || bestLat <= 0 {
+		return false
+	}
+	if incumbentID == bestID {
+		return true
+	}
+	diff := incumbentLat - bestLat
+	if diff < 35 {
+		return true
+	}
+	return float64(diff)/float64(incumbentLat) < 0.15
+}
+
+func clashNodeMatchesCountry(nodeName, countryCode string) bool {
+	cc := strings.ToUpper(strings.TrimSpace(countryCode))
+	if cc == "" {
+		return false
+	}
+	ln := strings.ToLower(nodeName)
+	keywordsByCC := map[string][]string{
+		"US": {"美国", "洛杉矶", "圣何塞", "西雅图", "硅谷", "纽约", "达拉斯", "芝加哥", "us", "usa", "🇺🇸"},
+		"JP": {"日本", "东京", "大阪", "jp", "japan", "🇯🇵"},
+		"SG": {"新加坡", "狮城", "sg", "singapore", "🇸🇬"},
+		"HK": {"香港", "hk", "hongkong", "🇭🇰"},
+		"TW": {"台湾", "台北", "tw", "taiwan", "🇹🇼"},
+		"GB": {"英国", "伦敦", "uk", "gb", "🇬🇧"},
+		"KR": {"韩国", "首尔", "kr", "korea", "🇰🇷"},
+		"DE": {"德国", "法兰克福", "de", "germany", "🇩🇪"},
+	}
+	for _, kw := range keywordsByCC[cc] {
+		if strings.Contains(ln, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// SelectTransitProbeCandidates deduplicates Clash nodes by `(protocol, server, port)` and ranks the best
+// representative gateways (always including any active incumbent node) up to maxCount.
+func SelectTransitProbeCandidates(proxy model.ResidentialProxy, nodes []model.ClashNode, maxCount int) []model.ClashNode {
+	if maxCount <= 0 {
+		maxCount = 16
+	}
+	type bucket struct {
+		node  model.ClashNode
+		score int
+	}
+	byEndpoint := map[string]bucket{}
+	var orderKeys []string
+
+	scoreNode := func(n model.ClashNode) int {
+		s := 0
+		if proxy.AutoTransitNodeID != "" && n.ID == proxy.AutoTransitNodeID {
+			s += 10000
+		}
+		lnLower := strings.ToLower(n.Name)
+		if strings.Contains(lnLower, "bgp") || strings.Contains(lnLower, "中转") {
+			// Domestic BGP/relay entrances often block non-standard residential proxy ports (e.g. :10800)
+			s -= 280
+		}
+		ls := strings.ToLower(n.Server)
+		if net.ParseIP(n.Server) != nil {
+			// Direct overseas server IPs rarely block non-standard residential ports (e.g. :10800)
+			s += 350
+		} else if !strings.Contains(ls, "mirror.") && !strings.Contains(ls, "relay") {
+			s += 180
+		}
+		if clashNodeMatchesCountry(n.Name, proxy.LastCountry) {
+			s += 260
+		}
+		if strings.EqualFold(n.Protocol, "hysteria2") {
+			s += 60
+		}
+		if n.LatencyMs > 0 {
+			bonus := 160 - int(n.LatencyMs/10)
+			if bonus < 15 {
+				bonus = 15
+			}
+			s += bonus
+		} else if n.LatencyMs < 0 {
+			s -= 600
+		}
+		return s
+	}
+
+	for _, n := range nodes {
+		if n.Server == "" || n.Port <= 0 {
+			continue
+		}
+		ln := strings.ToLower(n.Name)
+		if strings.Contains(ln, "剩余流量") || strings.Contains(ln, "套餐到期") || strings.Contains(ln, "距离下次") || strings.Contains(ln, "官网") {
+			continue
+		}
+		key := fmt.Sprintf("%s|%s|%d", strings.ToLower(n.Protocol), strings.ToLower(n.Server), n.Port)
+		sc := scoreNode(n)
+		existing, exists := byEndpoint[key]
+		if !exists {
+			orderKeys = append(orderKeys, key)
+			byEndpoint[key] = bucket{node: n, score: sc}
+		} else if sc > existing.score {
+			byEndpoint[key] = bucket{node: n, score: sc}
+		}
+	}
+
+	list := make([]bucket, 0, len(orderKeys))
+	for _, k := range orderKeys {
+		list = append(list, byEndpoint[k])
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		return list[i].score > list[j].score
+	})
+	if len(list) > maxCount {
+		list = list[:maxCount]
+	}
+	out := make([]model.ClashNode, len(list))
+	for i := range list {
+		out[i] = list[i].node
+	}
+	return out
+}
+
+// PickInitialResidentialTransitTag selects the initial sing-box outbound tag for a residential proxy in TransitModeAuto.
+// Prefers an existing validated AutoTransitNodeID; otherwise picks the highest-ranked non-BGP direct candidate
+// instead of blindly defaulting to "clash-select" (which often selects domestic BGP entrances that block non-443 ports).
+func PickInitialResidentialTransitTag(proxy model.ResidentialProxy, nodes []model.ClashNode, tagByID map[string]string) string {
+	if proxy.AutoTransitNodeID != "" {
+		if cTag, ok := tagByID[proxy.AutoTransitNodeID]; ok && cTag != "" {
+			return cTag
+		}
+	}
+	pNoIncumbent := proxy
+	pNoIncumbent.AutoTransitNodeID = ""
+	if cands := SelectTransitProbeCandidates(pNoIncumbent, nodes, 1); len(cands) > 0 {
+		if cTag, ok := tagByID[cands[0].ID]; ok && cTag != "" {
+			return cTag
+		}
+	}
+	return "clash-select"
+}
+
+// OutboundErrorEvent represents a real upstream connection/handshake error parsed from sing-box runtime logs.
+type OutboundErrorEvent struct {
+	OutboundTag string
+	Summary     string
+	RawReason   string
+}
+
+func stripANSI(s string) string {
+	if strings.IndexByte(s, 0x1b) < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '?') || (s[j] >= ' ' && s[j] <= '/')) {
+				j++
+			}
+			if j < len(s) && s[j] >= '@' && s[j] <= '~' {
+				i = j
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// ParseSingBoxOutboundErrorLine extracts actionable upstream proxy failures from a sing-box log line,
+// ignoring benign client-side cancellations and direct domestic domain timeouts.
+func ParseSingBoxOutboundErrorLine(line string) (OutboundErrorEvent, bool) {
+	line = stripANSI(line)
+	if !strings.Contains(line, "ERROR ") {
+		return OutboundErrorEvent{}, false
+	}
+	const marker = "using outbound/"
+	mIdx := strings.Index(line, marker)
+	if mIdx < 0 {
+		return OutboundErrorEvent{}, false
+	}
+	rest := line[mIdx+len(marker):]
+	openIdx := strings.IndexByte(rest, '[')
+	closeIdx := strings.Index(rest, "]: ")
+	if openIdx < 0 || closeIdx <= openIdx+1 {
+		return OutboundErrorEvent{}, false
+	}
+	tag := strings.TrimSpace(rest[openIdx+1 : closeIdx])
+	reason := strings.TrimSpace(rest[closeIdx+3:])
+	if tag == "" || reason == "" {
+		return OutboundErrorEvent{}, false
+	}
+	if tag == "direct-nic" || strings.HasPrefix(tag, "direct-") || strings.HasPrefix(tag, "dns-") {
+		return OutboundErrorEvent{}, false
+	}
+	lr := strings.ToLower(reason)
+	if strings.Contains(lr, "application error 0x0") ||
+		strings.Contains(lr, "context canceled") ||
+		strings.Contains(lr, "use of closed network connection") ||
+		strings.Contains(lr, "broken pipe") ||
+		strings.Contains(lr, "operation was canceled") {
+		return OutboundErrorEvent{}, false
+	}
+
+	summary := "上游代理连接失败"
+	switch {
+	case strings.Contains(lr, "reset by peer") || strings.Contains(lr, "eof") || strings.Contains(lr, "forcibly closed"):
+		summary = "连接被重置或前置拦截了目标端口"
+	case strings.Contains(lr, "407") || strings.Contains(lr, "auth") || strings.Contains(lr, "username") || strings.Contains(lr, "password"):
+		summary = "代理认证失败或账号已失效"
+	case strings.Contains(lr, "unexpected http response status") || strings.Contains(lr, "status: 502") || strings.Contains(lr, "status: 503") || strings.Contains(lr, "status: 504"):
+		summary = "节点网关返回 HTTP 502/503 异常，当前节点不可用"
+	case strings.Contains(lr, "refused"):
+		summary = "目标代理服务器拒绝连接"
+	case strings.Contains(lr, "no such host") || strings.Contains(lr, "lookup "):
+		summary = "代理服务器域名解析失败"
+	case strings.Contains(lr, "timeout") || strings.Contains(lr, "timed out") || strings.Contains(lr, "deadline exceeded"):
+		summary = "连接代理服务器超时"
+	}
+	return OutboundErrorEvent{
+		OutboundTag: tag,
+		Summary:     summary,
+		RawReason:   reason,
+	}, true
+}
+
+// PollOutboundErrors incrementally reads newly appended lines from sing-box.log and returns actionable outbound failures.
+func (m *Manager) PollOutboundErrors() []OutboundErrorEvent {
+	m.logMu.Lock()
+	defer m.logMu.Unlock()
+
+	if m.logPath == "" {
+		return nil
+	}
+	f, err := os.Open(m.logPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	size := st.Size()
+	if size < m.logReadOffset {
+		m.logReadOffset = 0
+	}
+	if size == m.logReadOffset {
+		return nil
+	}
+	const maxChunk = 64 * 1024
+	if size-m.logReadOffset > maxChunk {
+		m.logReadOffset = size - maxChunk
+	}
+	if _, err := f.Seek(m.logReadOffset, io.SeekStart); err != nil {
+		return nil
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, maxChunk))
+	if err != nil || len(buf) == 0 {
+		return nil
+	}
+	lastNL := bytes.LastIndexByte(buf, '\n')
+	if lastNL < 0 {
+		return nil
+	}
+	m.logReadOffset += int64(lastNL + 1)
+	chunk := string(buf[:lastNL])
+
+	var events []OutboundErrorEvent
+	for _, ln := range strings.Split(chunk, "\n") {
+		if ev, ok := ParseSingBoxOutboundErrorLine(ln); ok {
+			events = append(events, ev)
+		}
+	}
+	return events
+}
+
+// EvaluateOptimalClashTransit measures true 2-hop RTT (`Local -> Clash Candidate -> Residential Proxy -> HTTP 204`)
+// with bounded concurrency (max 4 concurrent residential connections) and anti-flap hysteresis.
+func EvaluateOptimalClashTransit(ctx context.Context, binPath, physNIC string, proxy model.ResidentialProxy, nodes []model.ClashNode) (OptimalTransitDecision, error) {
+	if binPath == "" {
+		return OptimalTransitDecision{}, errors.New("未找到 sing-box 可执行文件")
+	}
+	if physNIC == "" {
+		physNIC = "en0"
+	}
+	candidates := SelectTransitProbeCandidates(proxy, nodes, 20)
+	if len(candidates) == 0 {
+		return OptimalTransitDecision{}, errors.New("当前订阅没有可用于优选的节点")
+	}
+
+	type wiredItem struct {
+		node  model.ClashNode
+		port  int
+		inTag string
+		tTag  string
+		rTag  string
+		tOb   map[string]any
+		rOb   map[string]any
+	}
+	var wired []wiredItem
+	for i, cn := range candidates {
+		inTag := fmt.Sprintf("opt-in-%d", i)
+		tTag := fmt.Sprintf("opt-t-%d", i)
+		rTag := fmt.Sprintf("opt-r-%d", i)
+		tOb, err := model.BuildClashNodeOutbound(cn, tTag, physNIC)
+		if err != nil || tOb == nil {
+			continue
+		}
+		rOb := buildResidentialOutbound(proxy, rTag, physNIC, tTag)
+		wired = append(wired, wiredItem{
+			node:  cn,
+			inTag: inTag,
+			tTag:  tTag,
+			rTag:  rTag,
+			tOb:   tOb,
+			rOb:   rOb,
+		})
+	}
+	if len(wired) == 0 {
+		return OptimalTransitDecision{}, errors.New("候选前置节点配置无法解析")
+	}
+
+	listeners := make([]net.Listener, 0, len(wired))
+	for i := range wired {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			for _, l := range listeners {
+				_ = l.Close()
+			}
+			return OptimalTransitDecision{}, err
+		}
+		wired[i].port = ln.Addr().(*net.TCPAddr).Port
+		listeners = append(listeners, ln)
+	}
+	for _, l := range listeners {
+		_ = l.Close()
+	}
+
+	inbounds := make([]map[string]any, 0, len(wired))
+	outbounds := []map[string]any{
+		{"type": "direct", "tag": "direct-nic", "bind_interface": physNIC},
+	}
+	rules := make([]map[string]any, 0, len(wired))
+	for _, w := range wired {
+		inbounds = append(inbounds, map[string]any{
+			"type":        "mixed",
+			"tag":         w.inTag,
+			"listen":      "127.0.0.1",
+			"listen_port": w.port,
+		})
+		outbounds = append(outbounds, w.tOb, w.rOb)
+		rules = append(rules, map[string]any{
+			"inbound":  []string{w.inTag},
+			"outbound": w.rTag,
+		})
+	}
+
+	sbCfg := map[string]any{
+		"log": map[string]any{"level": "error"},
+		"dns": map[string]any{
+			"servers": []map[string]any{
+				{"type": "udp", "tag": "dns-direct", "server": "223.5.5.5", "detour": "direct-nic"},
+			},
+			"final": "dns-direct",
+		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route": map[string]any{
+			"default_domain_resolver": "dns-direct",
+			"rules":                   rules,
+			"final":                   "direct-nic",
+		},
+	}
+
+	tmpDir, err := os.MkdirTemp("", "myhomeip-opttransit-*")
+	if err != nil {
+		return OptimalTransitDecision{}, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cfgFile := filepath.Join(tmpDir, "opt.json")
+	raw, err := json.Marshal(sbCfg)
+	if err != nil {
+		return OptimalTransitDecision{}, err
+	}
+	if err := os.WriteFile(cfgFile, raw, 0o600); err != nil {
+		return OptimalTransitDecision{}, err
+	}
+
+	proc := exec.CommandContext(ctx, binPath, "run", "-c", cfgFile)
+	netenv.HideSubprocessWindow(proc)
+	if err := proc.Start(); err != nil {
+		return OptimalTransitDecision{}, fmt.Errorf("启动优选测速内核失败: %w", err)
+	}
+	defer func() {
+		if proc.Process != nil {
+			_ = proc.Process.Kill()
+		}
+		_ = proc.Wait()
+	}()
+
+	waitDeadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(waitDeadline) {
+		if c, dErr := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(wired[0].port), 80*time.Millisecond); dErr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+
+	type sample struct {
+		item wiredItem
+		lat  int64
+	}
+	samples := make([]sample, len(wired))
+	sem := make(chan struct{}, 4) // Gentle bounded concurrency (max 4 simultaneous connections on residential router)
+	var wg sync.WaitGroup
+	for idx, w := range wired {
+		wg.Add(1)
+		go func(i int, item wiredItem) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				samples[i] = sample{item: item, lat: -1}
+				return
+			}
+			pCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+			lat := probeClashHTTP204(pCtx, item.port)
+			cancel()
+			samples[i] = sample{item: item, lat: lat}
+		}(idx, w)
+	}
+	wg.Wait()
+
+	var best *sample
+	var incumbentSample *sample
+	for i := range samples {
+		s := &samples[i]
+		if proxy.AutoTransitNodeID != "" && s.item.node.ID == proxy.AutoTransitNodeID {
+			incumbentSample = s
+		}
+		if s.lat > 0 && (best == nil || s.lat < best.lat) {
+			best = s
+		}
+	}
+
+	if best == nil {
+		return OptimalTransitDecision{
+			Success:     false,
+			TestedCount: len(wired),
+			Error:       fmt.Sprintf("已检测 %d 个候选网关，暂未找到可连通 %s:%d 的前置节点", len(wired), proxy.Server, proxy.Port),
+		}, nil
+	}
+
+	chosen := best
+	switched := true
+	if incumbentSample != nil && ShouldKeepIncumbentTransit(proxy.AutoTransitNodeID, incumbentSample.lat, best.item.node.ID, best.lat) {
+		chosen = incumbentSample
+		switched = false
+	} else if proxy.AutoTransitNodeID == best.item.node.ID {
+		switched = false
+	}
+
+	var extraProbe ProbeResult
+	if proxy.LastCountry == "" || proxy.LastExitIP == "" {
+		tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		extraProbe = probeLocalPortTimeout(tCtx, chosen.item.port, true, 4)
+		cancel()
+	}
+
+	return OptimalTransitDecision{
+		Success:       true,
+		WinnerNode:    chosen.item.node,
+		WinnerLatency: chosen.lat,
+		Switched:      switched,
+		TestedCount:   len(wired),
+		Probe:         extraProbe,
+	}, nil
+}
+
+// CloseClashConnections severs active connections inside sing-box so Chrome immediately uses a newly chosen node/mode.
+func (m *Manager) CloseClashConnections() {
+	if !m.Running() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+	_, _, _ = m.clashAPIRequest(ctx, http.MethodDelete, "/connections", nil)
+}
+
+// ResolveActiveClashName queries clash_api to return the actual underlying node name currently selected for "clash-select".
+func (m *Manager) ResolveActiveClashName(nodes []model.ClashNode) string {
+	if !m.Running() || len(nodes) == 0 {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	code, data, err := m.clashAPIRequest(ctx, http.MethodGet, "/proxies", nil)
+	if err != nil || code != 200 {
+		return ""
+	}
+	var parsed struct {
+		Proxies map[string]struct {
+			Now string `json:"now"`
+		} `json:"proxies"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return ""
+	}
+	nameByTag := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		nameByTag[clashNodeTag(n.ID)] = n.Name
+	}
+	cur := "clash-select"
+	for i := 0; i < 6; i++ {
+		info, ok := parsed.Proxies[cur]
+		if !ok || info.Now == "" {
+			break
+		}
+		cur = info.Now
+	}
+	return nameByTag[cur]
+}
+
+// CloseConnectionByID closes a single active connection inside sing-box via clash_api.
+func (m *Manager) CloseConnectionByID(id string) bool {
+	if !m.Running() || strings.TrimSpace(id) == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+	code, _, err := m.clashAPIRequest(ctx, http.MethodDelete, "/connections/"+url.PathEscape(strings.TrimSpace(id)), nil)
+	return err == nil && code >= 200 && code < 300
+}
+
+// KernelConnection represents an active connection entry from sing-box experimental.clash_api (/connections).
+type KernelConnection struct {
+	ID          string   `json:"id"`
+	Chains      []string `json:"chains"`
+	Rule        string   `json:"rule"`
+	RulePayload string   `json:"rulePayload"`
+	Start       string   `json:"start"`
+	Upload      int64    `json:"upload"`
+	Download    int64    `json:"download"`
+	Metadata    struct {
+		Network         string `json:"network"`
+		Type            string `json:"type"`
+		SourceIP        string `json:"sourceIP"`
+		SourcePort      string `json:"sourcePort"`
+		DestinationIP   string `json:"destinationIP"`
+		DestinationPort string `json:"destinationPort"`
+		Host            string `json:"host"`
+		ProcessPath     string `json:"processPath"`
+	} `json:"metadata"`
+}
+
+// ConnectionsSnapshot represents a full snapshot from sing-box clash_api (/connections).
+type ConnectionsSnapshot struct {
+	Connections   []KernelConnection
+	UploadTotal   int64
+	DownloadTotal int64
+	MemoryBytes   int64
+}
+
+// ActiveConnectionsSnapshot returns active connections along with kernel memory and total byte counters.
+func (m *Manager) ActiveConnectionsSnapshot() (ConnectionsSnapshot, bool) {
+	if !m.Running() {
+		return ConnectionsSnapshot{}, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	code, data, err := m.clashAPIRequest(ctx, http.MethodGet, "/connections", nil)
+	if err != nil || code != 200 {
+		return ConnectionsSnapshot{}, false
+	}
+	var parsed struct {
+		DownloadTotal int64              `json:"downloadTotal"`
+		UploadTotal   int64              `json:"uploadTotal"`
+		Memory        int64              `json:"memory"`
+		Connections   []KernelConnection `json:"connections"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return ConnectionsSnapshot{}, false
+	}
+	cur := parsed.UploadTotal + parsed.DownloadTotal
+	m.mu.Lock()
+	if cur < m.lastKernelBytes {
+		m.carryTrafficBytes += m.lastKernelBytes
+	}
+	m.lastKernelBytes = cur
+	m.mu.Unlock()
+	return ConnectionsSnapshot{
+		Connections:   parsed.Connections,
+		UploadTotal:   parsed.UploadTotal,
+		DownloadTotal: parsed.DownloadTotal,
+		MemoryBytes:   parsed.Memory,
+	}, true
+}
+
+// ActiveConnections returns the active connections list from sing-box clash_api while updating monotonic traffic totals.
+func (m *Manager) ActiveConnections() []KernelConnection {
+	snap, ok := m.ActiveConnectionsSnapshot()
+	if !ok {
+		return nil
+	}
+	return snap.Connections
+}
+
+// ResolveClashTrafficBytes queries clash_api (/connections) and returns cumulative upload+download bytes
+// monotonically preserved across sing-box reloads.
+func (m *Manager) ResolveClashTrafficBytes() int64 {
+	if !m.Running() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.carryTrafficBytes + m.lastKernelBytes
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	code, data, err := m.clashAPIRequest(ctx, http.MethodGet, "/connections", nil)
+	if err != nil || code != 200 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.carryTrafficBytes + m.lastKernelBytes
+	}
+	var parsed struct {
+		DownloadTotal int64 `json:"downloadTotal"`
+		UploadTotal   int64 `json:"uploadTotal"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.carryTrafficBytes + m.lastKernelBytes
+	}
+	cur := parsed.UploadTotal + parsed.DownloadTotal
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur < m.lastKernelBytes {
+		m.carryTrafficBytes += m.lastKernelBytes
+	}
+	m.lastKernelBytes = cur
+	return m.carryTrafficBytes + m.lastKernelBytes
+}
+
+// TestClashNodesViaAPI measures delay concurrently using the already-running sing-box clash_api.
+// Returns (latencies, true) if clash_api is available for all targets, or (nil, false) to fall back.
+func (m *Manager) TestClashNodesViaAPI(ctx context.Context, nodes []model.ClashNode) (map[string]int64, bool) {
+	return m.TestClashNodesViaAPIStream(ctx, nodes, nil)
+}
+
+// TestClashNodesViaAPIStream measures Mihomo-style unified-delay (1-RTT warm tunnel HTTP 204) concurrently
+// using the running sing-box `in-delay-probe` loopback SOCKS5 channel, invoking onResult as each node finishes.
+func (m *Manager) TestClashNodesViaAPIStream(ctx context.Context, nodes []model.ClashNode, onResult func(nodeID string, latencyMs int64)) (map[string]int64, bool) {
+	if !m.Running() || len(nodes) == 0 {
+		return nil, false
+	}
+	m.mu.Lock()
+	apiPort := m.clashAPIPort
+	secret := m.clashAPISecret
+	m.mu.Unlock()
+	if apiPort <= 0 || secret == "" {
+		return nil, false
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	code, data, err := m.clashAPIRequest(cctx, http.MethodGet, "/proxies", nil)
+	cancel()
+	if err != nil || code != 200 {
+		return nil, false
+	}
+	var parsed struct {
+		Proxies map[string]any `json:"proxies"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil, false
+	}
+	for _, n := range nodes {
+		if _, ok := parsed.Proxies[clashNodeTag(n.ID)]; !ok {
+			return nil, false
+		}
+	}
+
+	probeAddr := fmt.Sprintf("127.0.0.1:%d", apiPort+1)
+	if tc, dErr := net.DialTimeout("tcp4", probeAddr, 200*time.Millisecond); dErr != nil {
+		return nil, false
+	} else {
+		_ = tc.Close()
+	}
+
+	out := make(map[string]int64, len(nodes))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 10)
+
+	for _, n := range nodes {
+		wg.Add(1)
+		go func(item model.ClashNode) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			lat := ProbeUnifiedDelaySOCKS5(ctx, probeAddr, clashNodeTag(item.ID), secret)
+			mu.Lock()
+			out[item.ID] = lat
+			mu.Unlock()
+			if onResult != nil {
+				onResult(item.ID, lat)
+			}
+		}(n)
+	}
+	wg.Wait()
+	return out, true
+}

@@ -1,0 +1,1277 @@
+package model
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+const (
+	TransitModeAuto   = "auto"   // Smart periodic 2-hop optimizer: picks lowest-latency Clash node to each residential proxy
+	TransitModeClash  = "clash"  // Default: dynamically follow current Clash ("常规代理") active node
+	TransitModeDirect = "direct" // Dial residential proxy directly via physical NIC without transit
+	TransitModeCustom = "custom" // Pin a standalone encrypted transit URI (hy2://, vless://, trojan://, ss://)
+
+	DefaultAutoTransitIntervalMin = 10
+	MinAutoTransitIntervalMin     = 1
+	MaxAutoTransitIntervalMin     = 240
+)
+
+// ResidentialProxy represents a user-configured residential proxy endpoint.
+type ResidentialProxy struct {
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	Protocol             string `json:"protocol"` // "socks5", "http", "https"
+	Server               string `json:"server"`
+	Port                 int    `json:"port"`
+	Username             string `json:"username"`
+	Password             string `json:"password"`
+	TransitMode          string `json:"transit_mode,omitempty"` // "auto", "clash" (default), "direct", "custom"
+	TransitURI           string `json:"transit_uri,omitempty"`  // Used when TransitMode == "custom"
+	AutoTransitNodeID    string `json:"auto_transit_node_id,omitempty"`
+	AutoTransitNodeName  string `json:"auto_transit_node_name,omitempty"`
+	AutoTransitLatencyMs int64  `json:"auto_transit_latency_ms,omitempty"`
+	AutoTransitCheckedAt string `json:"auto_transit_checked_at,omitempty"`
+	LocalPort            int    `json:"local_port"` // Dedicated local mixed port (21911+)
+	LastExitIP           string `json:"last_exit_ip,omitempty"`
+	LastCountry          string `json:"last_country,omitempty"`
+	LastColo             string `json:"last_colo,omitempty"`
+	LastLatencyMs        int64  `json:"last_latency_ms,omitempty"`
+	LastError            string `json:"last_error,omitempty"`
+	LastCheckedAt        string `json:"last_checked_at,omitempty"`
+}
+
+// EffectiveTransitMode resolves the active transit mode for a residential proxy.
+func EffectiveTransitMode(p ResidentialProxy) string {
+	switch strings.ToLower(strings.TrimSpace(p.TransitMode)) {
+	case TransitModeAuto:
+		return TransitModeAuto
+	case TransitModeDirect:
+		return TransitModeDirect
+	case TransitModeCustom:
+		if strings.TrimSpace(p.TransitURI) != "" {
+			return TransitModeCustom
+		}
+		return TransitModeClash
+	case TransitModeClash:
+		return TransitModeClash
+	default:
+		if strings.TrimSpace(p.TransitURI) != "" {
+			return TransitModeCustom
+		}
+		return TransitModeClash
+	}
+}
+
+// NormalizeProxyTransit normalizes TransitMode and clears stale TransitURI when not in custom mode.
+func NormalizeProxyTransit(p *ResidentialProxy) {
+	if p == nil {
+		return
+	}
+	mode := EffectiveTransitMode(*p)
+	p.TransitMode = mode
+	if mode != TransitModeCustom {
+		p.TransitURI = ""
+	} else {
+		p.TransitURI = strings.TrimSpace(p.TransitURI)
+	}
+}
+
+// AppRule pins a macOS .app bundle (and all helper/child executables inside it) to a ResidentialProxy.
+type AppRule struct {
+	ID       string `json:"id"`
+	AppName  string `json:"app_name"`
+	AppPath  string `json:"app_path"` // e.g. "/Applications/Antigravity.app"
+	ProxyID  string `json:"proxy_id"`
+	Enabled  bool   `json:"enabled"`
+}
+
+// SeriesApp represents an application bundled inside a Series.
+type SeriesApp struct {
+	AppName string `json:"app_name"`
+	AppPath string `json:"app_path"`
+}
+
+// Series groups a set of domain rules and/or applications onto a single ResidentialProxy.
+type Series struct {
+	ID      string      `json:"id"`
+	Name    string      `json:"name"`
+	ProxyID string      `json:"proxy_id"`
+	Enabled bool        `json:"enabled"`
+	Apps    []SeriesApp `json:"apps"`
+	Domains []string    `json:"domains"`
+}
+
+// DomainRuleGroup is the compiled domain matcher for an enabled Series.
+type DomainRuleGroup struct {
+	SeriesID   string
+	SeriesName string
+	ProxyID    string
+	Full       []string
+	Suffix     []string
+	Keyword    []string
+}
+
+const DefaultUpdateRepo = "NoDeskAI/my-home-ip"
+
+// DefaultBypassEntries holds the built-in non-proxied / system-proxy-bypass entries
+// (loopback, LAN/CGNAT CIDRs, and mDNS).
+var DefaultBypassEntries = []string{
+	"127.0.0.1",
+	"localhost",
+	"*.local",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"100.64.0.0/10",
+}
+
+// UpdateConfig stores optional update repository settings on disk (0600).
+type UpdateConfig struct {
+	Repo        string `json:"repo,omitempty"`
+	GitHubToken string `json:"github_token,omitempty"`
+}
+
+// AppConfig is the persisted state on disk.
+type AppConfig struct {
+	Enabled                bool               `json:"enabled"`
+	AutoStart              bool               `json:"auto_start,omitempty"`
+	TunEnabled             bool               `json:"tun_enabled"`
+	ListenAddr             string             `json:"listen_addr"`
+	DispatcherPort         int                `json:"dispatcher_port"`
+	NextLocalPort          int                `json:"next_local_port"`
+	ResidentialTransitMode string             `json:"residential_transit_mode,omitempty"`
+	ResidentialTransitURI  string             `json:"residential_transit_uri,omitempty"`
+	AutoTransitIntervalMin int                `json:"auto_transit_interval_min,omitempty"`
+	BypassEntries          []string           `json:"bypass_entries,omitempty"`
+	BypassCustomized       bool               `json:"bypass_customized,omitempty"`
+	Proxies                []ResidentialProxy `json:"proxies"`
+	Rules                  []AppRule          `json:"rules"`
+	Series                 []Series           `json:"series"`
+	Clash                  ClashConfig        `json:"clash"`
+	Update                 UpdateConfig       `json:"update,omitempty"`
+}
+
+// EffectiveBypassEntries returns the active non-proxied bypass entries.
+func EffectiveBypassEntries(cfg AppConfig) []string {
+	if cfg.BypassCustomized {
+		if cfg.BypassEntries == nil {
+			return []string{}
+		}
+		return ParseBypassEntries(cfg.BypassEntries)
+	}
+	return append([]string(nil), DefaultBypassEntries...)
+}
+
+// ParseBypassEntries normalizes user-supplied bypass domains (including IDN / Chinese domains), IPs, and CIDRs.
+func ParseBypassEntries(raw []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, chunk := range raw {
+		for _, line := range strings.FieldsFunc(chunk, func(r rune) bool {
+			return r == '\n' || r == '\r' || r == ',' || r == ';' || r == '，' || r == '；' || r == ' ' || r == '\t'
+		}) {
+			tok := strings.TrimSpace(line)
+			if tok == "" || strings.HasPrefix(tok, "#") || strings.HasPrefix(tok, "//") {
+				continue
+			}
+			lower := strings.ToLower(tok)
+			if lower == "localhost" || lower == "*.local" || lower == "local" {
+				if lower == "local" {
+					lower = "*.local"
+				}
+				if !seen[lower] {
+					seen[lower] = true
+					out = append(out, lower)
+				}
+				continue
+			}
+			if _, ipnet, err := net.ParseCIDR(lower); err == nil && ipnet != nil {
+				norm := ipnet.String()
+				if !seen[norm] {
+					seen[norm] = true
+					out = append(out, norm)
+				}
+				continue
+			}
+			if ip := net.ParseIP(lower); ip != nil {
+				norm := ip.String()
+				if !seen[norm] {
+					seen[norm] = true
+					out = append(out, norm)
+				}
+				continue
+			}
+			disp, ascii, ok := NormalizeIDNDomain(tok, false)
+			if !ok {
+				continue
+			}
+			if !seen[ascii] {
+				seen[ascii] = true
+				out = append(out, disp)
+			}
+		}
+	}
+	return out
+}
+
+// ExpandMacOSProxyBypassArgs expands normalized bypass entries into macOS System Proxy ExceptionsList tokens.
+// For IDN / Chinese domains, both Unicode and RFC 3492 Punycode forms are emitted so CFNetwork, WebKit, Chromium, and CLI tools all bypass cleanly.
+func ExpandMacOSProxyBypassArgs(entries []string) []string {
+	if len(entries) == 0 {
+		return []string{"127.0.0.1", "localhost"}
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(entries)*2)
+	add := func(v string) {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for _, e := range entries {
+		if e == "localhost" || e == "*.local" {
+			add(e)
+			continue
+		}
+		if _, _, err := net.ParseCIDR(e); err == nil {
+			add(e)
+			continue
+		}
+		if net.ParseIP(e) != nil {
+			add(e)
+			continue
+		}
+		clean := strings.TrimPrefix(e, "*.")
+		add(clean)
+		add("*." + clean)
+		if ascii := DomainToASCII(clean); ascii != "" && ascii != clean {
+			add(ascii)
+			add("*." + ascii)
+		}
+	}
+	return out
+}
+
+// SplitBypassDomainsAndCIDRs extracts wire-level ASCII Punycode domain suffixes and IP/CIDR rules for sing-box & Dispatcher.
+func SplitBypassDomainsAndCIDRs(entries []string) (domainSuffixes []string, cidrs []string) {
+	seenDom := map[string]bool{}
+	seenCIDR := map[string]bool{}
+	builtinPrivate := map[string]bool{
+		"127.0.0.1":      true,
+		"127.0.0.0/8":    true,
+		"10.0.0.0/8":     true,
+		"172.16.0.0/12":  true,
+		"192.168.0.0/16": true,
+		"100.64.0.0/10":  true,
+	}
+	for _, e := range entries {
+		if e == "" || builtinPrivate[e] {
+			continue
+		}
+		if e == "localhost" {
+			if !seenDom["localhost"] {
+				seenDom["localhost"] = true
+				domainSuffixes = append(domainSuffixes, "localhost")
+			}
+			continue
+		}
+		if e == "*.local" || e == "local" {
+			if !seenDom["local"] {
+				seenDom["local"] = true
+				domainSuffixes = append(domainSuffixes, "local")
+			}
+			continue
+		}
+		if _, ipnet, err := net.ParseCIDR(e); err == nil && ipnet != nil {
+			c := ipnet.String()
+			if !builtinPrivate[c] && !seenCIDR[c] {
+				seenCIDR[c] = true
+				cidrs = append(cidrs, c)
+			}
+			continue
+		}
+		if ip := net.ParseIP(e); ip != nil {
+			if ip.IsLoopback() || ip.IsPrivate() {
+				continue
+			}
+			bits := "/32"
+			if ip.To4() == nil {
+				bits = "/128"
+			}
+			c := ip.String() + bits
+			if !seenCIDR[c] {
+				seenCIDR[c] = true
+				cidrs = append(cidrs, c)
+			}
+			continue
+		}
+		rawDom := strings.TrimPrefix(strings.ToLower(e), "*.")
+		dom := DomainToASCII(rawDom)
+		if dom == "" {
+			dom = rawDom
+		}
+		if dom != "" && !seenDom[dom] {
+			seenDom[dom] = true
+			domainSuffixes = append(domainSuffixes, dom)
+		}
+	}
+	return domainSuffixes, cidrs
+}
+
+// EffectiveGlobalTransit returns the normalized global residential transit mode and URI.
+func EffectiveGlobalTransit(cfg AppConfig) (string, string) {
+	rawMode := strings.ToLower(strings.TrimSpace(cfg.ResidentialTransitMode))
+	rawURI := strings.TrimSpace(cfg.ResidentialTransitURI)
+	if rawMode == "" && rawURI == "" && len(cfg.Proxies) > 0 {
+		m := EffectiveTransitMode(cfg.Proxies[0])
+		if m == TransitModeCustom {
+			return TransitModeCustom, strings.TrimSpace(cfg.Proxies[0].TransitURI)
+		}
+		return m, ""
+	}
+	switch rawMode {
+	case TransitModeAuto:
+		return TransitModeAuto, ""
+	case TransitModeDirect:
+		return TransitModeDirect, ""
+	case TransitModeCustom:
+		if rawURI != "" {
+			return TransitModeCustom, rawURI
+		}
+		return TransitModeClash, ""
+	default:
+		if rawMode == "" && rawURI != "" {
+			return TransitModeCustom, rawURI
+		}
+		return TransitModeClash, ""
+	}
+}
+
+// EffectiveAutoTransitIntervalMin returns the normalized auto-transit patrol interval in minutes (default 10, clamped to 1..240).
+func EffectiveAutoTransitIntervalMin(cfg AppConfig) int {
+	v := cfg.AutoTransitIntervalMin
+	if v <= 0 {
+		return DefaultAutoTransitIntervalMin
+	}
+	if v < MinAutoTransitIntervalMin {
+		return MinAutoTransitIntervalMin
+	}
+	if v > MaxAutoTransitIntervalMin {
+		return MaxAutoTransitIntervalMin
+	}
+	return v
+}
+
+// NormalizeUpdateConfig normalizes persisted update settings for the public NoDeskAI repository,
+// automatically clearing any non-NoDeskAI repository override or legacy token on startup.
+func NormalizeUpdateConfig(u *UpdateConfig) {
+	if u == nil {
+		return
+	}
+	repo := strings.TrimSpace(u.Repo)
+	if repo != "" && !strings.HasPrefix(strings.ToLower(repo), "nodeskai/") {
+		repo = ""
+	}
+	u.Repo = repo
+	u.GitHubToken = ""
+}
+
+// NormalizeAppTransit ensures global residential transit fields are normalized.
+func NormalizeAppTransit(cfg *AppConfig) {
+	if cfg == nil {
+		return
+	}
+	m, u := EffectiveGlobalTransit(*cfg)
+	cfg.ResidentialTransitMode = m
+	cfg.ResidentialTransitURI = u
+	cfg.AutoTransitIntervalMin = EffectiveAutoTransitIntervalMin(*cfg)
+}
+
+type Store struct {
+	mu        sync.RWMutex
+	dir       string
+	cfgPath   string
+	tokenPath string
+	token     string
+	ownerUID  int
+	ownerGID  int
+	cfg       AppConfig
+}
+
+func NewStore(dir string) (*Store, error) {
+	return NewStoreWithOwner(dir, -1, -1)
+}
+
+func NewStoreWithOwner(dir string, ownerUID, ownerGID int) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	s := &Store{
+		dir:       dir,
+		cfgPath:   filepath.Join(dir, "config.json"),
+		tokenPath: filepath.Join(dir, "api.token"),
+		ownerUID:  ownerUID,
+		ownerGID:  ownerGID,
+	}
+	s.fixOwner(dir)
+	if err := s.initToken(); err != nil {
+		return nil, err
+	}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Dir() string        { return s.dir }
+func (s *Store) Token() string      { return s.token }
+func (s *Store) Owner() (int, int)  { return s.ownerUID, s.ownerGID }
+
+func (s *Store) fixOwner(path string) {
+	if os.Geteuid() == 0 && s.ownerUID > 0 {
+		gid := s.ownerGID
+		if gid < 0 {
+			gid = 20 // staff on macOS
+		}
+		_ = os.Chown(path, s.ownerUID, gid)
+	}
+}
+
+func (s *Store) initToken() error {
+	if b, err := os.ReadFile(s.tokenPath); err == nil {
+		tok := strings.TrimSpace(string(b))
+		if len(tok) >= 32 {
+			s.token = tok
+			s.fixOwner(s.tokenPath)
+			return nil
+		}
+	}
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return err
+	}
+	s.token = hex.EncodeToString(buf)
+	if err := os.WriteFile(s.tokenPath, []byte(s.token+"\n"), 0o600); err != nil {
+		return err
+	}
+	s.fixOwner(s.tokenPath)
+	return nil
+}
+
+func DefaultConfig() AppConfig {
+	return AppConfig{
+		Enabled:                true,
+		TunEnabled:             true,
+		ListenAddr:             "127.0.0.1:21899",
+		DispatcherPort:         21900,
+		NextLocalPort:          21911,
+		ResidentialTransitMode: TransitModeClash,
+		AutoTransitIntervalMin: DefaultAutoTransitIntervalMin,
+		Proxies:                []ResidentialProxy{},
+		Rules:                  []AppRule{},
+		Series:                 []Series{},
+		Clash:                  DefaultClashConfig(),
+	}
+}
+
+func (s *Store) load() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	b, err := os.ReadFile(s.cfgPath)
+	if errors.Is(err, os.ErrNotExist) {
+		s.cfg = DefaultConfig()
+		return s.saveLocked()
+	}
+	if err != nil {
+		return err
+	}
+	var cfg AppConfig
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return err
+	}
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "127.0.0.1:21899"
+	}
+	if cfg.DispatcherPort == 0 {
+		cfg.DispatcherPort = 21900
+	}
+	if cfg.NextLocalPort < 21911 {
+		cfg.NextLocalPort = 21911
+	}
+	NormalizeClashConfig(&cfg.Clash)
+	used := map[int]bool{
+		cfg.DispatcherPort:       true,
+		cfg.DispatcherPort + 1:   true,
+		cfg.Clash.ListenPort:     true,
+		cfg.Clash.ListenPort + 1: true,
+		21899:                    true,
+	}
+	for i := range cfg.Proxies {
+		NormalizeProxyTransit(&cfg.Proxies[i])
+		if cfg.Proxies[i].LocalPort < 21911 || used[cfg.Proxies[i].LocalPort] {
+			for used[cfg.NextLocalPort] {
+				cfg.NextLocalPort++
+			}
+			cfg.Proxies[i].LocalPort = cfg.NextLocalPort
+			cfg.NextLocalPort++
+		}
+		used[cfg.Proxies[i].LocalPort] = true
+	}
+	if cfg.Proxies == nil {
+		cfg.Proxies = []ResidentialProxy{}
+	}
+	NormalizeAppTransit(&cfg)
+	if cfg.Rules == nil {
+		cfg.Rules = []AppRule{}
+	}
+	if cfg.Series == nil {
+		cfg.Series = []Series{}
+	}
+	MigrateLegacyRulesIntoSeries(&cfg)
+	NormalizeUpdateConfig(&cfg.Update)
+	s.cfg = cfg
+	return s.saveLocked()
+}
+
+// isWindowsStylePath reports whether p looks like a Windows filesystem path or .exe target.
+func isWindowsStylePath(p string) bool {
+	return strings.Contains(p, `\`) || (len(p) >= 2 && p[1] == ':') || strings.HasSuffix(strings.ToLower(p), ".exe")
+}
+
+// CleanCrossPlatformAppPath normalizes an application path while preserving Windows drive/backslash paths even on Unix hosts.
+func CleanCrossPlatformAppPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "." {
+		return ""
+	}
+	if isWindowsStylePath(trimmed) {
+		norm := strings.ReplaceAll(trimmed, "/", `\`)
+		norm = strings.TrimRight(norm, `\`)
+		if len(norm) == 2 && norm[1] == ':' {
+			return ""
+		}
+		return norm
+	}
+	clean := filepath.Clean(trimmed)
+	if clean == "" || clean == "." {
+		return ""
+	}
+	return clean
+}
+
+// CrossPlatformAppKey returns a deduplication key for an application path (case-insensitive for Windows paths).
+func CrossPlatformAppKey(raw string) string {
+	clean := CleanCrossPlatformAppPath(raw)
+	if clean == "" {
+		return ""
+	}
+	if isWindowsStylePath(clean) {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+// CrossPlatformAppName extracts a clean display name from either a macOS .app path or a Windows .exe path.
+func CrossPlatformAppName(raw string) string {
+	clean := CleanCrossPlatformAppPath(raw)
+	if clean == "" {
+		return ""
+	}
+	base := clean
+	idxSlash := strings.LastIndexByte(clean, '/')
+	idxBack := strings.LastIndexByte(clean, '\\')
+	idx := idxSlash
+	if idxBack > idx {
+		idx = idxBack
+	}
+	if idx >= 0 {
+		base = clean[idx+1:]
+	}
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, ".app") || strings.HasSuffix(lower, ".exe") {
+		return base[:len(base)-4]
+	}
+	return strings.TrimSuffix(base, filepath.Ext(base))
+}
+
+// MigrateLegacyRulesIntoSeries merges any standalone AppRule entries into Series and clears Rules
+// so every rule lives uniformly inside Series without duplicate entries.
+func MigrateLegacyRulesIntoSeries(cfg *AppConfig) bool {
+	if len(cfg.Rules) == 0 {
+		return false
+	}
+	existingPaths := map[string]bool{}
+	for _, s := range cfg.Series {
+		for _, a := range s.Apps {
+			if key := CrossPlatformAppKey(a.AppPath); key != "" {
+				existingPaths[key] = true
+			}
+		}
+	}
+	for _, r := range cfg.Rules {
+		clean := CleanCrossPlatformAppPath(r.AppPath)
+		key := CrossPlatformAppKey(clean)
+		if clean == "" || key == "" || existingPaths[key] {
+			continue
+		}
+		existingPaths[key] = true
+		name := strings.TrimSpace(r.AppName)
+		if name == "" {
+			name = CrossPlatformAppName(clean)
+		}
+		cfg.Series = append(cfg.Series, Series{
+			ID:      NewID("ser"),
+			Name:    name,
+			ProxyID: r.ProxyID,
+			Enabled: r.Enabled,
+			Apps:    []SeriesApp{{AppName: name, AppPath: clean}},
+			Domains: []string{},
+		})
+	}
+	cfg.Rules = []AppRule{}
+	return true
+}
+
+func (s *Store) saveLocked() error {
+	b, err := json.MarshalIndent(s.cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.cfgPath + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	s.fixOwner(tmp)
+	if err := os.Rename(tmp, s.cfgPath); err != nil {
+		return err
+	}
+	s.fixOwner(s.cfgPath)
+	return nil
+}
+
+func (s *Store) Snapshot() AppConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	b, _ := json.Marshal(s.cfg)
+	var copyCfg AppConfig
+	_ = json.Unmarshal(b, &copyCfg)
+	return copyCfg
+}
+
+func (s *Store) Update(fn func(cfg *AppConfig) error) (AppConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := fn(&s.cfg); err != nil {
+		return AppConfig{}, err
+	}
+	NormalizeClashConfig(&s.cfg.Clash)
+	used := map[int]bool{
+		s.cfg.DispatcherPort:       true,
+		s.cfg.DispatcherPort + 1:   true,
+		s.cfg.Clash.ListenPort:     true,
+		s.cfg.Clash.ListenPort + 1: true,
+		21899:                      true,
+	}
+	for i := range s.cfg.Proxies {
+		if s.cfg.Proxies[i].LocalPort >= 21911 && !used[s.cfg.Proxies[i].LocalPort] {
+			used[s.cfg.Proxies[i].LocalPort] = true
+			continue
+		}
+		for used[s.cfg.NextLocalPort] {
+			s.cfg.NextLocalPort++
+		}
+		s.cfg.Proxies[i].LocalPort = s.cfg.NextLocalPort
+		used[s.cfg.Proxies[i].LocalPort] = true
+		s.cfg.NextLocalPort++
+	}
+	if err := s.saveLocked(); err != nil {
+		return AppConfig{}, err
+	}
+	b, _ := json.Marshal(s.cfg)
+	var out AppConfig
+	_ = json.Unmarshal(b, &out)
+	return out, nil
+}
+
+// UpdateMemory mutates in-memory config atomically without immediate disk I/O,
+// used for high-frequency streaming progress (e.g. per-node latency updates) before a final Update().
+func (s *Store) UpdateMemory(fn func(cfg *AppConfig)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fn(&s.cfg)
+}
+
+func NewID(prefix string) string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return prefix + "-" + hex.EncodeToString(b)
+}
+
+// ParseQuickProxy parses common residential proxy strings:
+// 1) socks5://user:pass@host:port, http://user:pass@host:port, https://user:pass@host:port
+// 2) host:port:username:password
+// 3) username:password@host:port
+// 4) host:port
+func ParseQuickProxy(raw string, defaultProto string) (ResidentialProxy, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ResidentialProxy{}, errors.New("代理地址不能为空")
+	}
+	if defaultProto == "" {
+		defaultProto = "socks5"
+	}
+
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ResidentialProxy{}, fmt.Errorf("解析代理 URL 失败: %w", err)
+		}
+		proto := strings.ToLower(u.Scheme)
+		switch proto {
+		case "socks5", "socks5h", "socks":
+			proto = "socks5"
+		case "http":
+			proto = "http"
+		case "https":
+			proto = "https"
+		default:
+			return ResidentialProxy{}, fmt.Errorf("不支持的住宅代理协议: %s（支持 socks5/http/https）", proto)
+		}
+		host := u.Hostname()
+		port, err := strconv.Atoi(u.Port())
+		if host == "" || err != nil || port <= 0 || port > 65535 {
+			return ResidentialProxy{}, errors.New("代理 URL 缺少有效的主机或端口")
+		}
+		user := ""
+		pass := ""
+		if u.User != nil {
+			user = u.User.Username()
+			pass, _ = u.User.Password()
+		}
+		return ResidentialProxy{
+			Name:     fmt.Sprintf("%s:%d", host, port),
+			Protocol: proto,
+			Server:   host,
+			Port:     port,
+			Username: user,
+			Password: pass,
+		}, nil
+	}
+
+	// Format: user:pass@host:port
+	if idx := strings.LastIndex(s, "@"); idx > 0 {
+		cred := s[:idx]
+		hostPort := s[idx+1:]
+		host, portStr, err := net.SplitHostPort(hostPort)
+		if err == nil {
+			port, pErr := strconv.Atoi(portStr)
+			if pErr == nil && port > 0 && port <= 65535 {
+				user, pass, _ := strings.Cut(cred, ":")
+				return ResidentialProxy{
+					Name:     fmt.Sprintf("%s:%d", host, port),
+					Protocol: defaultProto,
+					Server:   host,
+					Port:     port,
+					Username: user,
+					Password: pass,
+				}, nil
+			}
+		}
+	}
+
+	// Format: host:port:user:pass or host:port
+	parts := strings.SplitN(s, ":", 4)
+	if len(parts) == 2 {
+		port, err := strconv.Atoi(parts[1])
+		if err != nil || port <= 0 || port > 65535 || parts[0] == "" {
+			return ResidentialProxy{}, errors.New("无效的 host:port 格式")
+		}
+		return ResidentialProxy{
+			Name:     fmt.Sprintf("%s:%d", parts[0], port),
+			Protocol: defaultProto,
+			Server:   parts[0],
+			Port:     port,
+		}, nil
+	}
+	if len(parts) == 4 {
+		port, err := strconv.Atoi(parts[1])
+		if err != nil || port <= 0 || port > 65535 || parts[0] == "" {
+			return ResidentialProxy{}, errors.New("无效的 host:port:user:pass 格式")
+		}
+		return ResidentialProxy{
+			Name:     fmt.Sprintf("%s:%d", parts[0], port),
+			Protocol: defaultProto,
+			Server:   parts[0],
+			Port:     port,
+			Username: parts[2],
+			Password: parts[3],
+		}, nil
+	}
+
+	return ResidentialProxy{}, errors.New("无法识别格式，请使用 host:port:user:pass 或 socks5://user:pass@host:port")
+}
+
+// BuildTransitOutbound parses an optional single-line proxy URI (ss://, trojan://, vless://, hy2://, socks5://, http://)
+// into a sing-box 1.13 outbound map bound to physNIC.
+func BuildTransitOutbound(uriStr, tag, physNIC string) (map[string]any, error) {
+	raw := strings.TrimSpace(uriStr)
+	if raw == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("前置节点链接解析失败: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	base := map[string]any{
+		"tag": tag,
+	}
+	if physNIC != "" {
+		base["bind_interface"] = physNIC
+	}
+
+	switch scheme {
+	case "socks5", "socks5h", "socks":
+		port, err := strconv.Atoi(u.Port())
+		if err != nil || u.Hostname() == "" {
+			return nil, errors.New("socks5 前置节点缺少主机或端口")
+		}
+		base["type"] = "socks"
+		base["server"] = u.Hostname()
+		base["server_port"] = port
+		base["version"] = "5"
+		if u.User != nil {
+			base["username"] = u.User.Username()
+			if pw, ok := u.User.Password(); ok {
+				base["password"] = pw
+			}
+		}
+		return base, nil
+
+	case "http", "https":
+		port, _ := strconv.Atoi(u.Port())
+		if port == 0 {
+			if scheme == "https" {
+				port = 443
+			} else {
+				port = 80
+			}
+		}
+		if u.Hostname() == "" {
+			return nil, errors.New("http(s) 前置节点缺少主机")
+		}
+		base["type"] = "http"
+		base["server"] = u.Hostname()
+		base["server_port"] = port
+		if u.User != nil {
+			base["username"] = u.User.Username()
+			if pw, ok := u.User.Password(); ok {
+				base["password"] = pw
+			}
+		}
+		if scheme == "https" {
+			base["tls"] = map[string]any{
+				"enabled":     true,
+				"server_name": u.Hostname(),
+			}
+		}
+		return base, nil
+
+	case "ss":
+		return parseSSOutbound(raw, base)
+
+	case "trojan":
+		port, err := strconv.Atoi(u.Port())
+		if err != nil || u.Hostname() == "" || u.User == nil {
+			return nil, errors.New("trojan 链接缺少密码、主机或端口")
+		}
+		sni := u.Query().Get("sni")
+		if sni == "" {
+			sni = u.Query().Get("peer")
+		}
+		if sni == "" {
+			sni = u.Hostname()
+		}
+		base["type"] = "trojan"
+		base["server"] = u.Hostname()
+		base["server_port"] = port
+		base["password"] = u.User.Username()
+		base["tls"] = map[string]any{
+			"enabled":     true,
+			"server_name": sni,
+			"insecure":    u.Query().Get("allowInsecure") == "1" || u.Query().Get("insecure") == "1",
+		}
+		return base, nil
+
+	case "vless":
+		port, err := strconv.Atoi(u.Port())
+		if err != nil || u.Hostname() == "" || u.User == nil {
+			return nil, errors.New("vless 链接缺少 UUID、主机或端口")
+		}
+		q := u.Query()
+		base["type"] = "vless"
+		base["server"] = u.Hostname()
+		base["server_port"] = port
+		base["uuid"] = u.User.Username()
+		if flow := q.Get("flow"); flow != "" {
+			base["flow"] = flow
+		}
+		sec := strings.ToLower(q.Get("security"))
+		if sec == "tls" || sec == "reality" {
+			sni := q.Get("sni")
+			if sni == "" {
+				sni = u.Hostname()
+			}
+			tlsObj := map[string]any{
+				"enabled":     true,
+				"server_name": sni,
+			}
+			if fp := q.Get("fp"); fp != "" {
+				tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+			}
+			if sec == "reality" {
+				tlsObj["reality"] = map[string]any{
+					"enabled":    true,
+					"public_key": q.Get("pbk"),
+					"short_id":   q.Get("sid"),
+				}
+			}
+			base["tls"] = tlsObj
+		}
+		switch strings.ToLower(q.Get("type")) {
+		case "ws":
+			ws := map[string]any{"type": "ws"}
+			if p := q.Get("path"); p != "" {
+				ws["path"] = p
+			}
+			if h := q.Get("host"); h != "" {
+				ws["headers"] = map[string]any{"Host": h}
+			}
+			base["transport"] = ws
+		case "grpc":
+			base["transport"] = map[string]any{
+				"type":         "grpc",
+				"service_name": q.Get("serviceName"),
+			}
+		}
+		return base, nil
+
+	case "hy2", "hysteria2":
+		port, _ := strconv.Atoi(u.Port())
+		if port == 0 {
+			port = 443
+		}
+		if u.Hostname() == "" || u.User == nil {
+			return nil, errors.New("hysteria2 链接缺少认证信息或主机")
+		}
+		pw := u.User.Username()
+		if p2, ok := u.User.Password(); ok && p2 != "" {
+			pw = pw + ":" + p2
+		}
+		q := u.Query()
+		sni := q.Get("sni")
+		if sni == "" {
+			sni = u.Hostname()
+		}
+		base["type"] = "hysteria2"
+		base["server"] = u.Hostname()
+		base["server_port"] = port
+		base["password"] = pw
+		if mport := q.Get("mport"); mport != "" {
+			// sing-box 1.13 format uses "min:max" instead of "min-max"
+			norm := strings.ReplaceAll(mport, "-", ":")
+			base["server_ports"] = []string{norm}
+		}
+		base["tls"] = map[string]any{
+			"enabled":     true,
+			"server_name": sni,
+			"insecure":    q.Get("insecure") == "1",
+		}
+		return base, nil
+	}
+
+	return nil, fmt.Errorf("不支持的前置节点协议: %s（支持 ss/trojan/vless/hy2/socks5/http）", scheme)
+}
+
+func parseSSOutbound(raw string, base map[string]any) (map[string]any, error) {
+	trimmed := strings.TrimPrefix(raw, "ss://")
+	if idx := strings.Index(trimmed, "#"); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	if idx := strings.Index(trimmed, "?"); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	var method, password, host string
+	var port int
+	if at := strings.LastIndex(trimmed, "@"); at > 0 {
+		userinfo := trimmed[:at]
+		hostPort := trimmed[at+1:]
+		decoded, err := decodeBase64Flexible(userinfo)
+		if err == nil && strings.Contains(decoded, ":") {
+			userinfo = decoded
+		} else {
+			userinfo, _ = url.QueryUnescape(userinfo)
+		}
+		method, password, _ = strings.Cut(userinfo, ":")
+		h, pStr, err := net.SplitHostPort(hostPort)
+		if err != nil {
+			return nil, errors.New("ss 链接主机端口格式错误")
+		}
+		host = h
+		port, _ = strconv.Atoi(pStr)
+	} else {
+		decoded, err := decodeBase64Flexible(trimmed)
+		if err != nil {
+			return nil, errors.New("ss 链接 Base64 解码失败")
+		}
+		at := strings.LastIndex(decoded, "@")
+		if at <= 0 {
+			return nil, errors.New("ss 链接缺少 @ 分隔符")
+		}
+		method, password, _ = strings.Cut(decoded[:at], ":")
+		h, pStr, err := net.SplitHostPort(decoded[at+1:])
+		if err != nil {
+			return nil, errors.New("ss 链接主机端口格式错误")
+		}
+		host = h
+		port, _ = strconv.Atoi(pStr)
+	}
+	if method == "" || host == "" || port <= 0 {
+		return nil, errors.New("ss 链接字段不完整")
+	}
+	base["type"] = "shadowsocks"
+	base["server"] = host
+	base["server_port"] = port
+	base["method"] = method
+	base["password"] = password
+	return base, nil
+}
+
+func decodeBase64Flexible(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.StdEncoding,
+	} {
+		if b, err := enc.DecodeString(s); err == nil {
+			return string(b), nil
+		}
+	}
+	return "", errors.New("invalid base64")
+}
+
+// NormalizeDomainRule normalizes a user-entered domain rule line into canonical form:
+// - "full:accounts.google.com" (also accepts "domain:...")
+// - "keyword:openai"
+// - "google.com" (domain suffix, also accepts "*.google.com", ".google.com", or full URLs like "https://claude.ai/chats")
+func NormalizeDomainRule(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "#") {
+		return ""
+	}
+	if idx := strings.Index(s, "#"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if s == "" {
+		return ""
+	}
+
+	mode := "suffix"
+	lower := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(lower, "full:"):
+		mode = "full"
+		s = strings.TrimSpace(s[5:])
+	case strings.HasPrefix(lower, "domain:"):
+		mode = "full"
+		s = strings.TrimSpace(s[7:])
+	case strings.HasPrefix(lower, "keyword:"):
+		mode = "keyword"
+		s = strings.TrimSpace(s[8:])
+	case strings.HasPrefix(lower, "suffix:"):
+		mode = "suffix"
+		s = strings.TrimSpace(s[7:])
+	}
+
+	if mode == "keyword" {
+		kw := strings.ToLower(strings.TrimSpace(s))
+		if kw == "" || strings.ContainsAny(kw, " \t/\\") {
+			return ""
+		}
+		return "keyword:" + kw
+	}
+
+	disp, _, ok := NormalizeIDNDomain(s, false)
+	if !ok {
+		return ""
+	}
+	if mode == "full" {
+		return "full:" + disp
+	}
+	return disp
+}
+
+// NormalizeDomainList splits, normalizes, and deduplicates domain rules while preserving order.
+func NormalizeDomainList(items []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		for _, part := range strings.FieldsFunc(item, func(r rune) bool {
+			return r == '\n' || r == '\r' || r == ',' || r == '，'
+		}) {
+			norm := NormalizeDomainRule(part)
+			if norm == "" {
+				continue
+			}
+			dedupKey := norm
+			if strings.HasPrefix(norm, "full:") {
+				if a := DomainToASCII(strings.TrimPrefix(norm, "full:")); a != "" {
+					dedupKey = "full:" + a
+				}
+			} else if !strings.HasPrefix(norm, "keyword:") {
+				if a := DomainToASCII(norm); a != "" {
+					dedupKey = a
+				}
+			}
+			if seen[dedupKey] {
+				continue
+			}
+			seen[dedupKey] = true
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+// EffectiveAppRules merges enabled Series.Apps and standalone AppRules, deduplicating by cleaned AppPath.
+func EffectiveAppRules(cfg AppConfig) []AppRule {
+	seen := map[string]bool{}
+	var out []AppRule
+	for _, s := range cfg.Series {
+		if !s.Enabled || s.ProxyID == "" {
+			continue
+		}
+		for _, a := range s.Apps {
+			clean := CleanCrossPlatformAppPath(a.AppPath)
+			key := CrossPlatformAppKey(clean)
+			if clean == "" || key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			name := strings.TrimSpace(a.AppName)
+			if name == "" {
+				name = CrossPlatformAppName(clean)
+			}
+			out = append(out, AppRule{
+				ID:      s.ID,
+				AppName: s.Name,
+				AppPath: clean,
+				ProxyID: s.ProxyID,
+				Enabled: true,
+			})
+		}
+	}
+	for _, r := range cfg.Rules {
+		if !r.Enabled || r.ProxyID == "" {
+			continue
+		}
+		clean := CleanCrossPlatformAppPath(r.AppPath)
+		key := CrossPlatformAppKey(clean)
+		if clean == "" || key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		cp := r
+		cp.AppPath = clean
+		out = append(out, cp)
+	}
+	return out
+}
+
+// EffectiveDomainRules compiles domain matchers for all enabled Series.
+func EffectiveDomainRules(cfg AppConfig) []DomainRuleGroup {
+	var out []DomainRuleGroup
+	for _, s := range cfg.Series {
+		if !s.Enabled || s.ProxyID == "" {
+			continue
+		}
+		grp := DomainRuleGroup{
+			SeriesID:   s.ID,
+			SeriesName: s.Name,
+			ProxyID:    s.ProxyID,
+		}
+		for _, raw := range s.Domains {
+			norm := NormalizeDomainRule(raw)
+			switch {
+			case norm == "":
+				continue
+			case strings.HasPrefix(norm, "full:"):
+				body := strings.TrimPrefix(norm, "full:")
+				if ascii := DomainToASCII(body); ascii != "" {
+					grp.Full = append(grp.Full, ascii)
+				} else {
+					grp.Full = append(grp.Full, body)
+				}
+			case strings.HasPrefix(norm, "keyword:"):
+				kw := strings.TrimPrefix(norm, "keyword:")
+				grp.Keyword = append(grp.Keyword, ExpandKeywordForWire(kw)...)
+			default:
+				if ascii := DomainToASCII(norm); ascii != "" {
+					grp.Suffix = append(grp.Suffix, ascii)
+				} else {
+					grp.Suffix = append(grp.Suffix, norm)
+				}
+			}
+		}
+		if len(grp.Full)+len(grp.Suffix)+len(grp.Keyword) > 0 {
+			out = append(out, grp)
+		}
+	}
+	return out
+}
+
+// MatchDomain checks whether a hostname matches any enabled Series domain rule.
+func MatchDomain(host string, groups []DomainRuleGroup) (bool, DomainRuleGroup) {
+	trimmed := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if trimmed == "" || net.ParseIP(trimmed) != nil {
+		return false, DomainRuleGroup{}
+	}
+	h := CanonicalHostFast(trimmed)
+	for _, g := range groups {
+		for _, d := range g.Full {
+			if h == d {
+				return true, g
+			}
+		}
+		for _, d := range g.Suffix {
+			if h == d || strings.HasSuffix(h, "."+d) {
+				return true, g
+			}
+		}
+		for _, kw := range g.Keyword {
+			if strings.Contains(h, kw) || (trimmed != h && strings.Contains(trimmed, kw)) {
+				return true, g
+			}
+		}
+	}
+	return false, DomainRuleGroup{}
+}
+
+// HasActiveRouting reports whether at least one enabled app rule or Series domain rule exists.
+func HasActiveRouting(cfg AppConfig) bool {
+	return len(EffectiveAppRules(cfg)) > 0 || len(EffectiveDomainRules(cfg)) > 0
+}

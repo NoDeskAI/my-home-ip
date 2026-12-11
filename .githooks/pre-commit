@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+WANT_NAME="Xy718"
+WANT_EMAIL="zhefan.jin@nodesk.ai"
+
+CUR_NAME="${GIT_AUTHOR_NAME:-$(git config user.name || true)}"
+CUR_EMAIL="${GIT_AUTHOR_EMAIL:-$(git config user.email || true)}"
+COMMITTER_NAME="${GIT_COMMITTER_NAME:-$(git config user.name || true)}"
+COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$(git config user.email || true)}"
+
+if [ "$CUR_NAME" != "$WANT_NAME" ] || [ "$CUR_EMAIL" != "$WANT_EMAIL" ] || \
+   [ "$COMMITTER_NAME" != "$WANT_NAME" ] || [ "$COMMITTER_EMAIL" != "$WANT_EMAIL" ]; then
+  echo "Error: commit identity must be '$WANT_NAME <$WANT_EMAIL>'" >&2
+  echo "Current author:    '$CUR_NAME <$CUR_EMAIL>'" >&2
+  echo "Current committer: '$COMMITTER_NAME <$COMMITTER_EMAIL>'" >&2
+  exit 1
+fi

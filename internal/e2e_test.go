@@ -1,0 +1,4561 @@
+package internal_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"my-home-ip/internal/daemon"
+	"my-home-ip/internal/intercept"
+	"my-home-ip/internal/model"
+	"my-home-ip/internal/netenv"
+	"my-home-ip/internal/procmap"
+	"my-home-ip/internal/singbox"
+)
+
+func TestExtractCarriersAndSingBoxCheck(t *testing.T) {
+	sampleYAML := `
+proxies:
+  - name: 剩余流量：461 GB
+    type: vless
+    server: relay-gw1.example.net
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+  - name: 🇯🇵日本专线02|BGP|流媒体
+    type: hysteria2
+    server: relay-hy16.example.net
+    port: 60000
+    mport: 60000-65530
+    skip-cert-verify: true
+    sni: cdn.example.com
+    password: pass-hy2
+  - name: 🇺🇸美国洛杉矶01|流媒体|0.01x
+    type: vless
+    server: us1.example.net
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    flow: xtls-rprx-vision
+    client-fingerprint: safari
+    servername: iosapps.itunes.apple.com
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE
+      short-id: 01020304
+`
+	list := daemon.ExtractCarriersFromClashYAML(sampleYAML)
+	if len(list) != 2 {
+		t.Fatalf("expected 2 non-banner carriers, got %d: %+v", len(list), list)
+	}
+	if !list[0].Direct || list[0].Name != "🇺🇸美国洛杉矶01|流媒体|0.01x" {
+		t.Fatalf("expected direct VLESS node ranked first, got %+v", list[0])
+	}
+	if list[1].Direct {
+		t.Fatalf("expected BGP node marked Direct=false, got %+v", list[1])
+	}
+	for i, c := range list {
+		ob, err := model.BuildTransitOutbound(c.URI, fmt.Sprintf("t-%d", i), "en0")
+		if err != nil || ob == nil {
+			t.Fatalf("BuildTransitOutbound(%q) failed: %v", c.URI, err)
+		}
+	}
+}
+
+func TestParseQuickProxyFormats(t *testing.T) {
+	cases := []struct {
+		raw   string
+		proto string
+		host  string
+		port  int
+		user  string
+		pass  string
+	}{
+		{"203.0.113.42:10800:alice:sec:ret", "socks5", "203.0.113.42", 10800, "alice", "sec:ret"},
+		{"bob:p@ss@1.2.3.4:1080", "http", "1.2.3.4", 1080, "bob", "p@ss"},
+		{"socks5://u1:p1@9.9.9.9:9000", "socks5", "9.9.9.9", 9000, "u1", "p1"},
+		{"https://u2:p2@proxy.example.com:443", "https", "proxy.example.com", 443, "u2", "p2"},
+	}
+	for _, tc := range cases {
+		got, err := model.ParseQuickProxy(tc.raw, tc.proto)
+		if err != nil {
+			t.Fatalf("ParseQuickProxy(%q) error: %v", tc.raw, err)
+		}
+		if got.Protocol != tc.proto || got.Server != tc.host || got.Port != tc.port || got.Username != tc.user || got.Password != tc.pass {
+			t.Fatalf("ParseQuickProxy(%q) mismatch: %+v", tc.raw, got)
+		}
+	}
+}
+
+func TestSingBoxConfigCheckWithRealKernel(t *testing.T) {
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		t.Skip("sing-box binary not found")
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.TunEnabled = true
+	cfg.Proxies = []model.ResidentialProxy{
+		{
+			ID:         "res-us1",
+			Name:       "US Residential",
+			Protocol:   "socks5",
+			Server:     "203.0.113.42",
+			Port:       10800,
+			Username:   "demo",
+			Password:   "demo",
+			TransitURI: "hy2://pass123@example.com:60000?sni=iosapps.itunes.apple.com&mport=60000-65530#USCarrier",
+			LocalPort:  21911,
+		},
+	}
+	cfg.Rules = []model.AppRule{
+		{
+			ID:      "rule-agy",
+			AppName: "Antigravity",
+			AppPath: "/Applications/Antigravity.app",
+			ProxyID: "res-us1",
+			Enabled: true,
+		},
+	}
+
+	env := netenv.Detect(21899, 21999, "")
+	sbCfg, err := singbox.BuildConfig(cfg, env, true, 21901)
+	if err != nil {
+		t.Fatalf("BuildConfig failed: %v", err)
+	}
+
+	// Verify TUN uses mixed stack (system TCP + gvisor UDP) + non-RFC1918 TEST-NET-2 address so it never collides with 172.16.0.0/12 or OpenVPN utun routes.
+	inbounds, _ := sbCfg["inbounds"].([]map[string]any)
+	if len(inbounds) == 0 || inbounds[0]["type"] != "tun" {
+		t.Fatalf("expected tun inbound first, got %+v", inbounds)
+	}
+	if inbounds[0]["stack"] != "mixed" {
+		t.Fatalf("expected mixed stack, got %v", inbounds[0]["stack"])
+	}
+	addrs, _ := inbounds[0]["address"].([]string)
+	if len(addrs) != 1 || addrs[0] != "198.51.100.1/30" {
+		t.Fatalf("expected 198.51.100.1/30 TUN address, got %v", addrs)
+	}
+	for _, ex := range env.LocalSubnets {
+		if ex == "198.51.100.0/30" || ex == "198.51.100.0/24" {
+			t.Fatalf("TUN address block must not be in route_exclude_address: %v", env.LocalSubnets)
+		}
+	}
+
+	// Verify NO global sniff or hijack-dns rules touch unconfigured apps.
+	routeMap, _ := sbCfg["route"].(map[string]any)
+	rulesList, _ := routeMap["rules"].([]map[string]any)
+	for _, r := range rulesList {
+		act, _ := r["action"].(string)
+		if act == "sniff" || act == "hijack-dns" {
+			_, hasIn := r["inbound"]
+			_, hasProc := r["process_path_regex"]
+			if !hasIn && !hasProc {
+				t.Fatalf("found unscoped global %q rule that would affect unconfigured apps: %+v", act, r)
+			}
+		}
+	}
+
+	raw, err := json.MarshalIndent(sbCfg, "", "  ")
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	tmp := filepath.Join(t.TempDir(), "sb-check.json")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+		t.Fatalf("sing-box check failed: %s (%v)", string(out), err)
+	}
+}
+
+func TestDispatcherProcessAttributionRouting(t *testing.T) {
+	// 1. Start mock Residential endpoint
+	resLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resLn.Close()
+	go serveBanner(resLn, "ROUTE=RESIDENTIAL")
+
+	// 2. Start mock Clash System Proxy endpoint
+	clashLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clashLn.Close()
+	go serveBanner(clashLn, "ROUTE=CLASH_PASSTHROUGH")
+
+	resPort := resLn.Addr().(*net.TCPAddr).Port
+	clashPort := clashLn.Addr().(*net.TCPAddr).Port
+
+	dispLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispPort := dispLn.Addr().(*net.TCPAddr).Port
+	_ = dispLn.Close()
+
+	disp := intercept.NewDispatcher()
+	if err := disp.Start(dispPort); err != nil {
+		t.Fatal(err)
+	}
+	defer disp.Stop()
+
+	proxies := []model.ResidentialProxy{
+		{ID: "res-1", Name: "US-Res", LocalPort: resPort},
+	}
+
+	// Case A: Current test binary is NOT pinned -> should pass through to Clash!
+	disp.UpdateRouting([]model.AppRule{
+		{ID: "r1", AppName: "OtherApp", AppPath: "/Applications/NonExistentApp.app", ProxyID: "res-1", Enabled: true},
+	}, nil, proxies, clashPort, clashPort, false)
+
+	gotA := dialAndRead(t, dispPort)
+	if gotA != "ROUTE=CLASH_PASSTHROUGH" {
+		t.Fatalf("expected passthrough to Clash, got %q", gotA)
+	}
+
+	// Case B: Pin current test binary executable path -> libproc should match our live socket & route to Residential!
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfExe, _ = filepath.EvalSymlinks(selfExe)
+
+	disp.UpdateRouting([]model.AppRule{
+		{ID: "r2", AppName: "SelfTestBin", AppPath: selfExe, ProxyID: "res-1", Enabled: true},
+	}, nil, proxies, clashPort, clashPort, false)
+
+	gotB := dialAndRead(t, dispPort)
+	if gotB != "ROUTE=RESIDENTIAL" {
+		t.Fatalf("expected pinned route to Residential, got %q", gotB)
+	}
+
+	st := disp.Stats()
+	if st.PinnedHits != 1 || st.PassthroughHits != 1 {
+		t.Fatalf("unexpected stats: %+v", st)
+	}
+}
+
+func serveBanner(ln net.Listener, banner string) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			_, _ = fmt.Fprint(conn, banner)
+		}(c)
+	}
+}
+
+func dialAndRead(t *testing.T, port int) string {
+	t.Helper()
+	c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	b, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestSNIBridgeRestoresDomainFromPoisonedIP(t *testing.T) {
+	type recordedReq struct {
+		atyp byte
+		host string
+		port uint16
+	}
+	reqCh := make(chan recordedReq, 4)
+
+	mockResLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mockResLn.Close()
+
+	go func() {
+		for {
+			c, err := mockResLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var greet [3]byte
+				if _, err := io.ReadFull(conn, greet[:]); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				var hdr [4]byte
+				if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+					return
+				}
+				var host string
+				switch hdr[3] {
+				case 0x01:
+					var ip4 [4]byte
+					_, _ = io.ReadFull(conn, ip4[:])
+					host = net.IP(ip4[:]).String()
+				case 0x03:
+					var l [1]byte
+					_, _ = io.ReadFull(conn, l[:])
+					d := make([]byte, l[0])
+					_, _ = io.ReadFull(conn, d)
+					host = string(d)
+				}
+				var pb [2]byte
+				_, _ = io.ReadFull(conn, pb[:])
+				port := binary.BigEndian.Uint16(pb[:])
+				reqCh <- recordedReq{atyp: hdr[3], host: host, port: port}
+				_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	resPort := mockResLn.Addr().(*net.TCPAddr).Port
+	var hitCount int
+	bridge := intercept.NewSNIBridge(func(seriesID, seriesName, sourceApp, sourceIcon, target, proxyName string) {
+		hitCount++
+	})
+	if err := bridge.Start(0); err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Stop()
+
+	bridge.UpdateRouting(
+		[]model.AppRule{{ID: "rule-1", AppName: "Antigravity", AppPath: "/Applications/Antigravity.app", ProxyID: "res-1", Enabled: true}},
+		nil,
+		[]model.ResidentialProxy{{ID: "res-1", Name: "US-Res", LocalPort: resPort}},
+	)
+
+	// Test 1: >2000-byte TLS ClientHello targeting poisoned IP 159.138.20.20:443 must restore ATYP=0x03 chatgpt.com:443.
+	hello := buildTLSClientHelloRecord("chatgpt.com", 2048)
+	if len(hello) <= 2000 {
+		t.Fatalf("expected >2000-byte ClientHello, got %d", len(hello))
+	}
+	echoed := sendThroughBridge(t, bridge.Port(), "rule-1", "res-1", net.ParseIP("159.138.20.20").To4(), 443, hello)
+	if !bytes.Equal(echoed, hello) {
+		t.Fatalf("echoed TLS payload mismatch: got %d bytes, want %d bytes", len(echoed), len(hello))
+	}
+	got1 := <-reqCh
+	if got1.atyp != 0x03 || got1.host != "chatgpt.com" || got1.port != 443 {
+		t.Fatalf("expected ATYP=0x03 chatgpt.com:443, got %+v", got1)
+	}
+
+	// Test 2: HTTP Host header targeting poisoned IP 159.138.20.20:80 must restore ATYP=0x03 api.example.com:80.
+	httpReq := []byte("GET /ping HTTP/1.1\r\nHost: api.example.com:80\r\nConnection: close\r\n\r\n")
+	echoedHTTP := sendThroughBridge(t, bridge.Port(), "rule-1", "res-1", net.ParseIP("159.138.20.20").To4(), 80, httpReq)
+	if !bytes.Equal(echoedHTTP, httpReq) {
+		t.Fatalf("echoed HTTP payload mismatch: %q", string(echoedHTTP))
+	}
+	got2 := <-reqCh
+	if got2.atyp != 0x03 || got2.host != "api.example.com" || got2.port != 80 {
+		t.Fatalf("expected ATYP=0x03 api.example.com:80, got %+v", got2)
+	}
+	if hitCount != 2 {
+		t.Fatalf("expected 2 tunnel hits, got %d", hitCount)
+	}
+}
+
+func sendThroughBridge(t *testing.T, bridgePort int, user, pass string, dstIP net.IP, dstPort uint16, payload []byte) []byte {
+	t.Helper()
+	c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", bridgePort), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(4 * time.Second))
+
+	if _, err := c.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+		t.Fatal(err)
+	}
+	var m [2]byte
+	if _, err := io.ReadFull(c, m[:]); err != nil || m[1] != 0x02 {
+		t.Fatalf("method selection failed: %v %x", err, m)
+	}
+	var auth bytes.Buffer
+	auth.WriteByte(0x01)
+	auth.WriteByte(byte(len(user)))
+	auth.WriteString(user)
+	auth.WriteByte(byte(len(pass)))
+	auth.WriteString(pass)
+	if _, err := c.Write(auth.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	var authResp [2]byte
+	if _, err := io.ReadFull(c, authResp[:]); err != nil || authResp[1] != 0x00 {
+		t.Fatalf("auth failed: %v %x", err, authResp)
+	}
+
+	var req bytes.Buffer
+	req.Write([]byte{0x05, 0x01, 0x00, 0x01})
+	req.Write(dstIP.To4())
+	_ = binary.Write(&req, binary.BigEndian, dstPort)
+	if _, err := c.Write(req.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	var rep [10]byte
+	if _, err := io.ReadFull(c, rep[:]); err != nil || rep[1] != 0x00 {
+		t.Fatalf("connect failed: %v %x", err, rep)
+	}
+
+	if _, err := c.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+	out, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func buildTLSClientHelloRecord(sni string, paddingLen int) []byte {
+	var sniExt bytes.Buffer
+	sniBytes := []byte(sni)
+	_ = binary.Write(&sniExt, binary.BigEndian, uint16(len(sniBytes)+3))
+	sniExt.WriteByte(0x00)
+	_ = binary.Write(&sniExt, binary.BigEndian, uint16(len(sniBytes)))
+	sniExt.Write(sniBytes)
+
+	var exts bytes.Buffer
+	// Padding extension (0x0015) first so SNI sits past 2000 bytes
+	_ = binary.Write(&exts, binary.BigEndian, uint16(0x0015))
+	_ = binary.Write(&exts, binary.BigEndian, uint16(paddingLen))
+	exts.Write(make([]byte, paddingLen))
+	// SNI extension (0x0000)
+	_ = binary.Write(&exts, binary.BigEndian, uint16(0x0000))
+	_ = binary.Write(&exts, binary.BigEndian, uint16(sniExt.Len()))
+	exts.Write(sniExt.Bytes())
+
+	var body bytes.Buffer
+	body.Write([]byte{0x03, 0x03}) // TLS 1.2 legacy version
+	body.Write(make([]byte, 32))   // random
+	body.WriteByte(0x00)           // session id len
+	body.Write([]byte{0x00, 0x02, 0x13, 0x01})
+	body.Write([]byte{0x01, 0x00})
+	_ = binary.Write(&body, binary.BigEndian, uint16(exts.Len()))
+	body.Write(exts.Bytes())
+
+	var hs bytes.Buffer
+	hs.WriteByte(0x01)
+	hsLen := body.Len()
+	hs.WriteByte(byte(hsLen >> 16))
+	hs.WriteByte(byte(hsLen >> 8))
+	hs.WriteByte(byte(hsLen))
+	hs.Write(body.Bytes())
+
+	var rec bytes.Buffer
+	rec.Write([]byte{0x16, 0x03, 0x01})
+	_ = binary.Write(&rec, binary.BigEndian, uint16(hs.Len()))
+	rec.Write(hs.Bytes())
+	return rec.Bytes()
+}
+
+func TestSeriesDomainNormalizationAndMatching(t *testing.T) {
+	got := model.NormalizeDomainList([]string{
+		"*.google.com\nhttps://claude.ai/chats, full:accounts.google.com\nkeyword:openai\n127.0.0.1\n# comment\ngoogle.com",
+	})
+	want := []string{"google.com", "claude.ai", "full:accounts.google.com", "keyword:openai"}
+	if len(got) != len(want) {
+		t.Fatalf("NormalizeDomainList got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("item %d: got %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Series = []model.Series{
+		{
+			ID:      "ser-g",
+			Name:    "Google 系列",
+			ProxyID: "res-1",
+			Enabled: true,
+			Domains: got,
+		},
+	}
+	groups := model.EffectiveDomainRules(cfg)
+	for _, host := range []string{"gemini.google.com", "accounts.google.com", "claude.ai", "api.openai.com"} {
+		if ok, grp := model.MatchDomain(host, groups); !ok || grp.SeriesID != "ser-g" {
+			t.Fatalf("expected %q to match ser-g, got ok=%v grp=%+v", host, ok, grp)
+		}
+	}
+	for _, host := range []string{"res.wx.qq.com", "feishu.cn"} {
+		if ok, _ := model.MatchDomain(host, groups); ok {
+			t.Fatalf("expected %q NOT to match ser-g", host)
+		}
+	}
+}
+
+func TestDispatcherSeriesDomainRouting(t *testing.T) {
+	resLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resLn.Close()
+	go func() {
+		for {
+			c, err := resLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				_, _ = fmt.Fprint(conn, "SERIES_RESIDENTIAL")
+			}(c)
+		}
+	}()
+
+	clashLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clashLn.Close()
+	go func() {
+		for {
+			c, err := clashLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				_, _ = fmt.Fprint(conn, "CLASH_DIRECT")
+			}(c)
+		}
+	}()
+
+	dispLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispPort := dispLn.Addr().(*net.TCPAddr).Port
+	_ = dispLn.Close()
+
+	disp := intercept.NewDispatcher()
+	if err := disp.Start(dispPort); err != nil {
+		t.Fatal(err)
+	}
+	defer disp.Stop()
+
+	resPort := resLn.Addr().(*net.TCPAddr).Port
+	clashPort := clashLn.Addr().(*net.TCPAddr).Port
+	proxies := []model.ResidentialProxy{{ID: "res-1", Name: "US-Res", LocalPort: resPort}}
+	cfg := model.DefaultConfig()
+	cfg.Series = []model.Series{
+		{
+			ID:      "ser-google",
+			Name:    "Google 系列",
+			ProxyID: "res-1",
+			Enabled: true,
+			Domains: []string{"google.com", "full:accounts.google.com"},
+		},
+	}
+	disp.UpdateRouting(nil, model.EffectiveDomainRules(cfg), proxies, clashPort, clashPort, false)
+
+	sendConnect := func(host string) string {
+		c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", dispPort), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = fmt.Fprintf(c, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host)
+		b, _ := io.ReadAll(c)
+		return string(b)
+	}
+
+	if got := sendConnect("accounts.google.com"); got != "SERIES_RESIDENTIAL" {
+		t.Fatalf("expected accounts.google.com to route to SERIES_RESIDENTIAL, got %q", got)
+	}
+	if got := sendConnect("www.qq.com"); got != "CLASH_DIRECT" {
+		t.Fatalf("expected www.qq.com to passthrough to CLASH_DIRECT, got %q", got)
+	}
+}
+
+func TestSingBoxConfigWithSeriesDomainsAndApps(t *testing.T) {
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		t.Skip("sing-box binary not found")
+	}
+	cfg := model.DefaultConfig()
+	cfg.Proxies = []model.ResidentialProxy{
+		{
+			ID:        "res-us1",
+			Name:      "US Residential",
+			Protocol:  "socks5",
+			Server:    "203.0.113.42",
+			Port:      10800,
+			Username:  "demo",
+			Password:  "demo",
+			LocalPort: 21911,
+		},
+	}
+	cfg.Series = []model.Series{
+		{
+			ID:      "ser-google",
+			Name:    "Google 系列",
+			ProxyID: "res-us1",
+			Enabled: true,
+			Apps: []model.SeriesApp{
+				{AppName: "Antigravity", AppPath: "/Applications/Antigravity.app"},
+				{AppName: "Gemini", AppPath: "/Applications/Gemini.app"},
+			},
+			Domains: []string{"google.com", "full:accounts.google.com", "keyword:gemini"},
+		},
+	}
+	env := netenv.Detect(21899, 21999, "")
+	sbCfg, err := singbox.BuildConfig(cfg, env, true, 21901)
+	if err != nil {
+		t.Fatalf("BuildConfig failed: %v", err)
+	}
+	raw, err := json.MarshalIndent(sbCfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(t.TempDir(), "sb-series.json")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+		t.Fatalf("sing-box check failed: %s (%v)", string(out), err)
+	}
+}
+
+func TestLegacyRulesMigratedToSeries(t *testing.T) {
+	cfg := model.DefaultConfig()
+	cfg.Series = []model.Series{
+		{
+			ID:      "ser-g",
+			Name:    "Google / Gemini 系列",
+			ProxyID: "res-1",
+			Enabled: true,
+			Apps:    []model.SeriesApp{{AppName: "Antigravity", AppPath: "/Applications/Antigravity.app"}},
+			Domains: []string{"google.com"},
+		},
+	}
+	cfg.Rules = []model.AppRule{
+		{ID: "r1", AppName: "Antigravity", AppPath: "/Applications/Antigravity.app", ProxyID: "res-1", Enabled: true},
+		{ID: "r2", AppName: "Claude", AppPath: "/Applications/Claude.app", ProxyID: "res-1", Enabled: true},
+	}
+	if !model.MigrateLegacyRulesIntoSeries(&cfg) {
+		t.Fatal("expected migration to return true")
+	}
+	if len(cfg.Rules) != 0 {
+		t.Fatalf("expected legacy Rules cleared, got %+v", cfg.Rules)
+	}
+	if len(cfg.Series) != 2 {
+		t.Fatalf("expected 2 Series (Antigravity deduplicated, Claude added), got %+v", cfg.Series)
+	}
+	if cfg.Series[1].Apps[0].AppPath != "/Applications/Claude.app" {
+		t.Fatalf("expected migrated Claude series, got %+v", cfg.Series[1])
+	}
+}
+
+func TestParseClashSubscriptionFormats(t *testing.T) {
+	multiLineYAML := `
+mixed-port: 7897
+proxies:
+  - name: 剩余流量：320.5 GB
+    type: http
+    server: info.example.com
+    port: 80
+  - name: 套餐到期：2027-08-01
+    type: http
+    server: info.example.com
+    port: 80
+  - name: 🇺🇸 US Reality
+    type: vless
+    server: us.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    flow: xtls-rprx-vision
+    client-fingerprint: safari
+    servername: iosapps.itunes.apple.com
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE
+      short-id: 01020304
+  - name: 🇯🇵 JP Hy2
+    type: hysteria2
+    server: jp.example.com
+    port: 443
+    mport: 20000-20099
+    obfs: salamander
+    obfs-password: obfspw
+    sni: cdn.example.com
+    skip-cert-verify: true
+    password: hypw
+  - {name: "🇭🇰 HK VMess", type: vmess, server: hk.example.com, port: 443, uuid: 00000000-0000-4000-8000-000000000001, alterId: 0, cipher: auto, tls: true, network: ws, ws-opts: {path: /ws, headers: {Host: hk.example.com}}}
+  - name: 🇸🇬 SG Trojan
+    type: trojan
+    server: sg.example.com
+    port: 443
+    password: trpw
+    sni: sg.example.com
+  - name: 🇹🇼 TW SS
+    type: ss
+    server: tw.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: sspw
+proxy-groups:
+  - name: PROXY
+`
+	nodes, rem, exp, err := model.ParseClashSubscriptionContent(multiLineYAML, "sub-1")
+	if err != nil {
+		t.Fatalf("ParseClashSubscriptionContent(YAML) failed: %v", err)
+	}
+	if len(nodes) != 5 {
+		t.Fatalf("expected 5 nodes (2 info banners skipped), got %d: %+v", len(nodes), nodes)
+	}
+	if rem != "320.5 GB" || exp != "2027-08-01" {
+		t.Fatalf("expected banner rem=320.5 GB exp=2027-08-01, got rem=%q exp=%q", rem, exp)
+	}
+	for i, n := range nodes {
+		ob, err := model.BuildClashNodeOutbound(n, fmt.Sprintf("cnode-%d", i), "en0")
+		if err != nil || ob["bind_interface"] != "en0" {
+			t.Fatalf("BuildClashNodeOutbound(%s) failed: %v %+v", n.Name, err, ob)
+		}
+	}
+
+	// Base64 URI list including vmess:// JSON + vless:// + hy2:// + ss://
+	vmessJSON := `{"v":"2","ps":"VMess Node","add":"vm.example.com","port":"443","id":"00000000-0000-4000-8000-000000000001","aid":"0","scy":"auto","net":"ws","host":"vm.example.com","path":"/ws","tls":"tls"}`
+	uriList := strings.Join([]string{
+		"vmess://" + base64.StdEncoding.EncodeToString([]byte(vmessJSON)),
+		"vless://00000000-0000-4000-8000-000000000001@vl.example.com:443?security=tls&sni=vl.example.com#VLESS%20Node",
+		"hy2://mypw@hy.example.com:443?sni=hy.example.com&mport=50000-51000#Hy2%20Node",
+		"ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-128-gcm:pass")) + "@ss.example.com:8388#SS%20Node",
+	}, "\n")
+	b64Sub := base64.StdEncoding.EncodeToString([]byte(uriList))
+	uriNodes, _, _, err := model.ParseClashSubscriptionContent(b64Sub, "sub-2")
+	if err != nil || len(uriNodes) != 4 {
+		t.Fatalf("expected 4 Base64 URI nodes, got %d err=%v", len(uriNodes), err)
+	}
+
+	_, _, total, uRem, uExp := model.ParseSubscriptionUserinfo("upload=1073741824; download=2147483648; total=10737418240; expire=1800000000")
+	if total != 10737418240 || uRem != "7.0 GB" || uExp == "" {
+		t.Fatalf("unexpected ParseSubscriptionUserinfo: total=%d rem=%q exp=%q", total, uRem, uExp)
+	}
+}
+
+func TestDualEngineClashAndResidentialSingBoxCheck(t *testing.T) {
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		t.Skip("sing-box binary not found")
+	}
+
+	rawNodes, _, _, err := model.ParseClashSubscriptionContent(`
+proxies:
+  - name: Node A
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    servername: example.com
+  - name: Node B
+    type: hysteria2
+    server: 5.6.7.8
+    port: 443
+    mport: 30000-30100
+    sni: example.net
+    password: hypw
+`, "sub-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Also parse real local Clash Verge YAML if present on host to catch any real-world subscription schema edge cases
+	if home, hErr := os.UserHomeDir(); hErr == nil {
+		localClash := filepath.Join(home, "Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml")
+		if b, rErr := os.ReadFile(localClash); rErr == nil {
+			realNodes, _, _, pErr := model.ParseClashSubscriptionContent(string(b), "sub-real")
+			if pErr != nil {
+				t.Fatalf("failed to parse real local clash-verge.yaml: %v", pErr)
+			}
+			t.Logf("parsed %d real nodes from local clash-verge.yaml", len(realNodes))
+			rawNodes = append(rawNodes, realNodes...)
+		}
+	}
+
+	env := netenv.Detect(21899, 21999, "")
+	for _, mode := range []string{"rule", "global", "direct"} {
+		cfg := model.DefaultConfig()
+		cfg.Enabled = true
+		cfg.TunEnabled = true
+		cfg.Proxies = []model.ResidentialProxy{
+			{
+				ID:        "res-us1",
+				Name:      "US Residential",
+				Protocol:  "socks5",
+				Server:    "203.0.113.42",
+				Port:      10800,
+				Username:  "demo",
+				Password:  "demo",
+				LocalPort: 21911,
+			},
+		}
+		cfg.Series = []model.Series{
+			{
+				ID:      "ser-google",
+				Name:    "Google 系列",
+				ProxyID: "res-us1",
+				Enabled: true,
+				Apps:    []model.SeriesApp{{AppName: "Antigravity", AppPath: "/Applications/Antigravity.app"}},
+				Domains: []string{"google.com", "full:accounts.google.com"},
+			},
+		}
+		cfg.Clash = model.ClashConfig{
+			Enabled:        true,
+			Mode:           mode,
+			ListenPort:     21902,
+			SetSystemProxy: true,
+			SelectedNodeID: model.ClashAutoNodeID,
+			Nodes:          rawNodes,
+		}
+
+		sbCfg, err := singbox.BuildConfig(cfg, env, true, 21901)
+		if err != nil {
+			t.Fatalf("BuildConfig(mode=%s) failed: %v", mode, err)
+		}
+
+		// Verify Residential Series rules precede Clash rules
+		routeMap := sbCfg["route"].(map[string]any)
+		rulesList := routeMap["rules"].([]map[string]any)
+		appIdx, domIdx, cnIdx := -1, -1, -1
+		for idx, r := range rulesList {
+			ob, _ := r["outbound"].(string)
+			isResOb := strings.HasPrefix(ob, "sni-bridge-") || strings.HasPrefix(ob, "out-")
+			if _, ok := r["process_path_regex"]; ok && appIdx == -1 && isResOb {
+				appIdx = idx
+			}
+			if _, ok := r["domain"]; ok && domIdx == -1 && isResOb {
+				domIdx = idx
+			}
+			if (r["ip_cidr"] != nil || r["rule_set"] != nil) && cnIdx == -1 && ob == "direct-nic" {
+				cnIdx = idx
+			}
+		}
+		if appIdx < 0 || domIdx < 0 || appIdx > domIdx {
+			t.Fatalf("mode=%s expected pinned app (%d) before series domain (%d)", mode, appIdx, domIdx)
+		}
+		if mode == "rule" && (cnIdx < 0 || domIdx > cnIdx) {
+			t.Fatalf("mode=%s expected series domain (%d) before Clash CN rules (%d)", mode, domIdx, cnIdx)
+		}
+
+		raw, err := json.MarshalIndent(sbCfg, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := filepath.Join(t.TempDir(), "sb-dual-"+mode+".json")
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check(mode=%s) failed: %s (%v)", mode, string(out), err)
+		}
+	}
+}
+
+func TestDaemonClashAPIAndDualDispatcherE2E(t *testing.T) {
+	// Mock Residential + Clash upstream listeners on ephemeral ports
+	resLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resLn.Close()
+	go func() {
+		for {
+			c, err := resLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				_, _ = fmt.Fprint(conn, "ROUTE=RESIDENTIAL")
+			}(c)
+		}
+	}()
+
+	clashLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clashLn.Close()
+	go func() {
+		for {
+			c, err := clashLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				_, _ = fmt.Fprint(conn, "ROUTE=CLASH_NODE")
+			}(c)
+		}
+	}()
+
+	tmpDir := t.TempDir()
+	store, err := model.NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+	dispPort := dispLn.Addr().(*net.TCPAddr).Port
+	_ = dispLn.Close()
+
+	_, err = store.Update(func(cfg *model.AppConfig) error {
+		cfg.DispatcherPort = dispPort
+		cfg.Proxies = []model.ResidentialProxy{
+			{ID: "res-1", Name: "US Res", Protocol: "socks5", Server: "127.0.0.1", Port: resLn.Addr().(*net.TCPAddr).Port, LocalPort: resLn.Addr().(*net.TCPAddr).Port},
+		}
+		cfg.Series = []model.Series{
+			{ID: "ser-1", Name: "Google", ProxyID: "res-1", Enabled: true, Domains: []string{"google.com"}},
+		}
+		cfg.Clash.ListenPort = clashLn.Addr().(*net.TCPAddr).Port
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass empty/fake binPath or verify API endpoints + Dispatcher isolation directly
+	srv := daemon.NewServer(store, "/nonexistent-singbox-for-api-test", tmpDir)
+	defer srv.Shutdown()
+	handler := srv.Handler()
+
+	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rBody io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rBody = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rBody)
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Import a subscription via API
+	rec := doReq(http.MethodPost, "/api/clash/subscriptions", map[string]any{
+		"name":    "TestSub",
+		"content": "vless://00000000-0000-4000-8000-000000000001@1.2.3.4:443?security=tls#HK-Test",
+	})
+	// Note: Reconcile inside handleClashSubscriptions will complain about missing sing-box binary ONLY if it tries to apply;
+	// verify node persisted in store cleanly regardless!
+	snap := store.Snapshot()
+	if len(snap.Clash.Subscriptions) != 1 || len(snap.Clash.Nodes) != 1 {
+		t.Fatalf("expected 1 subscription + 1 node persisted (code=%d body=%s), got subs=%d nodes=%d",
+			rec.Code, rec.Body.String(), len(snap.Clash.Subscriptions), len(snap.Clash.Nodes))
+	}
+
+	// Verify dual Dispatcher routing priority directly on its own ephemeral port
+	dispLn2, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispPort2 := dispLn2.Addr().(*net.TCPAddr).Port
+	_ = dispLn2.Close()
+
+	disp := intercept.NewDispatcher()
+	if err := disp.Start(dispPort2); err != nil {
+		t.Fatal(err)
+	}
+	defer disp.Stop()
+
+	resPort := resLn.Addr().(*net.TCPAddr).Port
+	clashPort := clashLn.Addr().(*net.TCPAddr).Port
+	disp.UpdateRouting(nil, model.EffectiveDomainRules(snap), []model.ResidentialProxy{{ID: "res-1", Name: "US Res", LocalPort: resPort}}, clashPort, clashPort, false)
+
+	sendConnect := func(host string) string {
+		c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", dispPort2), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = fmt.Fprintf(c, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host)
+		b, _ := io.ReadAll(c)
+		return string(b)
+	}
+
+	if got := sendConnect("gemini.google.com"); got != "ROUTE=RESIDENTIAL" {
+		t.Fatalf("expected gemini.google.com -> ROUTE=RESIDENTIAL, got %q", got)
+	}
+	if got := sendConnect("github.com"); got != "ROUTE=CLASH_NODE" {
+		t.Fatalf("expected github.com -> ROUTE=CLASH_NODE, got %q", got)
+	}
+}
+
+func TestParseClashRulesAndAISelectorSingBoxCheck(t *testing.T) {
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		t.Skip("sing-box binary not found")
+	}
+
+	sampleSub := `
+proxies:
+  - name: 🇭🇰香港高速01
+    type: vless
+    server: hk.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+  - name: 🇯🇵日本专线01|流媒体
+    type: hysteria2
+    server: jp.example.com
+    port: 60000
+    mport: 60000-65530
+    sni: example.jp
+    password: hypw
+  - name: 🇺🇸美国01|流媒体
+    type: vless
+    server: us.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+rules:
+  - 'DOMAIN,direct.example.cn,DIRECT'
+  - 'DOMAIN-SUFFIX,baidu.com,DIRECT'
+  - 'DOMAIN-KEYWORD,adservice,REJECT'
+  - 'DOMAIN-SUFFIX,github.com,Proxy'
+  - 'IP-CIDR,114.114.114.114/32,DIRECT,no-resolve'
+  - 'MATCH,Proxy'
+`
+	nodes, chunks, _, _, err := model.ParseClashSubscriptionFull(sampleSub, "sub-ai")
+	if err != nil {
+		t.Fatalf("ParseClashSubscriptionFull failed: %v", err)
+	}
+	if len(nodes) != 3 {
+		t.Fatalf("expected 3 nodes, got %d", len(nodes))
+	}
+	if len(chunks) < 3 {
+		t.Fatalf("expected >= 3 rule chunks (direct, reject, proxy), got %+v", chunks)
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Clash = model.ClashConfig{
+		Enabled:        true,
+		Mode:           "rule",
+		ListenPort:     21902,
+		SetSystemProxy: true,
+		SelectedNodeID: model.ClashAutoNodeID,
+		Nodes:          nodes,
+		RuleChunks:     chunks,
+	}
+	env := netenv.Detect(21899, 21999, "")
+	sbCfg, err := singbox.BuildConfigWithClashAPI(cfg, env, true, 21901, 21903, "test-sec")
+	if err != nil {
+		t.Fatalf("BuildConfigWithClashAPI failed: %v", err)
+	}
+	raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+	tmp := filepath.Join(t.TempDir(), "sb-clash-api.json")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+		t.Fatalf("sing-box check with clash_api failed: %s (%v)", string(out), err)
+	}
+}
+
+func TestDispatcherPinnedAppBypassesCNDomain(t *testing.T) {
+	resLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resLn.Close()
+	go func() {
+		for {
+			c, err := resLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				_, _ = fmt.Fprint(conn, "ROUTE=RESIDENTIAL")
+			}(c)
+		}
+	}()
+
+	directLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directLn.Close()
+	go func() {
+		for {
+			c, err := directLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				_, _ = fmt.Fprint(conn, "ROUTE=CN_DIRECT")
+			}(c)
+		}
+	}()
+
+	dispLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+	dispPort := dispLn.Addr().(*net.TCPAddr).Port
+	_ = dispLn.Close()
+
+	disp := intercept.NewDispatcher()
+	if err := disp.Start(dispPort); err != nil {
+		t.Fatal(err)
+	}
+	defer disp.Stop()
+
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfExe, _ = filepath.EvalSymlinks(selfExe)
+
+	resPort := resLn.Addr().(*net.TCPAddr).Port
+	directPort := directLn.Addr().(*net.TCPAddr).Port
+	disp.UpdateRouting(
+		[]model.AppRule{{ID: "r-self", AppName: "Self", AppPath: selfExe, ProxyID: "res-1", Enabled: true}},
+		nil,
+		[]model.ResidentialProxy{{ID: "res-1", Name: "US-Res", LocalPort: resPort}},
+		directPort,
+		directPort,
+		false,
+	)
+
+	sendConnect := func(host string) string {
+		c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", dispPort), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = fmt.Fprintf(c, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host)
+		b, _ := io.ReadAll(c)
+		return string(b)
+	}
+
+	if got := sendConnect("registry.npmmirror.com"); got != "ROUTE=CN_DIRECT" {
+		t.Fatalf("expected pinned app CN domain registry.npmmirror.com -> ROUTE=CN_DIRECT, got %q", got)
+	}
+	if got := sendConnect("daily-cloudcode-pa.googleapis.com"); got != "ROUTE=RESIDENTIAL" {
+		t.Fatalf("expected pinned app Google domain -> ROUTE=RESIDENTIAL, got %q", got)
+	}
+}
+
+func TestOpenVPNCompatibilityAndCNRules(t *testing.T) {
+	for _, cnIP := range []string{"1.0.1.1", "8.130.1.1", "47.116.1.1", "121.89.1.1"} {
+		if !singbox.IsBuiltInCNIPv4(net.ParseIP(cnIP)) {
+			t.Fatalf("expected %s to match built-in CNIPv4CIDRs", cnIP)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	ovpnPath := filepath.Join(tmpDir, "corp.ovpn")
+	if err := os.WriteFile(ovpnPath, []byte("client\ndev tun\nproto udp\nremote 1.0.1.1 1194\n# remote 9.9.9.9 1194\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wgPath := filepath.Join(tmpDir, "wg0.conf")
+	if err := os.WriteFile(wgPath, []byte("[Peer]\nEndpoint = 120.26.1.2:51820\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	epCIDRs := netenv.ExtractVPNEndpointCIDRsFromDirs([]string{tmpDir})
+	wantEP := map[string]bool{"1.0.1.1/32": false, "120.26.1.2/32": false}
+	for _, c := range epCIDRs {
+		if _, ok := wantEP[c]; ok {
+			wantEP[c] = true
+		}
+		if c == "9.9.9.9/32" {
+			t.Fatalf("commented remote must not be extracted, got %+v", epCIDRs)
+		}
+	}
+	for c, ok := range wantEP {
+		if !ok {
+			t.Fatalf("expected extracted VPN endpoint %s in %+v", c, epCIDRs)
+		}
+	}
+
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		t.Skip("sing-box binary not found")
+	}
+
+	rawNodes, _, _, err := model.ParseClashSubscriptionContent(`
+proxies:
+  - name: JP Node
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    servername: example.com
+`, "sub-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.Clash = model.ClashConfig{
+		Enabled:        true,
+		Mode:           "rule",
+		ListenPort:     21902,
+		SetSystemProxy: true,
+		SelectedNodeID: model.ClashAutoNodeID,
+		Nodes:          rawNodes,
+	}
+
+	env := netenv.Detect(21899, 21999, "")
+	env.LocalSubnets = append(env.LocalSubnets, "1.0.1.1/32", "198.18.7.121/32")
+	env.VPNTunnels = []netenv.VPNTunnelInfo{
+		{
+			Interface:  "utun5",
+			Routes:     []string{"10.8.0.0/24", "172.31.0.0/16", "198.18.7.121/32"},
+			DNSServers: []string{"100.96.0.2"},
+			DNSDomains: []string{"corp.example.cn"},
+		},
+	}
+
+	sbCfg, err := singbox.BuildConfig(cfg, env, true, 21901)
+	if err != nil {
+		t.Fatalf("BuildConfig with VPNTunnels failed: %v", err)
+	}
+
+	rulesList := sbCfg["route"].(map[string]any)["rules"].([]map[string]any)
+	vpnIdx, privIdx, ovpnProcIdx := -1, -1, -1
+	for idx, r := range rulesList {
+		if ob, _ := r["outbound"].(string); ob == "direct-vpn-utun5" && vpnIdx == -1 {
+			vpnIdx = idx
+		}
+		if isPriv, _ := r["ip_is_private"].(bool); isPriv && privIdx == -1 {
+			privIdx = idx
+		}
+		if procs, ok := r["process_name"].([]string); ok {
+			for _, p := range procs {
+				if p == "ovpnagent" {
+					ovpnProcIdx = idx
+				}
+			}
+		}
+	}
+	if ovpnProcIdx < 0 || vpnIdx < 0 || privIdx < 0 {
+		t.Fatalf("missing expected rules: ovpnProc=%d vpn=%d priv=%d", ovpnProcIdx, vpnIdx, privIdx)
+	}
+	if !(ovpnProcIdx < vpnIdx && vpnIdx < privIdx) {
+		t.Fatalf("expected ovpnProc (%d) < direct-vpn-utun5 (%d) < ip_is_private (%d)", ovpnProcIdx, vpnIdx, privIdx)
+	}
+
+	raw, err := json.MarshalIndent(sbCfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(t.TempDir(), "sb-ovpn.json")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+		t.Fatalf("sing-box check failed: %s (%v)", string(out), err)
+	}
+}
+
+func TestClashCustomRulesAPIAndSingBoxCheck(t *testing.T) {
+	// 1. Parser & normalizer tests (URL stripping, DST-PORT, inline Clash syntax, IP auto-promotion, prepend/append YAML)
+	r1, err := model.NormalizeClashCustomRule("DOMAIN-SUFFIX", "https://res.gcloudcache.com/assets/main.js", "direct", "字节 CDN")
+	if err != nil || r1.Type != "DOMAIN-SUFFIX" || r1.Value != "res.gcloudcache.com" || r1.Action != "direct" || r1.Position != "prepend" {
+		t.Fatalf("unexpected NormalizeClashCustomRule(URL): %+v err=%v", r1, err)
+	}
+
+	rPort, err := model.NormalizeClashCustomRule("DST-PORT", "8080", "direct", "")
+	if err != nil || rPort.Type != "DST-PORT" || rPort.Value != "8080" || rPort.Action != "direct" {
+		t.Fatalf("unexpected NormalizeClashCustomRule(DST-PORT): %+v err=%v", rPort, err)
+	}
+	if _, badErr := model.NormalizeClashCustomRule("DST-PORT", "70000", "direct", ""); badErr == nil {
+		t.Fatal("expected invalid port 70000 to be rejected")
+	}
+	if _, badErr := model.NormalizeClashCustomRule("DST-PORT", "0", "direct", ""); badErr == nil {
+		t.Fatal("expected invalid port 0 to be rejected")
+	}
+
+	batch, err := model.ParseClashCustomRulesText(`
+# Custom rules
+prepend-rules:
+  - DOMAIN-SUFFIX,gcloudcache.com,DIRECT # 放行缓存
+  - DOMAIN,ad.qq.com,REJECT
+  - DST-PORT,8080,DIRECT
+  // DOMAIN-KEYWORD,paused,PROXY
+  1.0.1.1,DIRECT
+append-rules:
+  - DOMAIN-SUFFIX,example.com,PROXY,no-resolve
+  - DST-PORT,9090
+`, "direct")
+	if err != nil || len(batch) != 7 {
+		t.Fatalf("expected 7 parsed batch rules, got %d err=%v: %+v", len(batch), err, batch)
+	}
+	if batch[0].Value != "gcloudcache.com" || batch[0].Action != "direct" || batch[0].Position != "prepend" || batch[0].Note != "放行缓存" || !batch[0].Enabled {
+		t.Fatalf("unexpected batch[0]: %+v", batch[0])
+	}
+	if batch[1].Type != "DOMAIN" || batch[1].Action != "reject" || batch[1].Position != "prepend" {
+		t.Fatalf("unexpected batch[1]: %+v", batch[1])
+	}
+	if batch[2].Type != "DST-PORT" || batch[2].Value != "8080" || batch[2].Action != "direct" || batch[2].Position != "prepend" {
+		t.Fatalf("unexpected batch[2] DST-PORT: %+v", batch[2])
+	}
+	if batch[3].Enabled {
+		t.Fatalf("expected '//' prefixed rule to be disabled, got %+v", batch[3])
+	}
+	if batch[4].Type != "IP-CIDR" || batch[4].Value != "1.0.1.1/32" || batch[4].Position != "prepend" {
+		t.Fatalf("expected bare IP promoted to IP-CIDR /32, got %+v", batch[4])
+	}
+	if batch[5].Type != "DOMAIN-SUFFIX" || batch[5].Value != "example.com" || batch[5].Action != "proxy" || batch[5].Position != "append" {
+		t.Fatalf("unexpected append batch[5]: %+v", batch[5])
+	}
+	if batch[6].Type != "DST-PORT" || batch[6].Value != "9090" || batch[6].Action != "direct" || batch[6].Position != "append" {
+		t.Fatalf("unexpected 2-part append batch[6]: %+v", batch[6])
+	}
+	if !model.MatchCustomDirectHost("res.gcloudcache.com", batch) {
+		t.Fatal("expected res.gcloudcache.com to match custom direct rule")
+	}
+
+	// 2. REST API CRUD + prepend/append + merged rules + status count
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		c.Clash.RuleChunks = []model.ClashRuleChunk{
+			{Action: "proxy", Suffix: []string{"sub-rule.org"}},
+		}
+		return nil
+	})
+	srv := daemon.NewServer(store, "", "")
+	defer srv.Shutdown()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	tok := store.Token()
+	doReq := func(method, path, body string) (int, map[string]any) {
+		req, err := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-MyHomeIP-Token", tok)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&m)
+		return resp.StatusCode, m
+	}
+
+	code, createRes := doReq(http.MethodPost, "/api/clash/rules", `{"type":"DOMAIN-SUFFIX","value":"example.com","action":"direct","note":"前置示例"}`)
+	if code != 200 {
+		t.Fatalf("POST /api/clash/rules failed (%d): %+v", code, createRes)
+	}
+	ruleObj := createRes["rule"].(map[string]any)
+	ruleID := ruleObj["id"].(string)
+	if ruleObj["position"] != "prepend" {
+		t.Fatalf("expected default position prepend, got %+v", ruleObj)
+	}
+
+	// Create an append DST-PORT rule and verify it is placed at the end of custom_rules
+	code, appendRes := doReq(http.MethodPost, "/api/clash/rules", `{"type":"DST-PORT","value":"8080","action":"direct","position":"append"}`)
+	if code != 200 {
+		t.Fatalf("POST append DST-PORT failed (%d): %+v", code, appendRes)
+	}
+	appendRuleObj := appendRes["rule"].(map[string]any)
+	appendID := appendRuleObj["id"].(string)
+	if appendRuleObj["position"] != "append" || appendRuleObj["type"] != "DST-PORT" || appendRuleObj["value"] != "8080" {
+		t.Fatalf("unexpected append rule response: %+v", appendRuleObj)
+	}
+	customList := appendRes["custom_rules"].([]any)
+	if len(customList) != 2 || customList[1].(map[string]any)["id"] != appendID {
+		t.Fatalf("expected append rule at end of custom_rules, got %+v", customList)
+	}
+
+	// Create another prepend rule and verify it is placed at the start of custom_rules
+	code, prep2Res := doReq(http.MethodPost, "/api/clash/rules", `{"type":"DOMAIN","value":"top.example.com","action":"reject","position":"prepend"}`)
+	if code != 200 {
+		t.Fatalf("POST prepend rule failed (%d): %+v", code, prep2Res)
+	}
+	prep2ID := prep2Res["rule"].(map[string]any)["id"].(string)
+	customList2 := prep2Res["custom_rules"].([]any)
+	if len(customList2) != 3 || customList2[0].(map[string]any)["id"] != prep2ID || customList2[2].(map[string]any)["id"] != appendID {
+		t.Fatalf("expected prepend rule at index 0 and append rule at index 2, got %+v", customList2)
+	}
+
+	// Disable ruleID and verify GET /api/clash/rules merged table order:
+	// [0] prepend (top.example.com REJECT) -> [1] subscription (sub-rule.org PROXY) -> [2] append (DST-PORT 8080 DIRECT) -> [3..5] builtin (CN Domains, GEOIP CN, MATCH *)
+	code, updRes := doReq(http.MethodPost, "/api/clash/rules", fmt.Sprintf(`{"id":%q,"action":"proxy","enabled":false}`, ruleID))
+	if code != 200 {
+		t.Fatalf("update /api/clash/rules failed (%d): %+v", code, updRes)
+	}
+	updatedRule := updRes["rule"].(map[string]any)
+	if updatedRule["action"] != "proxy" || updatedRule["enabled"] != false {
+		t.Fatalf("unexpected updated rule: %+v", updatedRule)
+	}
+
+	code, getRes := doReq(http.MethodGet, "/api/clash/rules", "")
+	if code != 200 {
+		t.Fatalf("GET /api/clash/rules failed (%d): %+v", code, getRes)
+	}
+	mergedItems, ok := getRes["rules"].([]any)
+	if !ok || len(mergedItems) != 6 {
+		t.Fatalf("expected 6 merged rules (1 prepend + 1 sub + 1 append + 3 builtin), got %+v", getRes)
+	}
+	if int(getRes["sub_rule_count"].(float64)) != 1 || int(getRes["total_count"].(float64)) != 6 {
+		t.Fatalf("unexpected counts in GET /api/clash/rules: %+v", getRes)
+	}
+	assertItem := func(idx int, wantType, wantPayload, wantTarget, wantSource string) {
+		t.Helper()
+		it := mergedItems[idx].(map[string]any)
+		if it["type"] != wantType || it["payload"] != wantPayload || it["target"] != wantTarget || it["source"] != wantSource {
+			t.Fatalf("mergedItems[%d] mismatch: got %+v, want {%s %s %s %s}", idx, it, wantType, wantPayload, wantTarget, wantSource)
+		}
+	}
+	assertItem(0, "DOMAIN", "top.example.com", "REJECT", "prepend")
+	assertItem(1, "DOMAIN-SUFFIX", "sub-rule.org", "PROXY", "subscription")
+	assertItem(2, "DST-PORT", "8080", "DIRECT", "append")
+	assertItem(3, "DOMAIN-SUFFIX", fmt.Sprintf("CN Domains + GeoSite-CN (大陆全量域名库 9680+ 条, 核心 %d 条)", len(model.DefaultCNDomainSuffixes)), "DIRECT", "builtin")
+	assertItem(4, "GEOIP", "CN", "DIRECT", "builtin")
+	assertItem(5, "MATCH", "*", "PROXY", "builtin")
+
+	code, statusRes := doReq(http.MethodGet, "/api/status", "")
+	if code != 200 || statusRes["version"] != daemon.DaemonVersion || int(statusRes["clash_total_rule_count"].(float64)) != 6 {
+		t.Fatalf("unexpected /api/status response (%d): version=%v clash_total_rule_count=%v", code, statusRes["version"], statusRes["clash_total_rule_count"])
+	}
+
+	// 3. Verify real sing-box check with all 6 custom rule types + prepend/append ordering around RuleChunks
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		return
+	}
+	rawNodes, _, _, err := model.ParseClashSubscriptionContent(`
+proxies:
+  - name: JP Node
+    type: vless
+    server: 1.2.3.4
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    servername: example.com
+`, "sub-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.Proxies = []model.ResidentialProxy{
+		{ID: "res-1", Name: "US", Protocol: "socks5", Server: "203.0.113.42", Port: 10800, LocalPort: 21913},
+	}
+	cfg.Series = []model.Series{
+		{ID: "ser-1", Name: "Google", ProxyID: "res-1", Enabled: true, Apps: []model.SeriesApp{{AppName: "Antigravity", AppPath: "/Applications/Antigravity.app"}}, Domains: []string{"google.com"}},
+	}
+	cfg.Clash = model.ClashConfig{
+		Enabled:        true,
+		Mode:           "rule",
+		ListenPort:     21902,
+		SelectedNodeID: model.ClashAutoNodeID,
+		Nodes:          rawNodes,
+		RuleChunks: []model.ClashRuleChunk{
+			{Action: "proxy", Suffix: []string{"sub-mid.org"}},
+		},
+		CustomRules: []model.ClashCustomRule{
+			{ID: "c1", Type: "DOMAIN-SUFFIX", Value: "gcloudcache.com", Action: "direct", Position: "prepend", Enabled: true},
+			{ID: "c2", Type: "DOMAIN", Value: "ad.qq.com", Action: "reject", Position: "prepend", Enabled: true},
+			{ID: "c3", Type: "DOMAIN-KEYWORD", Value: "scholar", Action: "proxy", Position: "prepend", Enabled: true},
+			{ID: "c4", Type: "IP-CIDR", Value: "8.8.4.4/32", Action: "proxy", Position: "prepend", Enabled: true},
+			{ID: "c5", Type: "PROCESS-NAME", Value: "curl", Action: "direct", Position: "prepend", Enabled: true},
+			{ID: "c6", Type: "DST-PORT", Value: "8080", Action: "direct", Position: "append", Enabled: true},
+			{ID: "c7", Type: "DOMAIN-SUFFIX", Value: "tail-append.org", Action: "proxy", Position: "append", Enabled: true},
+		},
+	}
+	env := netenv.Detect(21899, 21999, "")
+	sbCfg, err := singbox.BuildConfig(cfg, env, true, 21901)
+	if err != nil {
+		t.Fatalf("BuildConfig with CustomRules failed: %v", err)
+	}
+
+	// Ensure ordering:
+	// pinned direct DST-PORT (8080) exists before pinned app route,
+	// prepend custom REJECT rule (ad.qq.com) < subscription RuleChunk (sub-mid.org) < append DST-PORT (8080) & append domain (tail-append.org) < bottom-fallback safeCNSuffixes < CNIPv4CIDRs < in-clash
+	rulesList := sbCfg["route"].(map[string]any)["rules"].([]map[string]any)
+	pinnedPortIdx, adRejectIdx, cnSuffixIdx, subChunkIdx, appendPortIdx, appendDomIdx, cnIPIdx, inClashIdx := -1, -1, -1, -1, -1, -1, -1, -1
+	for idx, r := range rulesList {
+		if ports, ok := r["port"].([]int); ok && len(ports) == 1 && ports[0] == 8080 && r["outbound"] == "direct-nic" {
+			if r["process_path_regex"] != nil {
+				pinnedPortIdx = idx
+			} else {
+				appendPortIdx = idx
+			}
+		}
+		if doms, ok := r["domain"].([]string); ok && len(doms) == 1 && doms[0] == "ad.qq.com" && r["action"] == "reject" {
+			adRejectIdx = idx
+		}
+		if sufs, ok := r["domain_suffix"].([]string); ok && r["process_path_regex"] == nil {
+			if len(sufs) > 50 && r["outbound"] == "direct-nic" {
+				cnSuffixIdx = idx
+			} else if len(sufs) == 1 && sufs[0] == "sub-mid.org" {
+				subChunkIdx = idx
+			} else if len(sufs) == 1 && sufs[0] == "tail-append.org" {
+				appendDomIdx = idx
+			}
+		}
+		if cidrs, ok := r["ip_cidr"].([]string); ok && len(cidrs) > 100 && r["outbound"] == "direct-nic" {
+			cnIPIdx = idx
+		}
+		if rsets, ok := r["rule_set"].([]string); ok && len(rsets) == 1 && rsets[0] == "geoip-cn" && r["outbound"] == "direct-nic" {
+			cnIPIdx = idx
+		}
+		if inbs, ok := r["inbound"].([]string); ok && len(inbs) == 1 && inbs[0] == "in-clash" && r["outbound"] == "clash-select" {
+			inClashIdx = idx
+		}
+	}
+	if pinnedPortIdx < 0 {
+		t.Fatalf("expected pinned-app direct DST-PORT 8080 bypass rule even for append rule")
+	}
+	if !(adRejectIdx >= 0 && adRejectIdx < subChunkIdx && subChunkIdx < appendPortIdx && appendPortIdx < appendDomIdx && appendDomIdx < cnSuffixIdx && cnSuffixIdx < cnIPIdx && cnSuffixIdx < inClashIdx) {
+		t.Fatalf("unexpected route rule ordering: prepend=%d subChunk=%d appendPort=%d appendDom=%d cnSuffix=%d cnIP=%d inClash=%d",
+			adRejectIdx, subChunkIdx, appendPortIdx, appendDomIdx, cnSuffixIdx, cnIPIdx, inClashIdx)
+	}
+
+	raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+	tmp := filepath.Join(t.TempDir(), "sb-custom-rules.json")
+	_ = os.WriteFile(tmp, raw, 0o600)
+	if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+		t.Fatalf("sing-box check with CustomRules failed: %s (%v)", string(out), err)
+	}
+}
+
+func TestResidentialDynamicClashTransitModes(t *testing.T) {
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		return nil
+	})
+	srv := daemon.NewServer(store, "/nonexistent-singbox", "")
+	defer srv.Shutdown()
+	handler := srv.Handler()
+
+	postProxy := func(payload map[string]any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/api/proxies", bytes.NewReader(b))
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Adding a new proxy without transit_mode/transit_uri defaults to "clash" (dynamic Clash transit)
+	_ = postProxy(map[string]any{
+		"name":        "US Residential",
+		"quick_input": "203.0.113.42:10800:demo:pass",
+		"protocol":    "socks5",
+	})
+	snap := store.Snapshot()
+	if len(snap.Proxies) != 1 {
+		t.Fatalf("expected 1 saved proxy, got %d", len(snap.Proxies))
+	}
+	pid := snap.Proxies[0].ID
+	if snap.Proxies[0].TransitMode != model.TransitModeClash || snap.Proxies[0].TransitURI != "" {
+		t.Fatalf("expected default transit_mode='clash' and empty transit_uri, got %+v", snap.Proxies[0])
+	}
+
+	// 2. Switch to custom static transit URI, then switch back to "clash" -> transit_uri must be cleared
+	_ = postProxy(map[string]any{
+		"id":           pid,
+		"transit_mode": "custom",
+		"transit_uri":  "hy2://pass123@example.com:60000?sni=example.com#FixedNode",
+	})
+	snap = store.Snapshot()
+	if snap.Proxies[0].TransitMode != model.TransitModeCustom || snap.Proxies[0].TransitURI == "" {
+		t.Fatalf("expected transit_mode='custom' with URI, got %+v", snap.Proxies[0])
+	}
+
+	_ = postProxy(map[string]any{
+		"id":           pid,
+		"transit_mode": "clash",
+	})
+	snap = store.Snapshot()
+	if snap.Proxies[0].TransitMode != model.TransitModeClash || snap.Proxies[0].TransitURI != "" {
+		t.Fatalf("expected switching back to 'clash' to clear transit_uri, got %+v", snap.Proxies[0])
+	}
+
+	// 2b. Unified top-bar /api/proxies/transit updates all existing proxies AND new proxies inherit it
+	postGlobalTransit := func(payload map[string]any) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/api/proxies/transit", bytes.NewReader(b))
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	recCustom := postGlobalTransit(map[string]any{
+		"transit_mode": "custom",
+		"transit_uri":  "hy2://pass123@example.com:60000?sni=example.com#GlobalFixed",
+	})
+	if recCustom.Code != http.StatusOK {
+		t.Fatalf("POST /api/proxies/transit(custom) status=%d body=%s", recCustom.Code, recCustom.Body.String())
+	}
+	_ = postProxy(map[string]any{
+		"name":        "UK Residential",
+		"quick_input": "198.51.100.77:10800:demo:pass",
+		"protocol":    "socks5",
+	})
+	snap = store.Snapshot()
+	if len(snap.Proxies) != 2 || snap.ResidentialTransitMode != model.TransitModeCustom {
+		t.Fatalf("expected 2 proxies with global custom transit, got %+v", snap)
+	}
+	for _, p := range snap.Proxies {
+		if p.TransitMode != model.TransitModeCustom || !strings.Contains(p.TransitURI, "GlobalFixed") {
+			t.Fatalf("expected proxy %s to inherit global custom transit, got %+v", p.Name, p)
+		}
+	}
+
+	recDirect := postGlobalTransit(map[string]any{"transit_mode": "direct"})
+	if recDirect.Code != http.StatusOK {
+		t.Fatalf("POST /api/proxies/transit(direct) status=%d body=%s", recDirect.Code, recDirect.Body.String())
+	}
+	snap = store.Snapshot()
+	for _, p := range snap.Proxies {
+		if p.TransitMode != model.TransitModeDirect || p.TransitURI != "" {
+			t.Fatalf("expected proxy %s switched to direct, got %+v", p.Name, p)
+		}
+	}
+
+	recClash := postGlobalTransit(map[string]any{"transit_mode": "clash"})
+	if recClash.Code != http.StatusOK {
+		t.Fatalf("POST /api/proxies/transit(clash) status=%d body=%s", recClash.Code, recClash.Body.String())
+	}
+	snap = store.Snapshot()
+	for _, p := range snap.Proxies {
+		if p.TransitMode != model.TransitModeClash || p.TransitURI != "" {
+			t.Fatalf("expected proxy %s switched back to clash, got %+v", p.Name, p)
+		}
+	}
+
+	// 3. Verify sing-box outbound detour generation & real kernel check across "clash", "direct", "custom", and 0-Clash-node fallback
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		t.Skip("sing-box binary not found")
+	}
+
+	clashNodes, _, _, err := model.ParseClashSubscriptionContent(`
+proxies:
+  - name: SG Node
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    servername: example.com
+`, "sub-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	findOutbound := func(sbCfg map[string]any, tag string) (int, map[string]any) {
+		obs := sbCfg["outbounds"].([]map[string]any)
+		for idx, ob := range obs {
+			if ob["tag"] == tag {
+				return idx, ob
+			}
+		}
+		return -1, nil
+	}
+
+	checkKernel := func(name string, sbCfg map[string]any) {
+		t.Helper()
+		raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+		tmp := filepath.Join(t.TempDir(), "sb-"+name+".json")
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check(%s) failed: %s (%v)", name, string(out), err)
+		}
+	}
+
+	baseEnv := netenv.EnvironmentSnapshot{PhysicalInterface: "en0"}
+
+	// Case A: transit_mode="clash" WITH Clash nodes -> detours through "clash-select", ordered after "clash-select"
+	cfgClash := model.DefaultConfig()
+	cfgClash.Proxies = []model.ResidentialProxy{
+		{ID: "res1", Name: "US", Protocol: "socks5", Server: "203.0.113.42", Port: 10800, TransitMode: model.TransitModeClash, LocalPort: 21913},
+	}
+	cfgClash.Clash.Nodes = clashNodes
+	sbClash, err := singbox.BuildConfig(cfgClash, baseEnv, false, 0)
+	if err != nil {
+		t.Fatalf("BuildConfig(clash transit) failed: %v", err)
+	}
+	selIdx, _ := findOutbound(sbClash, "clash-select")
+	resIdx, resOb := findOutbound(sbClash, "out-res1")
+	if selIdx < 0 || resIdx < 0 || selIdx > resIdx {
+		t.Fatalf("expected clash-select (%d) before out-res1 (%d)", selIdx, resIdx)
+	}
+	if resOb["detour"] != "clash-select" || resOb["bind_interface"] != nil {
+		t.Fatalf("expected out-res1 detour='clash-select' without bind_interface, got %+v", resOb)
+	}
+	checkKernel("transit-clash", sbClash)
+
+	// Case B: transit_mode="clash" WITHOUT Clash nodes -> graceful fallback to direct bind_interface
+	cfgNoNodes := model.DefaultConfig()
+	cfgNoNodes.Proxies = cfgClash.Proxies
+	sbNoNodes, err := singbox.BuildConfig(cfgNoNodes, baseEnv, false, 0)
+	if err != nil {
+		t.Fatalf("BuildConfig(no clash nodes) failed: %v", err)
+	}
+	_, resNoNodes := findOutbound(sbNoNodes, "out-res1")
+	if resNoNodes["detour"] != nil || resNoNodes["bind_interface"] != "en0" {
+		t.Fatalf("expected graceful fallback to bind_interface=en0 when 0 Clash nodes exist, got %+v", resNoNodes)
+	}
+	checkKernel("transit-clash-empty", sbNoNodes)
+
+	// Case C: transit_mode="direct" WITH Clash nodes -> no detour, uses bind_interface=en0
+	cfgDirect := model.DefaultConfig()
+	cfgDirect.Proxies = []model.ResidentialProxy{
+		{ID: "res1", Name: "US", Protocol: "socks5", Server: "203.0.113.42", Port: 10800, TransitMode: model.TransitModeDirect, LocalPort: 21913},
+	}
+	cfgDirect.Clash.Nodes = clashNodes
+	sbDirect, err := singbox.BuildConfig(cfgDirect, baseEnv, false, 0)
+	if err != nil {
+		t.Fatalf("BuildConfig(direct transit) failed: %v", err)
+	}
+	_, resDirect := findOutbound(sbDirect, "out-res1")
+	if resDirect["detour"] != nil || resDirect["bind_interface"] != "en0" {
+		t.Fatalf("expected out-res1 direct bind_interface=en0, got %+v", resDirect)
+	}
+	checkKernel("transit-direct", sbDirect)
+
+	// Case D: transit_mode="custom" WITH Clash nodes -> detours through "transit-res1"
+	cfgCustom := model.DefaultConfig()
+	cfgCustom.Proxies = []model.ResidentialProxy{
+		{
+			ID:          "res1",
+			Name:        "US",
+			Protocol:    "socks5",
+			Server:      "203.0.113.42",
+			Port:        10800,
+			TransitMode: model.TransitModeCustom,
+			TransitURI:  "hy2://pass123@example.com:60000?sni=example.com#FixedNode",
+			LocalPort:   21913,
+		},
+	}
+	cfgCustom.Clash.Nodes = clashNodes
+	sbCustom, err := singbox.BuildConfig(cfgCustom, baseEnv, false, 0)
+	if err != nil {
+		t.Fatalf("BuildConfig(custom transit) failed: %v", err)
+	}
+	_, resCustom := findOutbound(sbCustom, "out-res1")
+	if resCustom["detour"] != "transit-res1" {
+		t.Fatalf("expected out-res1 detour='transit-res1', got %+v", resCustom)
+	}
+	checkKernel("transit-custom", sbCustom)
+}
+
+func TestShopifySeriesEndToEndRouting(t *testing.T) {
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		t.Skip("sing-box binary not found")
+	}
+
+	shopifyDomains := []string{
+		"shopify.com",
+		"myshopify.com",
+		"shopifypreview.com",
+		"shopifycdn.com",
+		"shopifycdn.net",
+		"shopifycloud.com",
+		"shopifysvc.com",
+		"shopifycs.com",
+		"shopifyinc.com",
+		"shopifyapps.com",
+		"shop.app",
+		"shoppay.com",
+		"shop.dev",
+		"shopify.dev",
+		"shopify.ai",
+		"shopify.plus",
+		"shopifyplus.com",
+		"shopifystatus.com",
+		"linkpop.com",
+		"shopify.ca",
+		"shopify.co.uk",
+		"shopify.jp",
+		"shopify.hk",
+		"shopify.sg",
+		"shopify.de",
+		"shopify.fr",
+		"shopify.com.au",
+		"stripe.com",
+		"stripe.network",
+		"stripecdn.com",
+		"hcaptcha.com",
+		"challenges.cloudflare.com",
+		"recaptcha.net",
+		"px-cloud.net",
+		"px-cdn.net",
+		"pxchk.net",
+		"perimeterx.net",
+		"nr-data.net",
+		"newrelic.com",
+		"arkoselabs.com",
+		"funcaptcha.com",
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.Proxies = []model.ResidentialProxy{
+		{
+			ID:          "res-us",
+			Name:        "US-LAX",
+			Protocol:    "socks5",
+			Server:      "203.0.113.38",
+			Port:        1080,
+			TransitMode: model.TransitModeClash,
+			LocalPort:   21913,
+		},
+	}
+	cfg.Series = []model.Series{
+		{
+			ID:      "ser-shopify",
+			Name:    "Shopify 系列",
+			ProxyID: "res-us",
+			Enabled: true,
+			Domains: model.NormalizeDomainList(shopifyDomains),
+		},
+	}
+
+	groups := model.EffectiveDomainRules(cfg)
+	mustMatch := []string{
+		"www.shopify.com",
+		"admin.shopify.com",
+		"accounts.shopify.com",
+		"partners.shopify.com",
+		"pay.shopify.com",
+		"checkout.shopify.com",
+		"brand-store.myshopify.com",
+		"abc123.shopifypreview.com",
+		"shopify-assets.shopifycdn.com",
+		"cdn.shopifycdn.net",
+		"cdn.shopifycloud.com",
+		"monorail-edge.shopifysvc.com",
+		"deposit.shopifycs.com",
+		"checkout.pci.shopifyinc.com",
+		"server.shop.app",
+		"web-shop-client.shop.dev",
+		"shopify.dev",
+		"sidekick.shopify.ai",
+		"js.stripe.com",
+		"m.stripe.network",
+		"newassets.hcaptcha.com",
+		"challenges.cloudflare.com",
+		"hagen.challenges.cloudflare.com",
+		"www.recaptcha.net",
+		"ift.px-cloud.net",
+		"bam.nr-data.net",
+	}
+	for _, host := range mustMatch {
+		matched, grp := model.MatchDomain(host, groups)
+		if !matched || grp.SeriesID != "ser-shopify" {
+			t.Fatalf("expected %q to match Shopify series, got matched=%v grp=%+v", host, matched, grp)
+		}
+	}
+
+	mustNotMatch := []string{
+		"dev-tunnel.myshopify.io", // @shopify/cli local loopback (127.0.0.1) must never be hijacked to remote proxy
+		"shop.jd.com",
+		"taobao.com",
+	}
+	for _, host := range mustNotMatch {
+		if matched, grp := model.MatchDomain(host, groups); matched {
+			t.Fatalf("expected %q NOT to match Shopify series, got %+v", host, grp)
+		}
+	}
+
+	env := netenv.EnvironmentSnapshot{PhysicalInterface: "en0"}
+	sbCfg, err := singbox.BuildConfig(cfg, env, true, 21901)
+	if err != nil {
+		t.Fatalf("BuildConfig failed: %v", err)
+	}
+	raw, err := json.MarshalIndent(sbCfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(t.TempDir(), "sb-shopify.json")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+		t.Fatalf("sing-box check(shopify) failed: %s (%v)", string(out), err)
+	}
+}
+
+func TestSubscriptionQuotaFallbacksAndRefreshStability(t *testing.T) {
+	// 1. YAML comment fallback (# subscription-userinfo: ...)
+	yamlCommentSub := `# subscription-userinfo: upload=1073741824; download=9663676416; total=107374182400; expire=1893456000
+proxies:
+  - name: US-01
+    type: vless
+    server: us1.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+`
+	_, _, rem1, exp1, err := model.ParseClashSubscriptionFull(yamlCommentSub, "s1")
+	if err != nil || rem1 != "90.0 GB" || exp1 == "" {
+		t.Fatalf("expected 90.0 GB & expire from YAML comment, got rem=%q exp=%q err=%v", rem1, exp1, err)
+	}
+
+	// 2. Shadowrocket STATUS= (Total - Up - Down) in URI list
+	statusSub := "STATUS=🚀↑:10GB,↓:30GB,TOT:500GB\nvless://00000000-0000-4000-8000-000000000001@us1.example.com:443?security=tls#US-01\n"
+	_, _, rem2, _, err := model.ParseClashSubscriptionFull(statusSub, "s2")
+	if err != nil || rem2 != "460.0 GB" {
+		t.Fatalf("expected 460.0 GB from STATUS= line, got rem=%q err=%v", rem2, err)
+	}
+
+	// 3. Banner node with Used / Total difference calculation
+	usedTotalSub := `proxies:
+  - name: "已用流量：39.9 GB / 总流量：500 GB"
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: x
+  - name: SG-01
+    type: vless
+    server: sg1.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+`
+	nodes3, _, rem3, _, err := model.ParseClashSubscriptionFull(usedTotalSub, "s3")
+	if err != nil || len(nodes3) != 1 || rem3 != "460.1 GB" {
+		t.Fatalf("expected 1 real node & 460.1 GB, got nodes=%d rem=%q err=%v", len(nodes3), rem3, err)
+	}
+
+	// 4. Refresh preserves existing node ID, measured LatencyMs, and last known RemainingText on transient header drop
+	sendHeader := true
+	mockSubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sendHeader {
+			w.Header().Set("Subscription-Userinfo", "upload=0; download=53687091200; total=536870912000")
+		}
+		_, _ = w.Write([]byte(`proxies:
+  - name: SG-01
+    type: vless
+    server: sg1.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+`))
+	}))
+	defer mockSubSrv.Close()
+
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		cLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.Clash.ListenPort = cLn.Addr().(*net.TCPAddr).Port
+		_ = cLn.Close()
+		return nil
+	})
+	srv := daemon.NewServer(store, "", "")
+	defer srv.Shutdown()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doPost := func(path string, body string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("POST %s status=%d body=%s", path, resp.StatusCode, string(b))
+		}
+	}
+
+	doPost("/api/clash/subscriptions", fmt.Sprintf(`{"name":"TestSub","url":%q}`, mockSubSrv.URL))
+	snap1 := store.Snapshot()
+	if len(snap1.Clash.Nodes) != 1 || snap1.Clash.Subscriptions[0].RemainingText != "450.0 GB" {
+		t.Fatalf("unexpected initial import: %+v", snap1.Clash)
+	}
+	origNodeID := snap1.Clash.Nodes[0].ID
+	subID := snap1.Clash.Subscriptions[0].ID
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		c.Clash.Nodes[0].LatencyMs = 88
+		c.Clash.Nodes[0].LastCheckedAt = "18:00:00"
+		return nil
+	})
+
+	// Simulate transient CDN header drop on silent refresh -> must keep Node ID, LatencyMs=88, and RemainingText="450.0 GB"
+	sendHeader = false
+	doPost("/api/clash/subscriptions/refresh", fmt.Sprintf(`{"id":%q}`, subID))
+	snap2 := store.Snapshot()
+	if snap2.Clash.Nodes[0].ID != origNodeID || snap2.Clash.Nodes[0].LatencyMs != 88 {
+		t.Fatalf("expected node ID %q and LatencyMs 88 preserved across refresh, got %+v", origNodeID, snap2.Clash.Nodes[0])
+	}
+	if snap2.Clash.Subscriptions[0].RemainingText != "450.0 GB" {
+		t.Fatalf("expected last known RemainingText preserved on header drop, got %q", snap2.Clash.Subscriptions[0].RemainingText)
+	}
+}
+
+func TestDualBufferMonitorIsolation(t *testing.T) {
+	disp := intercept.NewDispatcher()
+	disp.RecordCustomHit("domain", "ser-shopify", "Shopify 系列", "Google Chrome", "/Applications/Google Chrome.app", "admin.shopify.com", "203.0.113.38:1080", 1001)
+
+	// Flood 250 proxy events and 250 direct events — must never evict the residential hit or starve each other.
+	for i := 0; i < 250; i++ {
+		disp.RecordGeneralHit("proxy", "常规分流", "Google Chrome", "/Applications/Google Chrome.app", fmt.Sprintf("cdn-%d.example.com", i), "🇸🇬新加坡高速03", 1001)
+		disp.RecordGeneralHit("direct", "大陆域名直连", "Feishu", "/Applications/Lark.app", fmt.Sprintf("api-%d.feishu.cn", i), "直连 (en0)", 2002)
+	}
+
+	st := disp.Stats()
+	if len(st.RecentEvents) != 1 || st.RecentEvents[0].SeriesName != "Shopify 系列" {
+		t.Fatalf("residential buffer must remain completely isolated, got %+v", st.RecentEvents)
+	}
+	if len(st.GeneralEvents) != 240 {
+		t.Fatalf("expected 240 isolated general events (120 proxy + 120 direct), got %d", len(st.GeneralEvents))
+	}
+	if st.GeneralEvents[0].Seq <= st.GeneralEvents[len(st.GeneralEvents)-1].Seq {
+		t.Fatalf("expected GeneralEvents sorted descending by Seq")
+	}
+}
+
+func TestCNDomainsBottomFallbackAndEditableAPI(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := model.NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, _, _, err := model.ParseClashSubscriptionContent(`proxies:
+  - name: SG-01
+    type: vless
+    server: sg1.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+`, "sub-cn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		cLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.Clash.ListenPort = cLn.Addr().(*net.TCPAddr).Port
+		_ = cLn.Close()
+		c.Clash.Enabled = true
+		c.Clash.Mode = "rule"
+		c.Clash.Nodes = nodes
+		// Subscription explicitly sends special.cn to PROXY -> must beat bottom CN fallback in both DNS and Route rules!
+		c.Clash.RuleChunks = []model.ClashRuleChunk{
+			{Action: "proxy", Suffix: []string{"special.cn"}},
+		}
+		return nil
+	})
+
+	srv := daemon.NewServer(store, "", "")
+	defer srv.Shutdown()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doReq := func(method, body string) map[string]any {
+		t.Helper()
+		req, _ := http.NewRequest(method, ts.URL+"/api/clash/rules", strings.NewReader(body))
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("%s /api/clash/rules status=%d body=%s", method, resp.StatusCode, string(b))
+		}
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. Default state returns built-in CN domains with cn_domains_customized=false
+	initRes := doReq(http.MethodGet, "")
+	if initRes["cn_domains_customized"] != false {
+		t.Fatalf("expected cn_domains_customized=false initially, got %+v", initRes)
+	}
+	initList := initRes["cn_domains"].([]any)
+	if len(initList) != len(model.DefaultCNDomainSuffixes) {
+		t.Fatalf("expected %d default CN domains, got %d", len(model.DefaultCNDomainSuffixes), len(initList))
+	}
+
+	// 2. Customize CN domain list (including single-label "cn", comments, wildcards, duplicates)
+	saveRes := doReq(http.MethodPost, `{"cn_domains_text":"# custom cn list\ncn, *.Feishu.cn\n// disabled.com\nqq.com\nfeishu.cn\n"}`)
+	if saveRes["cn_domains_customized"] != true {
+		t.Fatalf("expected cn_domains_customized=true after save, got %+v", saveRes)
+	}
+	savedDomains := saveRes["cn_domains"].([]any)
+	if len(savedDomains) != 3 || savedDomains[0] != "cn" || savedDomains[1] != "feishu.cn" || savedDomains[2] != "qq.com" {
+		t.Fatalf("unexpected saved cn_domains: %+v", savedDomains)
+	}
+
+	// Verify persistence across disk reload + DNS/Route ordering in sing-box BuildConfig
+	reloadedStore, err := model.NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := reloadedStore.Snapshot()
+	effCN := model.EffectiveCNDomains(snap.Clash)
+	if !snap.Clash.CNDomainsCustomized || len(effCN) != 3 {
+		t.Fatalf("expected persisted custom CN domains (3), got customized=%v list=%+v", snap.Clash.CNDomainsCustomized, effCN)
+	}
+
+	sbCfg, err := singbox.BuildConfig(snap, netenv.EnvironmentSnapshot{PhysicalInterface: "en0"}, true, 21901)
+	if err != nil {
+		t.Fatalf("BuildConfig with custom CN domains failed: %v", err)
+	}
+	dnsRules := sbCfg["dns"].(map[string]any)["rules"].([]map[string]any)
+	subDNSIdx, cnDNSIdx := -1, -1
+	for idx, dr := range dnsRules {
+		if sufs, ok := dr["domain_suffix"].([]string); ok {
+			if len(sufs) == 1 && sufs[0] == "special.cn" && dr["server"] == "dns-clash" {
+				subDNSIdx = idx
+			} else if len(sufs) == 3 && sufs[0] == "cn" && dr["server"] == "dns-direct" {
+				cnDNSIdx = idx
+			}
+		}
+	}
+	if subDNSIdx < 0 || cnDNSIdx < 0 || subDNSIdx > cnDNSIdx {
+		t.Fatalf("expected subscription PROXY DNS rule (%d) before bottom CN fallback DNS rule (%d)", subDNSIdx, cnDNSIdx)
+	}
+
+	if bin := singbox.FindBinary(""); bin != "" {
+		raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+		tmp := filepath.Join(t.TempDir(), "sb-custom-cn.json")
+		_ = os.WriteFile(tmp, raw, 0o600)
+		if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check(custom CN domains) failed: %s (%v)", string(out), err)
+		}
+	}
+
+	// 3. Clearing CN domain list completely omits __cn_domains__ fallback rule
+	emptyRes := doReq(http.MethodPost, `{"cn_domains_text":"   \n# empty\n"}`)
+	if emptyRes["cn_domains_customized"] != true || len(emptyRes["cn_domains"].([]any)) != 0 {
+		t.Fatalf("expected empty custom CN domains, got %+v", emptyRes)
+	}
+	for _, item := range emptyRes["rules"].([]any) {
+		if item.(map[string]any)["custom_id"] == "__cn_domains__" {
+			t.Fatalf("expected __cn_domains__ omitted when list is empty, got %+v", item)
+		}
+	}
+
+	// 4. Resetting restores DefaultCNDomainSuffixes
+	resetRes := doReq(http.MethodPost, `{"reset_cn_domains":true}`)
+	if resetRes["cn_domains_customized"] != false || len(resetRes["cn_domains"].([]any)) != len(model.DefaultCNDomainSuffixes) {
+		t.Fatalf("expected reset to restore %d default CN domains, got %+v", len(model.DefaultCNDomainSuffixes), resetRes)
+	}
+}
+
+func TestMonitorEndpointAndResidentialPortMetadata(t *testing.T) {
+	disp := intercept.NewDispatcher()
+	disp.RegisterResidentialPort(54321, intercept.ResidentialPortMeta{
+		MatchType:  "domain",
+		SeriesID:   "ser-shopify",
+		SeriesName: "Shopify 系列",
+		Host:       "accounts.shopify.com",
+		ProxyID:    "res-1",
+		ProxyName:  "US-LAX",
+		Proc: procmap.ProcessInfo{
+			PID:           1188,
+			ProcessName:   "ego lite",
+			AppBundlePath: "/Applications/ego lite.app",
+			ExecPath:      "/Applications/ego lite.app/Contents/MacOS/ego lite",
+		},
+	})
+	meta, ok := disp.ResolveResidentialPort(54321)
+	if !ok || meta.SeriesID != "ser-shopify" || meta.Proc.ProcessName != "ego lite" || meta.Host != "accounts.shopify.com" {
+		t.Fatalf("unexpected ResolveResidentialPort result: ok=%v meta=%+v", ok, meta)
+	}
+	disp.FinishResidentialPort(54321)
+
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		cLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.Clash.ListenPort = cLn.Addr().(*net.TCPAddr).Port
+		_ = cLn.Close()
+		return nil
+	})
+
+	srv := daemon.NewServer(store, "", "")
+	defer srv.Shutdown()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/monitor", nil)
+	req.Header.Set("X-MyHomeIP-Token", store.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET /api/monitor status=%d", resp.StatusCode)
+	}
+	var snap daemon.MonitorSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode /api/monitor failed: %v", err)
+	}
+	if snap.History == nil || snap.Connections == nil || snap.SeriesUsage == nil {
+		t.Fatalf("expected non-nil slices/maps in MonitorSnapshot, got %+v", snap)
+	}
+
+	clearReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/stats/clear", strings.NewReader("{}"))
+	clearReq.Header.Set("X-MyHomeIP-Token", store.Token())
+	clearResp, err := http.DefaultClient.Do(clearReq)
+	if err != nil || clearResp.StatusCode != 200 {
+		t.Fatalf("POST /api/stats/clear failed: status=%v err=%v", clearResp, err)
+	}
+	_ = clearResp.Body.Close()
+}
+
+func TestPrivateRepoAutoUpdateCheckVerifyAndSwap(t *testing.T) {
+	workDir := t.TempDir()
+
+	// Build a realistic MyHomeIP.app zip payload for v9.1.2
+	buildSrcApp := filepath.Join(workDir, "build", "MyHomeIP.app")
+	if err := os.MkdirAll(filepath.Join(buildSrcApp, "Contents/MacOS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newDaemonPayload := "#!/bin/sh\necho myhomeipd-v9.1.2\n"
+	newUIPayload := "#!/bin/sh\necho myhomeip-ui-v9.1.2\n"
+	if err := os.WriteFile(filepath.Join(buildSrcApp, "Contents/MacOS/myhomeipd"), []byte(newDaemonPayload), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(buildSrcApp, "Contents/MacOS/MyHomeIP"), []byte(newUIPayload), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	archSuffix := "arm64"
+	if runtime.GOARCH == "amd64" {
+		archSuffix = "amd64"
+	}
+	zipAssetName := fmt.Sprintf("MyHomeIP-v9.1.2-macos-%s.zip", archSuffix)
+	zipPath := filepath.Join(workDir, zipAssetName)
+	if out, err := exec.Command("/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", buildSrcApp, zipPath).CombinedOutput(); err != nil {
+		t.Fatalf("ditto zip failed: %s (%v)", string(out), err)
+	}
+	zipBytes, err := os.ReadFile(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumArr := sha256.Sum256(zipBytes)
+	validSHA := hex.EncodeToString(sumArr[:])
+
+	// Prepare existing target /Applications/MyHomeIP.app inside isolated TempDir
+	targetApp := filepath.Join(workDir, "Applications", "MyHomeIP.app")
+	if err := os.MkdirAll(filepath.Join(targetApp, "Contents/MacOS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetApp, "Contents/MacOS/myhomeipd"), []byte("old-v2.2.6"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetApp, "Contents/MacOS/MyHomeIP"), []byte("old-ui-v2.2.6"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var tamperSums atomic.Bool
+	tamperSums.Store(true)
+
+	// Simulated signed S3 / objects.githubusercontent.com server: rejects requests carrying Authorization header!
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gotAuth := r.Header.Get("Authorization"); gotAuth != "" {
+			http.Error(w, "S3 must not receive GitHub Authorization header", http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Path {
+		case "/signed/sums":
+			sha := validSHA
+			if tamperSums.Load() {
+				sha = strings.Repeat("0", 64)
+			}
+			_, _ = fmt.Fprintf(w, "%s  %s\n", sha, zipAssetName)
+		case "/signed/zip":
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(zipBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer s3Srv.Close()
+
+	var enforceRateLimit atomic.Bool
+	var serveAtomFeed atomic.Bool
+	const fallbackToken = "ghp_readonly_test_token_123"
+	var ghSrvURL string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/NoDeskAI/my-home-ip/releases.atom" && serveAtomFeed.Load() {
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v9.1.2</id>
+    <updated>2026-12-01T06:30:00Z</updated>
+    <link rel="alternate" type="text/html" href="%s/NoDeskAI/my-home-ip/releases/tag/v9.1.2"/>
+    <title>MyHomeIP v9.1.2</title>
+    <content type="html">&lt;h3&gt;Atom Fallback&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;Zero API quota&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+</feed>`, ghSrvURL)
+			return
+		}
+		if enforceRateLimit.Load() && r.Header.Get("Authorization") != "Bearer "+fallbackToken {
+			http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/repos/NoDeskAI/my-home-ip/releases":
+			releases := []map[string]any{
+				{
+					"tag_name":   "v9.9.9",
+					"draft":      true,
+					"prerelease": false,
+					"assets": []map[string]any{
+						{"id": 1, "name": "MyHomeIP-v9.9.9-macos-arm64.zip", "url": ghSrvURL + "/repos/NoDeskAI/my-home-ip/releases/assets/1", "size": len(zipBytes)},
+					},
+				},
+				{
+					"tag_name":   "v9.9.8",
+					"draft":      false,
+					"prerelease": true,
+					"assets": []map[string]any{
+						{"id": 2, "name": "MyHomeIP-v9.9.8-macos-arm64.zip", "url": ghSrvURL + "/repos/NoDeskAI/my-home-ip/releases/assets/2", "size": len(zipBytes)},
+					},
+				},
+				{
+					"tag_name":   "v9.9.7-beta.1",
+					"draft":      false,
+					"prerelease": false,
+					"assets": []map[string]any{
+						{"id": 3, "name": "MyHomeIP-v9.9.7-macos-arm64.zip", "url": ghSrvURL + "/repos/NoDeskAI/my-home-ip/releases/assets/3", "size": len(zipBytes)},
+					},
+				},
+				{
+					"tag_name":     "v2.2.5",
+					"body":         "older release",
+					"draft":        false,
+					"prerelease":   false,
+					"published_at": "2026-11-29T10:00:00Z",
+					"assets": []map[string]any{
+						{"id": 4, "name": zipAssetName, "url": ghSrvURL + "/repos/NoDeskAI/my-home-ip/releases/assets/4", "size": len(zipBytes)},
+					},
+				},
+				{
+					"tag_name":     "v9.1.2",
+					"body":         "- 新增公开库免鉴权自动更新\n- 支持 SHA256 强校验",
+					"draft":        false,
+					"prerelease":   false,
+					"published_at": "2026-12-01T06:30:00Z",
+					"html_url":     "https://github.com/NoDeskAI/my-home-ip/releases/tag/v9.1.2",
+					"assets": []map[string]any{
+						{
+							"id":                   101,
+							"name":                 zipAssetName,
+							"url":                  ghSrvURL + "/repos/NoDeskAI/my-home-ip/releases/assets/101",
+							"browser_download_url": s3Srv.URL + "/signed/zip",
+							"size":                 len(zipBytes),
+						},
+						{
+							"id":                   102,
+							"name":                 "SHA256SUMS.txt",
+							"url":                  ghSrvURL + "/repos/NoDeskAI/my-home-ip/releases/assets/102",
+							"browser_download_url": s3Srv.URL + "/signed/sums",
+							"size":                 96,
+						},
+					},
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(releases)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+	ghSrvURL = ghSrv.URL
+
+	// Pre-seed config.json with legacy external repo & stale token to verify startup NormalizeUpdateConfig wipes both clean!
+	cfgDir := filepath.Join(workDir, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(cfgDir, "config.json"),
+		[]byte(`{"update":{"repo":"legacy-org/legacy-repo","github_token":"ghp_stale_legacy_token"}}`),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := model.NewStore(cfgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapUpd := store.Snapshot().Update; snapUpd.Repo != "" || snapUpd.GitHubToken != "" {
+		t.Fatalf("expected NormalizeUpdateConfig to clear non-NoDeskAI repo & legacy token on startup, got %+v", snapUpd)
+	}
+
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		cLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.Clash.ListenPort = cLn.Addr().(*net.TCPAddr).Port
+		_ = cLn.Close()
+		return nil
+	})
+
+	srv := daemon.NewServer(store, "", "")
+	defer srv.Shutdown()
+	srv.Updater().ConfigureForTest(ghSrv.URL, targetApp)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	callAPI := func(method, path, body string) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+
+	// 1. Public unauthenticated check -> succeeds with zero token against NoDeskAI/my-home-ip (ignoring draft/prerelease/beta)
+	code, raw := callAPI(http.MethodPost, "/api/update/check", `{}`)
+	if code != 200 {
+		t.Fatalf("POST /api/update/check status=%d body=%s", code, string(raw))
+	}
+	var stPublic daemon.UpdateStatus
+	_ = json.Unmarshal(raw, &stPublic)
+	if !stPublic.HasUpdate || stPublic.LatestVersion != "9.1.2" || stPublic.Repo != "NoDeskAI/my-home-ip" || stPublic.Error != "" {
+		t.Fatalf("unexpected public update status: %+v", stPublic)
+	}
+
+	// 2. Simulate shared office/proxy NAT IP hitting GitHub anonymous 403 rate limit:
+	// a) When releases.atom is available on github.com -> succeeds with ZERO token and ZERO gh CLI!
+	enforceRateLimit.Store(true)
+	serveAtomFeed.Store(true)
+	code, raw = callAPI(http.MethodPost, "/api/update/check", `{}`)
+	var stAtomOK daemon.UpdateStatus
+	_ = json.Unmarshal(raw, &stAtomOK)
+	if code != 200 || !stAtomOK.HasUpdate || stAtomOK.LatestVersion != "9.1.2" || stAtomOK.Error != "" || !strings.Contains(stAtomOK.ReleaseNotes, "Zero API quota") {
+		t.Fatalf("expected unauthenticated releases.atom fallback to succeed on 403 rate limit, got code=%d st=%+v", code, stAtomOK)
+	}
+
+	// b) When both API and Atom feed fail without credentials -> friendly rate-limit message; with fallback token -> succeeds!
+	serveAtomFeed.Store(false)
+	code, raw = callAPI(http.MethodPost, "/api/update/check", `{}`)
+	var stRateLimited daemon.UpdateStatus
+	_ = json.Unmarshal(raw, &stRateLimited)
+	if code != 200 || !strings.Contains(stRateLimited.Error, "匿名限流") {
+		t.Fatalf("expected friendly rate-limit error when anonymous quota exhausted, got code=%d st=%+v", code, stRateLimited)
+	}
+
+	code, raw = callAPI(http.MethodPost, "/api/update/check", fmt.Sprintf(`{"github_token":%q}`, fallbackToken))
+	var stFallbackOK daemon.UpdateStatus
+	_ = json.Unmarshal(raw, &stFallbackOK)
+	if code != 200 || !stFallbackOK.HasUpdate || stFallbackOK.LatestVersion != "9.1.2" || stFallbackOK.Error != "" {
+		t.Fatalf("expected silent token fallback on rate limit to succeed, got code=%d st=%+v", code, stFallbackOK)
+	}
+	enforceRateLimit.Store(false)
+
+	// 3. Tampered SHA256SUMS.txt (via direct browser_download_url) -> must abort safely without touching existing targetApp
+	code, raw = callAPI(http.MethodPost, "/api/update/apply", `{}`)
+	if code != http.StatusBadRequest || !strings.Contains(string(raw), "SHA256 校验不一致") {
+		t.Fatalf("expected SHA256 mismatch error (400), got %d: %s", code, string(raw))
+	}
+	stillOld, _ := os.ReadFile(filepath.Join(targetApp, "Contents/MacOS/myhomeipd"))
+	if string(stillOld) != "old-v2.2.6" {
+		t.Fatalf("existing app bundle was modified despite SHA256 mismatch: %q", string(stillOld))
+	}
+
+	// 4. Valid SHA256SUMS.txt -> streams directly via public browser_download_url, verifies SHA256, and atomically swaps bundle
+	tamperSums.Store(false)
+	code, raw = callAPI(http.MethodPost, "/api/update/apply", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 on valid update apply, got %d: %s", code, string(raw))
+	}
+	var stDone daemon.UpdateStatus
+	_ = json.Unmarshal(raw, &stDone)
+	if stDone.Phase != "done" || stDone.ProgressPct != 100 || stDone.HasUpdate {
+		t.Fatalf("expected phase=done progress=100 has_update=false, got %+v", stDone)
+	}
+	swappedDaemon, err := os.ReadFile(filepath.Join(targetApp, "Contents/MacOS/myhomeipd"))
+	if err != nil || string(swappedDaemon) != newDaemonPayload {
+		t.Fatalf("expected swapped myhomeipd payload %q, got %q (err=%v)", newDaemonPayload, string(swappedDaemon), err)
+	}
+	swappedUI, err := os.ReadFile(filepath.Join(targetApp, "Contents/MacOS/MyHomeIP"))
+	if err != nil || string(swappedUI) != newUIPayload {
+		t.Fatalf("expected swapped MyHomeIP UI payload %q, got %q (err=%v)", newUIPayload, string(swappedUI), err)
+	}
+
+	// 5. Clear temporary test token
+	code, raw = callAPI(http.MethodPost, "/api/update/check", `{"clear_token":true}`)
+	if code != 200 || store.Snapshot().Update.GitHubToken != "" {
+		t.Fatalf("clear_token failed: %d %s", code, string(raw))
+	}
+}
+
+func TestSettingsBypassPoolAndVPNDirectResolution(t *testing.T) {
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, _, _, err := model.ParseClashSubscriptionContent(`proxies:
+  - name: SG-01
+    type: vless
+    server: sg1.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+`, "sub-bypass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		cLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.Clash.ListenPort = cLn.Addr().(*net.TCPAddr).Port
+		_ = cLn.Close()
+		c.Clash.Enabled = true
+		c.Clash.Mode = "rule"
+		c.Clash.Nodes = nodes
+		return nil
+	})
+
+	srv := daemon.NewServer(store, "", "")
+	defer srv.Shutdown()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	callSettings := func(method, body string) map[string]any {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, ts.URL+"/api/settings", rdr)
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("%s /api/settings status=%d body=%s", method, resp.StatusCode, string(b))
+		}
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. Default bypass pool contains built-in loopback/LAN entries; custom domain expands to both apex + *.domain for macOS system proxy
+	initRes := callSettings(http.MethodGet, "")
+	if initRes["bypass_customized"] != false {
+		t.Fatalf("expected bypass_customized=false initially, got %+v", initRes)
+	}
+	expanded := model.ExpandMacOSProxyBypassArgs(append(model.EffectiveBypassEntries(store.Snapshot()), "corp.internal"))
+	hasApex, hasWild := false, false
+	for _, x := range expanded {
+		if x == "corp.internal" {
+			hasApex = true
+		}
+		if x == "*.corp.internal" {
+			hasWild = true
+		}
+	}
+	if !hasApex || !hasWild {
+		t.Fatalf("expected corp.internal and *.corp.internal in expanded macOS bypass args, got %+v", expanded)
+	}
+
+	// 2. Add custom domain & public CIDR, remove one, then verify sing-box BuildConfig + check with OpenVPN utun5
+	addRes := callSettings(http.MethodPost, `{"add_bypass":"https://oa.corp.internal/login, 203.0.113.0/24"}`)
+	if addRes["bypass_customized"] != true {
+		t.Fatalf("expected bypass_customized=true after add_bypass, got %+v", addRes)
+	}
+
+	snap := store.Snapshot()
+	sbCfg, err := singbox.BuildConfig(snap, netenv.EnvironmentSnapshot{
+		PhysicalInterface: "en0",
+		VPNTunnels: []netenv.VPNTunnelInfo{
+			{
+				Interface:  "utun5",
+				Routes:     []string{"10.0.0.0/12", "10.8.0.0/24"},
+				DNSServers: []string{"100.96.0.2"},
+				DNSDomains: []string{"corp.example.internal"},
+			},
+		},
+	}, true, 21901)
+	if err != nil {
+		t.Fatalf("BuildConfig with bypass pool & VPN tunnel failed: %v", err)
+	}
+
+	// Verify resolve rule for bypassDomains appears BEFORE direct-vpn-utun5 CIDR rule!
+	routeRules := sbCfg["route"].(map[string]any)["rules"].([]map[string]any)
+	resolveIdx, vpnCIDRIdx, directBypassIdx := -1, -1, -1
+	for idx, rr := range routeRules {
+		if rr["action"] == "resolve" && rr["domain_suffix"] != nil && resolveIdx < 0 {
+			resolveIdx = idx
+		}
+		if rr["outbound"] == "direct-vpn-utun5" && rr["ip_cidr"] != nil {
+			vpnCIDRIdx = idx
+		}
+		if rr["outbound"] == "direct-nic" && rr["domain_suffix"] != nil {
+			if sufs, ok := rr["domain_suffix"].([]string); ok {
+				for _, s := range sufs {
+					if s == "oa.corp.internal" && directBypassIdx < 0 {
+						directBypassIdx = idx
+					}
+				}
+			}
+		}
+	}
+	if resolveIdx < 0 || vpnCIDRIdx < 0 || directBypassIdx < 0 || !(resolveIdx < vpnCIDRIdx && vpnCIDRIdx < directBypassIdx) {
+		t.Fatalf("expected resolve (%d) < direct-vpn-utun5 (%d) < direct-nic (%d)", resolveIdx, vpnCIDRIdx, directBypassIdx)
+	}
+
+	if bin := singbox.FindBinary(""); bin != "" {
+		raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+		tmp := filepath.Join(t.TempDir(), "sb-bypass-vpn.json")
+		_ = os.WriteFile(tmp, raw, 0o600)
+		if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check(bypass + VPN) failed: %s (%v)", string(out), err)
+		}
+	}
+
+	// 3. Remove & reset
+	_ = callSettings(http.MethodPost, `{"remove_bypass":"oa.corp.internal"}`)
+	resetRes := callSettings(http.MethodPost, `{"reset_bypass":true}`)
+	if resetRes["bypass_customized"] != false {
+		t.Fatalf("expected bypass_customized=false after reset, got %+v", resetRes)
+	}
+}
+
+func TestKernelDrivenGenericVPNDetectionAndSingBoxCheck(t *testing.T) {
+	// 1. Hardware/local interface exclusion vs generic VPN/SD-WAN tunnel interfaces
+	hw := map[string]bool{"en0": true, "en4": true, "bridge0": true}
+	for _, nonVPN := range []string{"lo0", "en0", "en8", "bridge0", "bridge100", "awdl0", "llw0", "ap1", "anpi0", "vmenet0", "vmnet8", "utun99", "utun1024"} {
+		if netenv.IsCandidateVPNTunnelInterface(nonVPN, net.FlagUp, hw) {
+			t.Fatalf("expected %s to NOT be classified as VPN tunnel", nonVPN)
+		}
+	}
+	for _, vpnIface := range []string{"utun5", "ppp0", "ipsec0", "feth3921", "tap0", "tun0", "sdwan0"} {
+		if !netenv.IsCandidateVPNTunnelInterface(vpnIface, net.FlagUp, hw) {
+			t.Fatalf("expected %s to be classified as VPN tunnel candidate", vpnIface)
+		}
+	}
+
+	// 2. XNU kctl socket owner parsing (including spaces in process name, SystemExtensions, and root blank comm)
+	sampleSysCtl := `
+Proto Recv-Q Send-Q      rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs   unit     id name
+kctl     100      0          200            0  524288  524288                 :424    00182 00000000 0000000000000d19 00008000 00000000      1      0 000000      1      5 com.apple.net.utun_control
+kctl       0      0            0            0  524288  524288 io.tailscale.ipn:23299  00182 00000000 000000000024fcd1 00008000 00000000      1      0 000000      7      5 com.apple.net.utun_control
+kctl       0      0    138287982   3120316591  524288  524288  OpenVPN Connect:74212  00182 00000000 0000000000ef1a50 00008000 00000000      1      0 000000      6      5 com.apple.net.utun_control
+kctl       0      0         1024         2048   65536   65536           racoon:8812   00182 00000000 0000000000ef1a99 00008000 00000000      1      0 000000      1      6 com.apple.net.ipsec_control
+kctl       0      0    468646842      5804691  524288  524288         sing-box:19112  00182 00000000 00000000016fb701 00008000 00000000      1      0 000000    100      5 com.apple.net.utun_control
+`
+	ifacePIDs := netenv.ParseSysCtlTunnelPIDs(sampleSysCtl)
+	if ifacePIDs["utun0"] != 424 || ifacePIDs["utun5"] != 74212 || ifacePIDs["utun6"] != 23299 || ifacePIDs["ipsec0"] != 8812 || ifacePIDs["utun99"] != 19112 {
+		t.Fatalf("unexpected ParseSysCtlTunnelPIDs result: %+v", ifacePIDs)
+	}
+
+	samplePS := `
+  424 /usr/libexec/nesessionmanager
+23299 /Library/SystemExtensions/C6A70864-9655-459D-8E5F-C046A356BA7F/io.tailscale.ipn.macsys.network-extension.systemextension/Contents/MacOS/io.tailscale.ipn.macsys.network-extension
+74212 /Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect
+`
+	pidPaths := netenv.ParsePSPIDPaths(samplePS)
+	if pidPaths[74212] != "/Applications/OpenVPN Connect/OpenVPN Connect.app/Contents/MacOS/OpenVPN Connect" {
+		t.Fatalf("unexpected ParsePSPIDPaths[74212]: %q", pidPaths[74212])
+	}
+	if got := netenv.FriendlyTunnelOwnerName(pidPaths[74212], "utun5"); got != "OpenVPN Connect" {
+		t.Fatalf("expected OpenVPN Connect owner name, got %q", got)
+	}
+	if got := netenv.FriendlyTunnelOwnerName(pidPaths[424], "utun0"); got != "macOS 系统 VPN" {
+		t.Fatalf("expected macOS 系统 VPN owner name, got %q", got)
+	}
+
+	// 3. Physical NIC static gateway route extraction (both UGSc /32 or /24 and classic UGHS)
+	sampleNetstat := `
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.0.1        UGScg                 en0
+0/1                10.8.0.1           UGSc                utun5
+128.0/1            10.8.0.1           UGSc                utun5
+203.0.113.230/32  192.168.0.1        UGSc                  en0
+203.0.113.9        192.168.0.1        UGHS                  en0
+198.51.200.0/24    192.168.0.1        UGSc                  en0
+192.0.2.95/32      10.8.0.1           UGSc                utun5
+192.168.0.1        02:00:5e:10:00:01  UHLWIir               en0   1193
+192.168.0          link#14            UCS                   en0      !
+224.0.0/4          link#14            UmCS                  en0      !
+`
+	gwRoutes := netenv.ParsePhysNICStaticGatewayRoutes(sampleNetstat, "en0")
+	wantGW := map[string]bool{
+		"203.0.113.230/32": true,
+		"203.0.113.9/32":    true,
+		"198.51.200.0/24":   true,
+	}
+	if len(gwRoutes) != len(wantGW) {
+		t.Fatalf("expected %d static gateway routes on en0, got %+v", len(wantGW), gwRoutes)
+	}
+	for _, r := range gwRoutes {
+		if !wantGW[r] {
+			t.Fatalf("unexpected static gateway route %q in %+v", r, gwRoutes)
+		}
+	}
+
+	// 4. Unknown custom corporate VPN / ZeroTier tunnel + sing-box check validation
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	customDaemonPath := "/Applications/UnknownCorpZeroTrust.app/Contents/MacOS/corp-zt-agent"
+	sbCfg, err := singbox.BuildConfig(cfg, netenv.EnvironmentSnapshot{
+		PhysicalInterface:  "en0",
+		LocalSubnets:       []string{"10.0.0.0/8", "203.0.113.230/32"},
+		TunnelProcessPaths: []string{customDaemonPath},
+		VPNTunnels: []netenv.VPNTunnelInfo{
+			{
+				Interface: "feth3921",
+				OwnerName: "UnknownCorpZeroTrust",
+				OwnerPath: customDaemonPath,
+				Routes:    []string{"172.28.0.0/16"},
+			},
+			{
+				Interface: "ppp0",
+				OwnerName: "PPP / L2TP",
+				Routes:    []string{"192.168.222.0/24"},
+			},
+		},
+	}, true, 21901)
+	if err != nil {
+		t.Fatalf("BuildConfig with generic tunnels failed: %v", err)
+	}
+
+	rawJSON, _ := json.MarshalIndent(sbCfg, "", "  ")
+	jsonStr := string(rawJSON)
+	for _, mustContain := range []string{
+		customDaemonPath,
+		"corp-zt-agent",
+		`^/Library/SystemExtensions/`,
+		"direct-vpn-feth3921",
+		"direct-vpn-ppp0",
+	} {
+		if !strings.Contains(jsonStr, mustContain) {
+			t.Fatalf("expected generated sing-box config to contain %q", mustContain)
+		}
+	}
+
+	if bin := singbox.FindBinary(""); bin != "" {
+		tmp := filepath.Join(t.TempDir(), "sb-generic-vpn.json")
+		_ = os.WriteFile(tmp, rawJSON, 0o600)
+		if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check(generic VPN) failed: %s (%v)", string(out), err)
+		}
+	}
+}
+
+func TestMultiSubscriptionProfileSwitchingIsolation(t *testing.T) {
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		cLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.Clash.ListenPort = cLn.Addr().(*net.TCPAddr).Port
+		_ = cLn.Close()
+		c.Enabled = false
+		return nil
+	})
+	srv := daemon.NewServer(store, "/nonexistent/sing-box", t.TempDir())
+	defer srv.Shutdown()
+	h := srv.Handler()
+	tok := store.Token()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("X-MyHomeIP-Token", tok)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	yamlA := `
+proxies:
+  - name: "SubA-HK-01"
+    type: socks5
+    server: 127.0.0.1
+    port: 10801
+  - name: "SubA-US-02"
+    type: socks5
+    server: 127.0.0.1
+    port: 10802
+rules:
+  - DOMAIN-SUFFIX,only-in-sub-a.example.com,PROXY
+`
+	yamlB := `
+proxies:
+  - name: "SubB-JP-01"
+    type: socks5
+    server: 127.0.0.1
+    port: 20801
+rules:
+  - DOMAIN-SUFFIX,only-in-sub-b.example.com,PROXY
+`
+
+	bodyA, _ := json.Marshal(map[string]any{"name": "机场A", "content": yamlA})
+	recA := doReq(http.MethodPost, "/api/clash/subscriptions", string(bodyA))
+	// First subscription auto-enables Clash; disable Enabled right after if sing-box binary is fake
+	snapA := store.Snapshot()
+	if len(snapA.Clash.Subscriptions) != 1 || len(snapA.Clash.Nodes) != 2 {
+		t.Fatalf("expected 1 subscription and 2 active nodes after importing A (code=%d): %+v", recA.Code, snapA.Clash)
+	}
+	subAID := snapA.Clash.Subscriptions[0].ID
+	if snapA.Clash.ActiveSubID != subAID {
+		t.Fatalf("expected ActiveSubID=%s, got %s", subAID, snapA.Clash.ActiveSubID)
+	}
+	nodeA2ID := snapA.Clash.Nodes[1].ID
+
+	// Disable Clash runtime start for pure API switching assertions, select SubA-US-02 and record latency 72ms
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		c.Clash.Enabled = false
+		c.Clash.SelectedNodeID = nodeA2ID
+		c.Clash.Nodes[1].LatencyMs = 72
+		return nil
+	})
+
+	// Import Subscription B -> must SWITCH to B (NOT merge into 3 nodes!)
+	bodyB, _ := json.Marshal(map[string]any{"name": "机场B", "content": yamlB})
+	recB := doReq(http.MethodPost, "/api/clash/subscriptions", string(bodyB))
+	if recB.Code != http.StatusOK {
+		t.Fatalf("import B failed (%d): %s", recB.Code, recB.Body.String())
+	}
+	snapB := store.Snapshot()
+	if len(snapB.Clash.Subscriptions) != 2 {
+		t.Fatalf("expected 2 subscriptions stored, got %d", len(snapB.Clash.Subscriptions))
+	}
+	subBID := snapB.Clash.Subscriptions[1].ID
+	if snapB.Clash.ActiveSubID != subBID {
+		t.Fatalf("expected ActiveSubID switched to B (%s), got %s", subBID, snapB.Clash.ActiveSubID)
+	}
+	if len(snapB.Clash.Nodes) != 1 || snapB.Clash.Nodes[0].Name != "SubB-JP-01" {
+		t.Fatalf("expected ONLY B's 1 node in active Clash.Nodes, got %+v", snapB.Clash.Nodes)
+	}
+	if len(snapB.Clash.RuleChunks) != 1 || snapB.Clash.RuleChunks[0].Suffix[0] != "only-in-sub-b.example.com" {
+		t.Fatalf("expected ONLY B's rule chunks active, got %+v", snapB.Clash.RuleChunks)
+	}
+
+	// Switch back to Subscription A via /api/clash/toggle -> must restore A's 2 nodes, selected node, latency, and rules!
+	recSwitch := doReq(http.MethodPost, "/api/clash/toggle", fmt.Sprintf(`{"active_sub_id":%q}`, subAID))
+	if recSwitch.Code != http.StatusOK {
+		t.Fatalf("switch back to A failed (%d): %s", recSwitch.Code, recSwitch.Body.String())
+	}
+	snapBackA := store.Snapshot()
+	if snapBackA.Clash.ActiveSubID != subAID || len(snapBackA.Clash.Nodes) != 2 {
+		t.Fatalf("expected A active with 2 nodes, got active=%s nodes=%+v", snapBackA.Clash.ActiveSubID, snapBackA.Clash.Nodes)
+	}
+	if snapBackA.Clash.SelectedNodeID != nodeA2ID || snapBackA.Clash.Nodes[1].LatencyMs != 72 {
+		t.Fatalf("expected A's SelectedNodeID=%s and LatencyMs=72 preserved, got sel=%s node=%+v",
+			nodeA2ID, snapBackA.Clash.SelectedNodeID, snapBackA.Clash.Nodes[1])
+	}
+	if len(snapBackA.Clash.RuleChunks) != 1 || snapBackA.Clash.RuleChunks[0].Suffix[0] != "only-in-sub-a.example.com" {
+		t.Fatalf("expected A's rule chunks restored, got %+v", snapBackA.Clash.RuleChunks)
+	}
+
+	// Verify /api/status scrubs inactive subscription Nodes/RuleChunks while preserving NodeCount
+	recStatus := doReq(http.MethodGet, "/api/status", "")
+	var stObj map[string]any
+	_ = json.Unmarshal(recStatus.Body.Bytes(), &stObj)
+	subsJSON := stObj["config"].(map[string]any)["clash"].(map[string]any)["subscriptions"].([]any)
+	for _, rawSub := range subsJSON {
+		sm := rawSub.(map[string]any)
+		if sm["nodes"] != nil || sm["rule_chunks"] != nil {
+			t.Fatalf("expected /api/status to scrub heavy sub.nodes and sub.rule_chunks, got %+v", sm)
+		}
+	}
+
+	// Delete currently active Subscription A -> must automatically fallback and activate Subscription B!
+	recDelA := doReq(http.MethodDelete, "/api/clash/subscriptions?id="+subAID, "")
+	if recDelA.Code != http.StatusOK {
+		t.Fatalf("delete A failed (%d): %s", recDelA.Code, recDelA.Body.String())
+	}
+	snapAfterDel := store.Snapshot()
+	if len(snapAfterDel.Clash.Subscriptions) != 1 || snapAfterDel.Clash.ActiveSubID != subBID {
+		t.Fatalf("expected automatic fallback to B (%s) after deleting active A, got %+v", subBID, snapAfterDel.Clash)
+	}
+	if len(snapAfterDel.Clash.Nodes) != 1 || snapAfterDel.Clash.Nodes[0].Name != "SubB-JP-01" {
+		t.Fatalf("expected B's node active after fallback, got %+v", snapAfterDel.Clash.Nodes)
+	}
+}
+
+func TestAutoOptimizeResidentialTransitSelectorAndHysteresis(t *testing.T) {
+	// 1. Anti-flap hysteresis assertions (>= 35ms AND >= 15% required to switch away from healthy incumbent)
+	if !singbox.ShouldKeepIncumbentTransit("n1", 250, "n2", 225) {
+		t.Fatal("expected 25ms (<35ms) diff to keep incumbent n1")
+	}
+	if !singbox.ShouldKeepIncumbentTransit("n1", 500, "n2", 440) {
+		t.Fatal("expected 60ms / 12% (<15%) diff on 500ms incumbent to keep incumbent n1")
+	}
+	if singbox.ShouldKeepIncumbentTransit("n1", 400, "n2", 280) {
+		t.Fatal("expected 120ms / 30% improvement to switch from n1 to n2")
+	}
+	if singbox.ShouldKeepIncumbentTransit("n1", -1, "n2", 600) {
+		t.Fatal("expected timed-out incumbent (-1) to immediately switch to healthy n2")
+	}
+
+	// 2. Gateway deduplication & US country ranking + incumbent guarantee
+	nodes := []model.ClashNode{
+		{ID: "hk1", Name: "🇭🇰 香港高速01", Protocol: "vless", Server: "hk.example.com", Port: 443, LatencyMs: 45},
+		{ID: "us-dup1", Name: "🇺🇸 美国高速01|0.1x", Protocol: "vless", Server: "mirror.example.com", Port: 443, LatencyMs: 170},
+		{ID: "us-dup2", Name: "🇺🇸 美国高速02|0.1x", Protocol: "vless", Server: "mirror.example.com", Port: 443, LatencyMs: 165},
+		{ID: "us-iepl", Name: "🇺🇸 美国洛杉矶专线01", Protocol: "hysteria2", Server: "198.51.100.35", Port: 60000, LatencyMs: 180},
+		{ID: "jp-incumbent", Name: "🇯🇵 日本节点", Protocol: "vless", Server: "jp.example.com", Port: 443, LatencyMs: 90},
+	}
+	resProxy := model.ResidentialProxy{
+		ID:                "res-us",
+		Name:              "LA Home",
+		Protocol:          "socks5",
+		Server:            "203.0.113.38",
+		Port:              1080,
+		LocalPort:         21913,
+		TransitMode:       model.TransitModeAuto,
+		LastCountry:       "US",
+		AutoTransitNodeID: "jp-incumbent",
+	}
+	cands := singbox.SelectTransitProbeCandidates(resProxy, nodes, 16)
+	// us-dup1 & us-dup2 share mirror.example.com:443 -> must deduplicate to 4 unique gateways!
+	if len(cands) != 4 {
+		t.Fatalf("expected 4 deduplicated gateway candidates, got %d: %+v", len(cands), cands)
+	}
+	if cands[0].ID != "jp-incumbent" {
+		t.Fatalf("expected incumbent jp-incumbent ranked #0 so hysteresis is always evaluated, got %+v", cands[0])
+	}
+	if cands[1].ID != "us-iepl" {
+		t.Fatalf("expected direct US Hysteria2 node ranked ahead of CF mirror & HK, got %+v", cands[1])
+	}
+
+	// 3. BuildConfigWithClashAPI generates independent `res-transit-res-us` selector & passes sing-box check
+	clashNodesParsed, _, _, _, err := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "US-IEPL"
+    type: socks5
+    server: 127.0.0.1
+    port: 10808
+`, "sub1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = false
+	cfg.ResidentialTransitMode = model.TransitModeAuto
+	cfg.Proxies = []model.ResidentialProxy{resProxy}
+	cfg.Clash.Enabled = true
+	cfg.Clash.Nodes = clashNodesParsed
+
+	sbCfg, err := singbox.BuildConfigWithClashAPI(cfg, netenv.EnvironmentSnapshot{PhysicalInterface: "en0"}, false, 21901, 21903, "sec123")
+	if err != nil {
+		t.Fatalf("BuildConfigWithClashAPI(auto transit) failed: %v", err)
+	}
+	raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+	if !strings.Contains(string(raw), `"res-transit-res-us"`) {
+		t.Fatalf("expected res-transit-res-us selector outbound in sing-box config, got:\n%s", string(raw))
+	}
+	if bin := singbox.FindBinary(""); bin != "" {
+		tmp := filepath.Join(t.TempDir(), "sb-auto-transit.json")
+		_ = os.WriteFile(tmp, raw, 0o600)
+		if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check(auto transit selector) failed: %s (%v)", string(out), err)
+		}
+	}
+}
+
+func TestIDNPunycodeAndChineseHanziDomainDirectFallback(t *testing.T) {
+	// 1. RFC 3492 Punycode round-trip vectors across Chinese & European IDNs
+	vectors := [][2]string{
+		{"新华网.com", "xn--xkrr14bows.com"},
+		{"人民网.com", "xn--gmq282eogn.com"},
+		{"中国", "xn--fiqs8s"},
+		{"公司", "xn--55qx5d"},
+		{"网络", "xn--io0a7i"},
+		{"中文测试.中国", "xn--fiq228copfr97a.xn--fiqs8s"},
+		{"海外中文站.com", "xn--fiqu9xb4jf3hsnr.com"},
+		{"münchen.de", "xn--mnchen-3ya.de"},
+	}
+	for _, tc := range vectors {
+		gotASCII := model.DomainToASCII(tc[0])
+		if gotASCII != tc[1] {
+			t.Fatalf("DomainToASCII(%q) = %q, want %q", tc[0], gotASCII, tc[1])
+		}
+		gotUni := model.DomainToUnicode(tc[1])
+		if gotUni != tc[0] {
+			t.Fatalf("DomainToUnicode(%q) = %q, want %q", tc[1], gotUni, tc[0])
+		}
+	}
+	// Fullwidth period & URL extraction
+	if got := model.DomainToASCII("https://新华网。com:443/#/home"); got != "xn--xkrr14bows.com" {
+		t.Fatalf("expected URL with fullwidth dot to resolve to xn--xkrr14bows.com, got %q", got)
+	}
+
+	// 2. Generic Chinese-Hanzi detection (without any hardcoded site list!)
+	if !model.ContainsChineseHanzi("新华网.com") || !model.ContainsChineseHanzi("xn--xkrr14bows.com") {
+		t.Fatalf("expected ContainsChineseHanzi to detect Chinese Hanzi in both Unicode and Punycode")
+	}
+	if model.ContainsChineseHanzi("münchen.de") || model.ContainsChineseHanzi("xn--mnchen-3ya.de") || model.ContainsChineseHanzi("google.com") {
+		t.Fatalf("expected ContainsChineseHanzi=false for European diacritics and ASCII domains")
+	}
+	if !model.MatchCNDomain("xn--xkrr14bows.com", model.DefaultCNDomainSuffixes) ||
+		!model.MatchCNDomain("sub.xn--gmq282eogn.com", model.DefaultCNDomainSuffixes) ||
+		!model.MatchCNDomain("任意中文网站.net", model.DefaultCNDomainSuffixes) {
+		t.Fatalf("expected MatchCNDomain to auto-match any Chinese-Hanzi domain at bottom fallback")
+	}
+	if model.MatchCNDomain("xn--mnchen-3ya.de", model.DefaultCNDomainSuffixes) {
+		t.Fatalf("expected MatchCNDomain=false for German IDN münchen.de")
+	}
+
+	// 3. User-entered IDN in Bypass Pool emits both Unicode and Punycode & deduplicates cleanly
+	customBypass := model.ParseBypassEntries([]string{"https://新华网。com/#/home, xn--xkrr14bows.com"})
+	if len(customBypass) != 1 || customBypass[0] != "新华网.com" {
+		t.Fatalf("expected Unicode + Punycode duplicate to collapse to [新华网.com], got %+v", customBypass)
+	}
+	macArgs := model.ExpandMacOSProxyBypassArgs(customBypass)
+	hasUni, hasWildUni, hasPuny, hasWildPuny := false, false, false, false
+	for _, a := range macArgs {
+		switch a {
+		case "新华网.com":
+			hasUni = true
+		case "*.新华网.com":
+			hasWildUni = true
+		case "xn--xkrr14bows.com":
+			hasPuny = true
+		case "*.xn--xkrr14bows.com":
+			hasWildPuny = true
+		}
+	}
+	if !hasUni || !hasWildUni || !hasPuny || !hasWildPuny {
+		t.Fatalf("expected macOS bypass args to include both Unicode and Punycode, got %+v", macArgs)
+	}
+	bypassDoms, _ := model.SplitBypassDomainsAndCIDRs(customBypass)
+	if len(bypassDoms) != 1 || bypassDoms[0] != "xn--xkrr14bows.com" {
+		t.Fatalf("expected SplitBypassDomainsAndCIDRs to emit wire Punycode xn--xkrr14bows.com, got %+v", bypassDoms)
+	}
+
+	// 4. Custom Clash Rules, Subscription Rules & Series Domains priority over generic Chinese-Hanzi fallback
+	cr, err := model.NormalizeClashCustomRule("DOMAIN-SUFFIX", "中文测试。中国", "direct", "")
+	if err != nil || cr.Value != "中文测试.中国" {
+		t.Fatalf("NormalizeClashCustomRule failed on Chinese domain: cr=%+v err=%v", cr, err)
+	}
+	wireTestHost := model.DomainToASCII("api.中文测试.中国")
+	if !model.MatchCustomDirectHost(wireTestHost, []model.ClashCustomRule{cr}) {
+		t.Fatalf("expected MatchCustomDirectHost(%q) to match Chinese custom rule %+v", wireTestHost, cr)
+	}
+
+	clashNodesParsed, subChunks, _, _, err := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "HK-01"
+    type: socks5
+    server: 127.0.0.1
+    port: 10808
+rules:
+  - DOMAIN-SUFFIX,smartdns中文站.com,PROXY
+`, "sub1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.Proxies = []model.ResidentialProxy{
+		{ID: "res-1", Name: "US-Res", Protocol: "socks5", Server: "127.0.0.1", Port: 10809, LocalPort: 21911},
+	}
+	cfg.Series = []model.Series{
+		{ID: "ser-idn", Name: "IDN 系列", ProxyID: "res-1", Enabled: true, Domains: []string{"海外中文站.com"}},
+	}
+	cfg.Clash.Enabled = true
+	cfg.Clash.Nodes = clashNodesParsed
+	cfg.Clash.RuleChunks = subChunks
+	cfg.Clash.CustomRules = []model.ClashCustomRule{cr}
+
+	domGroups := model.EffectiveDomainRules(cfg)
+	if matched, _ := model.MatchDomain(model.DomainToASCII("sub.海外中文站.com"), domGroups); !matched {
+		t.Fatalf("expected Series Chinese domain rule to match wire Punycode host")
+	}
+
+	sbCfg, err := singbox.BuildConfig(cfg, netenv.EnvironmentSnapshot{PhysicalInterface: "en0"}, true, 21901)
+	if err != nil {
+		t.Fatalf("BuildConfig with IDN rules failed: %v", err)
+	}
+	raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+	rawStr := string(raw)
+	if !strings.Contains(rawStr, `"domain_regex"`) || !strings.Contains(rawStr, `xn--([a-z0-9_]+-)*[b-z0-9]{2}[q-z0-9]`) {
+		t.Fatalf("expected sing-box config to contain generic ChineseHanziPunycodeRegex fallback, got:\n%s", rawStr)
+	}
+	if strings.Contains(rawStr, `"中文测试.中国"`) || strings.Contains(rawStr, `"海外中文站.com"`) || strings.Contains(rawStr, `"smartdns中文站.com"`) {
+		t.Fatalf("expected sing-box wire domain matchers to be pure ASCII Punycode, got:\n%s", rawStr)
+	}
+	if bin := singbox.FindBinary(""); bin != "" {
+		tmp := filepath.Join(t.TempDir(), "sb-idn.json")
+		_ = os.WriteFile(tmp, raw, 0o600)
+		if out, err := exec.Command(bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check(IDN config) failed: %s (%v)", string(out), err)
+		}
+	}
+}
+
+func TestUnifiedDelayStripsHandshakeOverhead(t *testing.T) {
+	// 1. Mock Keep-Alive HTTP 204 target with 25ms per-request round-trip
+	httpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer httpLn.Close()
+	httpPort := httpLn.Addr().(*net.TCPAddr).Port
+
+	httpSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(25 * time.Millisecond)
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	}
+	go func() { _ = httpSrv.Serve(httpLn) }()
+	defer httpSrv.Close()
+
+	// 2. Mock authenticated SOCKS5 proxy injecting a 240ms cold handshake penalty during CONNECT
+	socksLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksLn.Close()
+
+	go func() {
+		for {
+			c, aErr := socksLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(client net.Conn) {
+				defer client.Close()
+				var greet [3]byte
+				if _, err := io.ReadFull(client, greet[:]); err != nil || greet[0] != 0x05 {
+					return
+				}
+				_, _ = client.Write([]byte{0x05, 0x02})
+				var ver [2]byte
+				if _, err := io.ReadFull(client, ver[:]); err != nil {
+					return
+				}
+				uBuf := make([]byte, ver[1])
+				_, _ = io.ReadFull(client, uBuf)
+				var pLen [1]byte
+				_, _ = io.ReadFull(client, pLen[:])
+				pBuf := make([]byte, pLen[0])
+				_, _ = io.ReadFull(client, pBuf)
+				if string(uBuf) != "cnode-jp05" || string(pBuf) != "sec-probe" {
+					_, _ = client.Write([]byte{0x01, 0x01})
+					return
+				}
+				_, _ = client.Write([]byte{0x01, 0x00})
+
+				// Read SOCKS5 CONNECT IPv4 (10 bytes: 5,1,0,1 + 4-byte IP + 2-byte port)
+				var req [10]byte
+				if _, err := io.ReadFull(client, req[:]); err != nil {
+					return
+				}
+				// Simulate 240ms outer TLS / Reality / WS cold handshake!
+				time.Sleep(240 * time.Millisecond)
+				up, dErr := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", httpPort))
+				if dErr != nil {
+					return
+				}
+				defer up.Close()
+				_, _ = client.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80})
+
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(up, client); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(client, up); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Wrong auth must return -1
+	if bad := singbox.ProbeUnifiedDelaySOCKS5Target(ctx, socksLn.Addr().String(), "cnode-jp05", "wrong", "127.0.0.1", httpPort, "/generate_204"); bad != -1 {
+		t.Fatalf("expected auth failure to return -1, got %d", bad)
+	}
+
+	// Valid unified-delay must strip the 240ms cold handshake and return ~25ms (well below 120ms)!
+	lat := singbox.ProbeUnifiedDelaySOCKS5Target(ctx, socksLn.Addr().String(), "cnode-jp05", "sec-probe", "127.0.0.1", httpPort, "/generate_204")
+	if lat < 15 || lat > 120 {
+		t.Fatalf("expected unified-delay ~25ms (stripping 240ms handshake), got %d ms", lat)
+	}
+}
+
+func TestAutoTransitIntervalSettingsAPI(t *testing.T) {
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		cLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.Clash.ListenPort = cLn.Addr().(*net.TCPAddr).Port
+		_ = cLn.Close()
+		return nil
+	})
+	srv := daemon.NewServer(store, "", "")
+	defer srv.Shutdown()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doReq := func(method, body string) (int, map[string]any) {
+		var rBody io.Reader
+		if body != "" {
+			rBody = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, ts.URL+"/api/settings", rBody)
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	code, getRes := doReq(http.MethodGet, "")
+	if code != 200 || int(getRes["auto_transit_interval_min"].(float64)) != 10 {
+		t.Fatalf("expected default auto_transit_interval_min=10, got code=%d body=%+v", code, getRes)
+	}
+
+	code, postRes := doReq(http.MethodPost, `{"auto_transit_interval_min":15}`)
+	if code != 200 || int(postRes["auto_transit_interval_min"].(float64)) != 15 {
+		t.Fatalf("expected updated auto_transit_interval_min=15, got code=%d body=%+v", code, postRes)
+	}
+
+	if badCode, _ := doReq(http.MethodPost, `{"auto_transit_interval_min":0}`); badCode != 400 {
+		t.Fatalf("expected 400 for interval=0, got %d", badCode)
+	}
+	if badCode, _ := doReq(http.MethodPost, `{"auto_transit_interval_min":999}`); badCode != 400 {
+		t.Fatalf("expected 400 for interval=999, got %d", badCode)
+	}
+}
+
+func TestWindowsCrossPlatformSupport(t *testing.T) {
+	// 1. Windows ProxyOverride conversion (CIDRs + Punycode IDN + <local>)
+	override := netenv.FormatWindowsProxyOverride([]string{
+		"127.0.0.1",
+		"localhost",
+		"*.local",
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"corp.internal",
+		"*.corp.internal",
+	})
+	for _, want := range []string{"10.*", "172.16.*", "172.31.*", "192.168.*", "corp.internal", "*.corp.internal", "<local>"} {
+		if !strings.Contains(override, want) {
+			t.Fatalf("FormatWindowsProxyOverride missing %q in %q", want, override)
+		}
+	}
+
+	// 2. Windows .exe path extraction & install directory child-helper grouping
+	exeIcon, dispName := procmap.ExtractOuterAppBundle(`C:\Users\demo\AppData\Local\Programs\Cursor\Cursor.exe`)
+	if dispName != "Cursor" || !strings.HasSuffix(exeIcon, "Cursor.exe") {
+		t.Fatalf("unexpected ExtractOuterAppBundle for Windows exe: icon=%q name=%q", exeIcon, dispName)
+	}
+	installDir := procmap.WindowsAppInstallDir(`C:\Users\demo\AppData\Local\Programs\Antigravity\Antigravity.exe`)
+	if installDir != `c:\users\demo\appdata\local\programs\antigravity\` {
+		t.Fatalf("unexpected WindowsAppInstallDir: %q", installDir)
+	}
+	// Shared system / Microsoft Store alias folder must NEVER match as an app install root
+	if sysDir := procmap.WindowsAppInstallDir(`C:\Windows\System32\curl.exe`); sysDir != "" {
+		t.Fatalf("expected empty install dir for System32 binary, got %q", sysDir)
+	}
+	if storeAliasDir := procmap.WindowsAppInstallDir(`C:\Users\demo\AppData\Local\Microsoft\WindowsApps\ChatGPT.exe`); storeAliasDir != "" {
+		t.Fatalf("expected empty install dir for shared WindowsApps alias dir, got %q", storeAliasDir)
+	}
+	if studioDir := procmap.WindowsAppInstallDir(`D:\Program Files\Android\Android Studio\bin\studio64.exe`); studioDir != `d:\program files\android\android studio\` {
+		t.Fatalf("expected Android Studio outer dir from \\bin\\studio64.exe, got %q", studioDir)
+	}
+}
+
+func TestAutoStartSettingsLifecycle(t *testing.T) {
+	fakeHome := t.TempDir()
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *model.AppConfig) error {
+		dLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.DispatcherPort = dLn.Addr().(*net.TCPAddr).Port
+		_ = dLn.Close()
+		cLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+		c.Clash.ListenPort = cLn.Addr().(*net.TCPAddr).Port
+		_ = cLn.Close()
+		return nil
+	})
+
+	srv := daemon.NewServer(store, "", fakeHome)
+	defer srv.Shutdown()
+	srv.Updater().ConfigureForTest("http://127.0.0.1:1", "/Applications/MyHomeIP.app")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	callJSON := func(method, path, body string) (int, map[string]any) {
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// 1. Default off
+	code, st0 := callJSON(http.MethodGet, "/api/status", "")
+	if code != 200 || st0["auto_start"] != false {
+		t.Fatalf("expected initial auto_start=false, got code=%d auto_start=%v", code, st0["auto_start"])
+	}
+
+	// 2. Enable auto_start
+	code, postOn := callJSON(http.MethodPost, "/api/settings", `{"auto_start":true}`)
+	if code != 200 || postOn["auto_start"] != true {
+		t.Fatalf("expected auto_start=true after POST, got code=%d body=%+v", code, postOn)
+	}
+	if runtime.GOOS == "darwin" {
+		plistPath := filepath.Join(fakeHome, "Library", "LaunchAgents", "local.myhomeip.app.plist")
+		b, rErr := os.ReadFile(plistPath)
+		if rErr != nil {
+			t.Fatalf("expected LaunchAgent plist at %s: %v", plistPath, rErr)
+		}
+		txt := string(b)
+		if !strings.Contains(txt, "local.myhomeip.app") || !strings.Contains(txt, "--silent") {
+			t.Fatalf("unexpected LaunchAgent plist content: %s", txt)
+		}
+	}
+
+	// 3. Disable auto_start
+	code, postOff := callJSON(http.MethodPost, "/api/settings", `{"auto_start":false}`)
+	if code != 200 || postOff["auto_start"] != false {
+		t.Fatalf("expected auto_start=false after disable, got code=%d body=%+v", code, postOff)
+	}
+	if runtime.GOOS == "darwin" {
+		plistPath := filepath.Join(fakeHome, "Library", "LaunchAgents", "local.myhomeip.app.plist")
+		if _, sErr := os.Stat(plistPath); !os.IsNotExist(sErr) {
+			t.Fatalf("expected LaunchAgent plist removed, stat err=%v", sErr)
+		}
+	}
+}
+
+func TestParseWindowsLnkTarget(t *testing.T) {
+	// Construct a spec-compliant MS-SHLLINK (.lnk) buffer with Unicode LinkInfo pointing to D:\Apps\Antigravity\Antigravity.exe
+	buf := make([]byte, 76)
+	buf[0] = 0x4C // HeaderSize = 76
+	// CLSID prefix 00021401-...
+	buf[4], buf[5], buf[6], buf[7] = 0x01, 0x14, 0x02, 0x00
+	buf[20] = 0x02 // LinkFlags = HasLinkInfo (0x02)
+
+	targetASCII := "D:\\Apps\\Antigravity\\Antigravity.exe\x00"
+	var targetUTF16 []byte
+	for _, r := range "D:\\Apps\\Antigravity\\Antigravity.exe" {
+		targetUTF16 = append(targetUTF16, byte(r), byte(r>>8))
+	}
+	targetUTF16 = append(targetUTF16, 0, 0)
+
+	hdrSize := 0x24
+	aBaseOff := hdrSize
+	aSufOff := aBaseOff + len(targetASCII)
+	uBaseOff := aSufOff + 1
+	uSufOff := uBaseOff + len(targetUTF16)
+	infoSize := uSufOff + 2
+
+	info := make([]byte, infoSize)
+	info[0], info[1] = byte(infoSize), byte(infoSize>>8)
+	info[4] = byte(hdrSize)
+	info[8] = 0x01 // VolumeIDAndLocalBasePath
+	info[16] = byte(aBaseOff)
+	info[24] = byte(aSufOff)
+	info[28] = byte(uBaseOff)
+	info[32] = byte(uSufOff)
+	copy(info[aBaseOff:], []byte(targetASCII))
+	copy(info[uBaseOff:], targetUTF16)
+
+	lnkBytes := append(buf, info...)
+	got := netenv.ParseWindowsLnkTarget(lnkBytes)
+	if got != `D:\Apps\Antigravity\Antigravity.exe` {
+		t.Fatalf("expected parsed .lnk target D:\\Apps\\Antigravity\\Antigravity.exe, got %q", got)
+	}
+}
+
+func TestOrphanPortConflictAutoRemapAndMonitorTelemetry(t *testing.T) {
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		t.Skip("sing-box binary not found")
+	}
+
+	// Simulate an orphaned sing-box process holding Clash.ListenPort, Residential LocalPort, and default clash_api port (21903)
+	// returning HTTP 401 Unauthorized for new Bearer tokens.
+	orphanClashLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer orphanClashLn.Close()
+	occupiedClashPort := orphanClashLn.Addr().(*net.TCPAddr).Port
+
+	orphanResLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer orphanResLn.Close()
+	occupiedResPort := orphanResLn.Addr().(*net.TCPAddr).Port
+
+	// Also occupy 21903 with a fake HTTP 401 listener if 21903 is currently free on the test host
+	if orphanAPILn, aErr := net.Listen("tcp4", "127.0.0.1:21903"); aErr == nil {
+		srv401 := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			}),
+		}
+		go srv401.Serve(orphanAPILn)
+		defer srv401.Close()
+		defer orphanAPILn.Close()
+	}
+
+	dispLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispPort := dispLn.Addr().(*net.TCPAddr).Port
+	_ = dispLn.Close()
+
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Update(func(c *model.AppConfig) error {
+		c.Enabled = true
+		c.TunEnabled = false
+		c.DispatcherPort = dispPort
+		c.Proxies = []model.ResidentialProxy{
+			{
+				ID:        "res-1",
+				Name:      "US Test Res",
+				Protocol:  "socks5",
+				Server:    "203.0.113.42",
+				Port:      10800,
+				LocalPort: occupiedResPort,
+			},
+		}
+		c.Series = []model.Series{
+			{
+				ID:      "ser-google",
+				Name:    "Google 系列",
+				ProxyID: "res-1",
+				Enabled: true,
+				Domains: []string{"google.com"},
+			},
+		}
+		c.Clash.Enabled = true
+		c.Clash.SetSystemProxy = false
+		c.Clash.ListenPort = occupiedClashPort
+		c.Clash.Nodes = []model.ClashNode{
+			{
+				ID:       "node-1",
+				Name:     "US Relay",
+				Protocol: "socks5",
+				Server:   "203.0.113.55",
+				Port:     10801,
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := daemon.NewServer(store, bin, t.TempDir())
+	defer srv.Shutdown()
+
+	if err := srv.Reconcile(); err != nil {
+		t.Fatalf("expected Reconcile to auto-remap occupied ports and succeed, got error: %v", err)
+	}
+
+	afterCfg := store.Snapshot()
+	if afterCfg.Clash.ListenPort == occupiedClashPort {
+		t.Fatalf("expected Clash.ListenPort to remap away from occupied %d", occupiedClashPort)
+	}
+	if afterCfg.Proxies[0].LocalPort == occupiedResPort {
+		t.Fatalf("expected Proxies[0].LocalPort to remap away from occupied %d", occupiedResPort)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/monitor", nil)
+	req.Header.Set("X-MyHomeIP-Token", store.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /api/monitor, got %d", resp.StatusCode)
+	}
+	var mon struct {
+		MemoryBytes int64 `json:"memory_bytes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&mon); err != nil {
+		t.Fatal(err)
+	}
+	if mon.MemoryBytes <= 0 {
+		t.Fatalf("expected live sing-box memory_bytes > 0 from /api/monitor after port conflict recovery, got %d", mon.MemoryBytes)
+	}
+}
+
+func TestCrossPlatformPortAndProcessPathNormalization(t *testing.T) {
+	// 1. Verify Win32 MIB_TCPROW network-byte-order DWORD -> host uint16 port conversion (high-byte shift regression test)
+	portCases := []uint16{80, 443, 21900, 21913, 54321, 65535}
+	for _, want := range portCases {
+		// On little-endian x86_64/arm64, network-byte-order u_short in DWORD places high byte in bits 0..7 and low byte in bits 8..15.
+		rawLE := uint32(want>>8) | (uint32(want&0xFF) << 8)
+		if got := procmap.NtohsPort(rawLE); got != want {
+			t.Fatalf("NtohsPort(0x%04x) = %d, want %d", rawLE, got, want)
+		}
+		// Upper 16 bits in Win32 dwLocalPort must be ignored if non-zero
+		if gotDirty := procmap.NtohsPort(rawLE | 0xCAFE0000); gotDirty != want {
+			t.Fatalf("NtohsPort(dirty 0x%08x) = %d, want %d", rawLE|0xCAFE0000, gotDirty, want)
+		}
+	}
+
+	// 2. Verify IsInternalEngineProcess & BaseName across Windows and macOS paths
+	internalPaths := []string{
+		`C:\Users\demo\AppData\Local\Programs\MyHomeIP\myhomeipd.exe`,
+		`D:\MyHomeIP\SING-BOX.EXE`,
+		`myhomeipd.exe`,
+		`sing-box.exe`,
+		`/Applications/MyHomeIP.app/Contents/MacOS/myhomeipd`,
+		`/Applications/MyHomeIP.app/Contents/MacOS/sing-box`,
+		`myhomeipd`,
+		`sing-box`,
+	}
+	for _, p := range internalPaths {
+		if !procmap.IsInternalEngineProcess(p) {
+			t.Fatalf("expected IsInternalEngineProcess(%q) == true", p)
+		}
+	}
+	externalPaths := []string{
+		`C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		`C:\Program Files\MyHomeIP\MyHomeIP.exe`,
+		`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`,
+		`chrome`,
+	}
+	for _, p := range externalPaths {
+		if procmap.IsInternalEngineProcess(p) {
+			t.Fatalf("expected IsInternalEngineProcess(%q) == false", p)
+		}
+	}
+	if got := procmap.BaseName(`C:\Program Files\Google\Chrome\Application\chrome.exe`); got != "chrome.exe" {
+		t.Fatalf("unexpected BaseName for Windows path: %q", got)
+	}
+
+	// 3. Verify PROCESS-NAME custom rule normalization with Windows backslash paths and macOS .app paths
+	winProcRule, err := model.NormalizeClashCustomRule("PROCESS-NAME", `C:\Program Files\Google\Chrome\Application\chrome.exe`, "direct", "")
+	if err != nil || winProcRule.Value != "chrome.exe" {
+		t.Fatalf("expected Windows path PROCESS-NAME normalized to chrome.exe, got %+v err=%v", winProcRule, err)
+	}
+	macAppRule, err := model.NormalizeClashCustomRule("PROCESS-NAME", `/Applications/Slack.app/`, "proxy", "")
+	if err != nil || macAppRule.Value != "Slack" {
+		t.Fatalf("expected macOS .app PROCESS-NAME normalized to Slack, got %+v err=%v", macAppRule, err)
+	}
+
+	// 4. Verify Windows case-insensitive & mixed-slash AppPath deduplication in EffectiveAppRules
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Series = []model.Series{
+		{
+			ID:      "ser-1",
+			Name:    "Chrome Series",
+			ProxyID: "res-1",
+			Enabled: true,
+			Apps: []model.SeriesApp{
+				{AppPath: `C:/Program Files/Google/Chrome/Application/chrome.exe`},
+				{AppPath: `c:\program files\google\chrome\application\chrome.exe`},
+			},
+		},
+	}
+	eff := model.EffectiveAppRules(cfg)
+	if len(eff) != 1 {
+		t.Fatalf("expected duplicate mixed-case/slash Windows AppPath to deduplicate to 1 rule, got %+v", eff)
+	}
+	if eff[0].AppPath != `C:\Program Files\Google\Chrome\Application\chrome.exe` {
+		t.Fatalf("unexpected cleaned Windows AppPath: %q", eff[0].AppPath)
+	}
+	if gotName := model.CrossPlatformAppName(eff[0].AppPath); gotName != "chrome" {
+		t.Fatalf("expected CrossPlatformAppName='chrome', got %q", gotName)
+	}
+}
+
+func TestHealthWarningsAndOutboundErrorDetection(t *testing.T) {
+	// 1. Verify ParseSingBoxOutboundErrorLine catches real upstream errors (including ANSI-colored sing-box logs) and filters benign noise
+	evReset, ok := singbox.ParseSingBoxOutboundErrorLine(
+		"+0800 2026-12-07 17:07:12 \x1b[31mERROR\x1b[0m [\x1b[38;5;42m102938\x1b[0m 1.24s] connection: open connection to gemini.google.com:443 using outbound/socks[out-res-demo1]: read tcp 127.0.0.1:55100->203.0.113.42:10805: read: connection reset by peer",
+	)
+	if !ok || evReset.OutboundTag != "out-res-demo1" || !strings.Contains(evReset.Summary, "拦截") {
+		t.Fatalf("expected ANSI-colored out-res-demo1 reset error parsed cleanly, got ok=%v ev=%+v", ok, evReset)
+	}
+
+	evAuth, ok := singbox.ParseSingBoxOutboundErrorLine(
+		`+0800 2026-12-07 17:07:13 ERROR [102939 320ms] connection: open connection to api.openai.com:443 using outbound/http[out-res-demo2]: unexpected status: 407 Proxy Authentication Required`,
+	)
+	if !ok || evAuth.OutboundTag != "out-res-demo2" || !strings.Contains(evAuth.Summary, "认证") {
+		t.Fatalf("expected 407 auth error parsed cleanly, got ok=%v ev=%+v", ok, evAuth)
+	}
+
+	for _, benign := range []string{
+		`+0800 2026-12-07 17:07:14 ERROR [102940 8.1s] connection: open connection to www.google.com:443 using outbound/hysteria2[cnode-1]: Application error 0x0 (local)`,
+		`+0800 2026-12-07 17:07:15 ERROR [102941 200ms] connection: open connection to example.cn:443 using outbound/direct[direct-nic]: i/o timeout`,
+		`+0800 2026-12-07 17:07:16 ERROR [102942 15ms] connection: open connection to fonts.gstatic.com:443 using outbound/socks[out-res-demo1]: context canceled`,
+	} {
+		if gotEv, gotOK := singbox.ParseSingBoxOutboundErrorLine(benign); gotOK {
+			t.Fatalf("expected benign log line to be ignored, got %+v for %q", gotEv, benign)
+		}
+	}
+
+	// 2. Verify incremental PollOutboundErrors reads newly appended log lines once and handles truncation
+	logDir := t.TempDir()
+	mgr := singbox.NewManager("", logDir, false)
+	logPath := filepath.Join(logDir, "sing-box.log")
+	line1 := "+0800 2026-12-07 17:08:01 ERROR [1 500ms] connection: open connection to gemini.google.com:443 using outbound/socks[out-res-demo1]: EOF\n"
+	if err := os.WriteFile(logPath, []byte(line1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	batch1 := mgr.PollOutboundErrors()
+	if len(batch1) != 1 || batch1[0].OutboundTag != "out-res-demo1" {
+		t.Fatalf("expected 1 event in batch1, got %+v", batch1)
+	}
+	if batchEmpty := mgr.PollOutboundErrors(); len(batchEmpty) != 0 {
+		t.Fatalf("expected 0 events when no new lines appended, got %+v", batchEmpty)
+	}
+	line2 := "+0800 2026-12-07 17:08:03 ERROR [2 3.0s] connection: open connection to github.com:443 using outbound/vless[cnode-jp]: i/o timeout\n"
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(line2)
+	_ = f.Close()
+	batch2 := mgr.PollOutboundErrors()
+	if len(batch2) != 1 || batch2[0].OutboundTag != "cnode-jp" {
+		t.Fatalf("expected 1 incremental event in batch2, got %+v", batch2)
+	}
+
+	// 3. Verify PickInitialResidentialTransitTag avoids port-blocking BGP relay nodes on startup
+	nodes := []model.ClashNode{
+		{ID: "jp-bgp", Name: "JP Relay 01 | BGP", Protocol: "vless", Server: "198.51.100.11", Port: 443, LatencyMs: 42},
+		{ID: "us-direct", Name: "US Direct 01 | Streaming", Protocol: "vless", Server: "198.51.100.12", Port: 443, LatencyMs: 145},
+	}
+	tagByID := map[string]string{
+		"jp-bgp":    "cnode-jp-bgp",
+		"us-direct": "cnode-us-direct",
+	}
+	resProxy := model.ResidentialProxy{
+		ID:          "res-1",
+		Name:        "US Residential",
+		Server:      "203.0.113.42",
+		Port:        10805,
+		TransitMode: model.TransitModeAuto,
+		LastCountry: "US",
+	}
+	if gotTag := singbox.PickInitialResidentialTransitTag(resProxy, nodes, tagByID); gotTag != "cnode-us-direct" {
+		t.Fatalf("expected PickInitialResidentialTransitTag to avoid BGP node and pick cnode-us-direct, got %q", gotTag)
+	}
+
+	// 4. Verify /api/status surfaces actionable health_warnings when residential node has an error in clash-follow mode
+	bin := singbox.FindBinary("")
+	if bin == "" {
+		t.Skip("sing-box binary not found")
+	}
+	dispLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispPort := dispLn.Addr().(*net.TCPAddr).Port
+	_ = dispLn.Close()
+
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Update(func(c *model.AppConfig) error {
+		c.Enabled = true
+		c.ResidentialTransitMode = model.TransitModeClash
+		c.DispatcherPort = dispPort
+		c.Proxies = []model.ResidentialProxy{
+			{
+				ID:          "res-1",
+				Name:        "203.0.113.42:10805",
+				Protocol:    "socks5",
+				Server:      "203.0.113.42",
+				Port:        10805,
+				LocalPort:   21941,
+				TransitMode: model.TransitModeClash,
+				LastExitIP:  "203.0.113.42",
+				LastCountry: "US",
+				LastError:   "连接被重置或前置拦截了目标端口",
+			},
+		}
+		c.Series = []model.Series{
+			{
+				ID:      "ser-gemini",
+				Name:    "Google / Gemini 系列",
+				ProxyID: "res-1",
+				Enabled: true,
+				Domains: []string{"gemini.google.com"},
+			},
+		}
+		c.Clash.Enabled = true
+		c.Clash.SetSystemProxy = false
+		c.Clash.ListenPort = 21940
+		c.Clash.Nodes = []model.ClashNode{
+			{
+				ID:       "node-bgp",
+				Name:     "JP BGP Relay",
+				Protocol: "socks5",
+				Server:   "198.51.100.10",
+				Port:     10801,
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := daemon.NewServer(store, bin, t.TempDir())
+	defer srv.Shutdown()
+	if err := srv.Reconcile(); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/status", nil)
+	req.Header.Set("X-MyHomeIP-Token", store.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /api/status, got %d", resp.StatusCode)
+	}
+	var statusPayload struct {
+		HealthWarnings []struct {
+			ID      string `json:"id"`
+			Level   string `json:"level"`
+			Scope   string `json:"scope"`
+			ProxyID string `json:"proxy_id"`
+			Message string `json:"message"`
+			Action  string `json:"action"`
+		} `json:"health_warnings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&statusPayload); err != nil {
+		t.Fatal(err)
+	}
+	foundResWarn := false
+	for _, w := range statusPayload.HealthWarnings {
+		if w.Scope == "residential" && w.ProxyID == "res-1" && w.Action == "switch_auto_transit" {
+			foundResWarn = true
+			break
+		}
+	}
+	if !foundResWarn {
+		t.Fatalf("expected residential switch_auto_transit warning in /api/status, got %+v", statusPayload.HealthWarnings)
+	}
+}
+
+func TestWindowsOrphanSingBoxMatcherAndTUNSubnetAnd503Error(t *testing.T) {
+	installDir := `C:\Users\demo\AppData\Local\Programs\MyHomeIP`
+
+	matchCases := []struct {
+		cand string
+		dir  string
+		want bool
+	}{
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\sing-box.exe`, installDir, true},
+		{`c:/users/demo/appdata/local/programs/myhomeip/SING-BOX.EXE`, installDir, true},
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\sing-box.exe.old`, installDir, true},
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\sing-box.exe.old.179664`, installDir, true},
+		{`D:\Tools\sing-box\sing-box.exe`, installDir, false},
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\MyHomeIP.exe.old`, installDir, false},
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\sub\sing-box.exe`, installDir, false},
+	}
+	for _, tc := range matchCases {
+		if got := singbox.IsSameDirSingBoxExecutable(tc.cand, tc.dir); got != tc.want {
+			t.Fatalf("IsSameDirSingBoxExecutable(%q, %q) = %v, want %v", tc.cand, tc.dir, got, tc.want)
+		}
+	}
+
+	if sub := singbox.SelectCleanTUNSubnet("", false, func(ip string) bool { return false }); sub != "198.51.100.1/30" {
+		t.Fatalf("expected primary subnet 198.51.100.1/30 when free, got %q", sub)
+	}
+	if sub := singbox.SelectCleanTUNSubnet("", false, func(ip string) bool { return ip == "198.51.100.1" }); sub != "198.51.100.5/30" {
+		t.Fatalf("expected fallback subnet 198.51.100.5/30 when 198.51.100.1 is occupied, got %q", sub)
+	}
+	if sub := singbox.SelectCleanTUNSubnet("198.51.100.9/30", true, func(ip string) bool { return false }); sub != "198.51.100.9/30" {
+		t.Fatalf("expected active subnet preserved when alive=true, got %q", sub)
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.Clash.Enabled = true
+	cfg.Clash.ListenPort = 21940
+	cfg.Clash.Nodes = []model.ClashNode{
+		{
+			ID:       "node-us-01",
+			Name:     "US Relay 01",
+			Protocol: "socks5",
+			Server:   "198.51.100.20",
+			Port:     10801,
+			URI:      "socks5://198.51.100.20:10801",
+		},
+	}
+	rawCfg, err := singbox.BuildConfigWithOptions(cfg, netenv.EnvironmentSnapshot{PhysicalInterface: "en0"}, true, 21901, 0, "", "MyHomeIP|198.51.100.5/30")
+	if err != nil {
+		t.Fatalf("BuildConfigWithOptions failed: %v", err)
+	}
+	inbounds, _ := rawCfg["inbounds"].([]map[string]any)
+	foundTUN := false
+	for _, ib := range inbounds {
+		if ib["tag"] == "tun-myhomeip" {
+			foundTUN = true
+			if ib["interface_name"] != "MyHomeIP" {
+				t.Fatalf("expected interface_name=MyHomeIP, got %v", ib["interface_name"])
+			}
+			addrs, _ := ib["address"].([]string)
+			if len(addrs) != 1 || addrs[0] != "198.51.100.5/30" {
+				t.Fatalf("expected address=[198.51.100.5/30], got %v", ib["address"])
+			}
+		}
+	}
+	if !foundTUN {
+		t.Fatalf("expected tun-myhomeip inbound in generated config")
+	}
+
+	ev503, ok := singbox.ParseSingBoxOutboundErrorLine("+0800 2026-12-07 17:08:10 \x1b[31mERROR\x1b[0m [42 120ms] connection: open connection to www.gstatic.com:443 using outbound/trojan[cnode-demo01]: unexpected HTTP response status: 503")
+	if !ok || ev503.OutboundTag != "cnode-demo01" {
+		t.Fatalf("expected ok=true tag=cnode-demo01, got ok=%v ev=%+v", ok, ev503)
+	}
+	if ev503.Summary != "节点网关返回 HTTP 502/503 异常，当前节点不可用" {
+		t.Fatalf("unexpected 503 summary: %q", ev503.Summary)
+	}
+}
+
+func TestSingBoxStartupTimeoutAndTUNHonestSwitchState(t *testing.T) {
+	if got := singbox.SingBoxStartupTimeout("windows", true); got != 22*time.Second {
+		t.Fatalf("expected Windows TUN startup timeout 22s, got %v", got)
+	}
+	if got := singbox.SingBoxStartupTimeout("darwin", true); got != 6*time.Second {
+		t.Fatalf("expected macOS TUN startup timeout 6s, got %v", got)
+	}
+	if got := singbox.SingBoxStartupTimeout("windows", false); got != 4*time.Second {
+		t.Fatalf("expected non-TUN startup timeout 4s, got %v", got)
+	}
+
+	rootCause := errors.New("wintun driver blocked")
+	wrapped := error(&singbox.TUNStartError{Err: rootCause})
+	var tunErr *singbox.TUNStartError
+	if !errors.As(wrapped, &tunErr) || !errors.Is(wrapped, rootCause) {
+		t.Fatalf("expected TUNStartError to satisfy errors.As and errors.Is")
+	}
+
+	// Verify cfg.TunEnabled == false strictly disables TUN inbound even if OtherProxyTUN is detected
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = false
+	cfg.Proxies = []model.ResidentialProxy{
+		{ID: "res-1", Name: "Res 01", Protocol: "socks5", Server: "203.0.113.10", Port: 10801, LocalPort: 21950},
+	}
+	cfg.Series = []model.Series{
+		{ID: "ser-1", Name: "Demo Series", ProxyID: "res-1", Enabled: true, Domains: []string{"example.com"}},
+	}
+	rawCfg, err := singbox.BuildConfigWithOptions(
+		cfg,
+		netenv.EnvironmentSnapshot{PhysicalInterface: "en0", OtherProxyTUN: "Meta"},
+		true,
+		21901,
+		0,
+		"",
+		"MyHomeIP",
+	)
+	if err != nil {
+		t.Fatalf("BuildConfigWithOptions failed: %v", err)
+	}
+	inbounds, _ := rawCfg["inbounds"].([]map[string]any)
+	for _, ib := range inbounds {
+		if ib["type"] == "tun" {
+			t.Fatalf("expected no tun inbound when cfg.TunEnabled is false, got %+v", ib)
+		}
+	}
+}
+
+func TestSameDirDaemonMatcherAndAsyncBootPingReadiness(t *testing.T) {
+	installDir := `C:\Users\demo\AppData\Local\Programs\MyHomeIP`
+	cases := []struct {
+		cand string
+		dir  string
+		want bool
+	}{
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\myhomeipd.exe`, installDir, true},
+		{`c:/users/demo/appdata/local/programs/myhomeip/MYHOMEIPD.EXE`, installDir, true},
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\myhomeipd.exe.old`, installDir, true},
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\myhomeipd.exe.old.9988`, installDir, true},
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\MyHomeIP.exe`, installDir, false},
+		{`C:\Users\demo\AppData\Local\Programs\MyHomeIP\sing-box.exe`, installDir, false},
+		{`D:\Other\MyHomeIP\myhomeipd.exe`, installDir, false},
+	}
+	for _, tc := range cases {
+		if got := singbox.IsSameDirDaemonExecutable(tc.cand, tc.dir); got != tc.want {
+			t.Fatalf("IsSameDirDaemonExecutable(%q, %q) = %v, want %v", tc.cand, tc.dir, got, tc.want)
+		}
+	}
+
+	// Verify PrepareAsyncBoot allows /api/ping to respond immediately BEFORE StartBackgroundWatcher runs,
+	// while /api/status blocks cleanly until initial Reconcile finishes.
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := daemon.NewServer(store, "", t.TempDir())
+	defer srv.Shutdown()
+	srv.PrepareAsyncBoot()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. /api/ping must respond immediately even before StartBackgroundWatcher is called
+	pingResp, err := http.Get(ts.URL + "/api/ping")
+	if err != nil {
+		t.Fatalf("/api/ping failed during async boot: %v", err)
+	}
+	_ = pingResp.Body.Close()
+	if pingResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /api/ping during async boot, got %d", pingResp.StatusCode)
+	}
+
+	// 2. /api/status waits until StartBackgroundWatcher completes initial Reconcile
+	statusDone := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/status", nil)
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		resp, sErr := http.DefaultClient.Do(req)
+		if sErr != nil {
+			statusDone <- -1
+			return
+		}
+		defer resp.Body.Close()
+		statusDone <- resp.StatusCode
+	}()
+
+	select {
+	case code := <-statusDone:
+		t.Fatalf("expected /api/status to wait for initial Reconcile, but returned early with %d", code)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	if err := srv.StartBackgroundWatcher(); err != nil {
+		t.Fatalf("StartBackgroundWatcher failed: %v", err)
+	}
+	select {
+	case code := <-statusDone:
+		if code != http.StatusOK {
+			t.Fatalf("expected /api/status 200 after StartBackgroundWatcher, got %d", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("/api/status did not unblock after StartBackgroundWatcher completed")
+	}
+}
+
+func TestWinTunSelfHealingGUIDMatcherAndCandidateRotation(t *testing.T) {
+	// 1. Verify ComputeSingTunWindowsGUID matches little-endian windows.GUID layout of md5("wintun"+name)
+	guid0 := singbox.ComputeSingTunWindowsGUID("MyHomeIP")
+	guid1 := singbox.ComputeSingTunWindowsGUID("MyHomeIP-Tun1")
+	if len(guid0) != 38 || guid0[0] != '{' || guid0[37] != '}' {
+		t.Fatalf("expected braced 38-char GUID, got %q", guid0)
+	}
+	if guid0 == guid1 {
+		t.Fatalf("expected distinct WinTun GUIDs across rotated candidate names, both were %q", guid0)
+	}
+	rawSum := md5.Sum([]byte("wintunMyHomeIP"))
+	wantPrefix := fmt.Sprintf("{%08x-%04x-%04x-",
+		binary.LittleEndian.Uint32(rawSum[0:4]),
+		binary.LittleEndian.Uint16(rawSum[4:6]),
+		binary.LittleEndian.Uint16(rawSum[6:8]),
+	)
+	if !strings.HasPrefix(guid0, wantPrefix) {
+		t.Fatalf("expected little-endian GUID prefix %q, got %q", wantPrefix, guid0)
+	}
+
+	// 2. Verify IsMyHomeIPWinTunDevice matches ONLY MyHomeIP* WinTun nodes (including unnamed ghost SWD\WINTUN nodes)
+	// and strictly rejects physical NICs and third-party VPN/proxy adapters.
+	metaGUID := singbox.ComputeSingTunWindowsGUID("Meta")
+	tailscaleGUID := singbox.ComputeSingTunWindowsGUID("Tailscale")
+	devCases := []struct {
+		name         string
+		instanceID   string
+		hardwareID   string
+		friendlyName string
+		deviceDesc   string
+		want         bool
+	}{
+		{
+			name:         "named MyHomeIP WinTun node",
+			instanceID:   `SWD\WINTUN\` + strings.ToUpper(guid0),
+			hardwareID:   "Wintun",
+			friendlyName: "MyHomeIP",
+			deviceDesc:   "Wintun Userspace Tunnel",
+			want:         true,
+		},
+		{
+			name:         "half-created unnamed ghost MyHomeIP SWD\\WINTUN node",
+			instanceID:   `SWD\WINTUN\` + strings.ToUpper(guid0),
+			hardwareID:   "Wintun",
+			friendlyName: "",
+			deviceDesc:   "Wintun Userspace Tunnel",
+			want:         true,
+		},
+		{
+			name:         "rotated MyHomeIP-Tun1 ghost node with generic desc",
+			instanceID:   `SWD\WINTUN\` + guid1,
+			hardwareID:   "",
+			friendlyName: "Wintun Userspace Tunnel #2",
+			deviceDesc:   "Wintun Userspace Tunnel",
+			want:         true,
+		},
+		{
+			name:         "Clash Meta sing-tun adapter must NOT be touched",
+			instanceID:   `SWD\WINTUN\` + metaGUID,
+			hardwareID:   "Wintun",
+			friendlyName: "Meta",
+			deviceDesc:   "Wintun Userspace Tunnel",
+			want:         false,
+		},
+		{
+			name:         "unnamed Clash Meta ghost node must NOT be touched",
+			instanceID:   `SWD\WINTUN\` + metaGUID,
+			hardwareID:   "Wintun",
+			friendlyName: "",
+			deviceDesc:   "Wintun Userspace Tunnel",
+			want:         false,
+		},
+		{
+			name:         "Tailscale WinTun adapter must NOT be touched",
+			instanceID:   `SWD\WINTUN\` + tailscaleGUID,
+			hardwareID:   "Wintun",
+			friendlyName: "Tailscale",
+			deviceDesc:   "Wintun Userspace Tunnel",
+			want:         false,
+		},
+		{
+			name:         "Physical Intel Wi-Fi NIC must NOT be touched",
+			instanceID:   `PCI\VEN_8086&DEV_2725&SUBSYS_00248086\4&1A2B3C4D&0&00E0`,
+			hardwareID:   `PCI\VEN_8086&DEV_2725`,
+			friendlyName: "Wi-Fi",
+			deviceDesc:   "Intel(R) Wi-Fi 6E AX210 160MHz",
+			want:         false,
+		},
+		{
+			name:         "OpenVPN TAP adapter must NOT be touched",
+			instanceID:   `ROOT\NET\0001`,
+			hardwareID:   "tap0901",
+			friendlyName: "OpenVPN TAP-Windows6",
+			deviceDesc:   "TAP-Windows Adapter V9",
+			want:         false,
+		},
+	}
+	for _, tc := range devCases {
+		got := singbox.IsMyHomeIPWinTunDevice(tc.instanceID, tc.hardwareID, tc.friendlyName, tc.deviceDesc)
+		if got != tc.want {
+			t.Fatalf("%s: IsMyHomeIPWinTunDevice(%q, %q, %q, %q) = %v, want %v",
+				tc.name, tc.instanceID, tc.hardwareID, tc.friendlyName, tc.deviceDesc, got, tc.want)
+		}
+	}
+
+	// 3. Verify BuildWindowsTUNCandidates prioritizes previously validated adapter name without duplicates
+	defCands := singbox.BuildWindowsTUNCandidates("")
+	if len(defCands) < 3 || defCands[0] != "MyHomeIP" || defCands[1] != "MyHomeIP-Tun1" {
+		t.Fatalf("unexpected default Windows TUN candidates: %+v", defCands)
+	}
+	rotCands := singbox.BuildWindowsTUNCandidates("MyHomeIP-Tun1")
+	if len(rotCands) != len(defCands) || rotCands[0] != "MyHomeIP-Tun1" || rotCands[1] != "MyHomeIP" {
+		t.Fatalf("expected preferred MyHomeIP-Tun1 moved to front without duplicates, got %+v", rotCands)
+	}
+}
+
+func TestRuleModeGeositeGeoipResolveAndTUNGamingDirectPath(t *testing.T) {
+	// 1. Complete Mainland China IPv4 range check (including 122.247.210.96 Zhejiang Telecom missed by legacy 542-CIDR table)
+	for _, cnIP := range []string{"122.247.210.96", "115.228.155.97", "122.228.60.105", "36.25.251.240"} {
+		if !singbox.IsBuiltInCNIPv4(net.ParseIP(cnIP)) {
+			t.Fatalf("expected %s to match full built-in geoip-cn IPv4 table", cnIP)
+		}
+	}
+	for _, nonCNIP := range []string{"1.1.1.1", "8.8.8.8", "93.184.216.34"} {
+		if singbox.IsBuiltInCNIPv4(net.ParseIP(nonCNIP)) {
+			t.Fatalf("expected %s NOT to match built-in geoip-cn IPv4 table", nonCNIP)
+		}
+	}
+
+	// 2. DefaultCNDomainSuffixes includes Douyin/ByteDance & domestic game anti-cheat domains, and excludes overseas TikTok/HoYoverse
+	for _, mustHave := range []string{"douyin.com", "douyinvod.com", "douyincdn.com", "douyinliving.com", "douyinstatic.com", "amemv.com", "zijieapi.com", "anticheatexpert.com", "dl.steam.clngaa.com"} {
+		if !model.MatchCNDomain("test."+mustHave, model.DefaultCNDomainSuffixes) {
+			t.Fatalf("expected %s in DefaultCNDomainSuffixes", mustHave)
+		}
+	}
+	for _, mustNotHave := range []string{"byteoversea.com", "tiktok.com", "hoyoverse.com"} {
+		if model.MatchCNDomain("www."+mustNotHave, model.DefaultCNDomainSuffixes) {
+			t.Fatalf("expected overseas domain %s NOT in DefaultCNDomainSuffixes", mustNotHave)
+		}
+	}
+
+	// 3. BuildConfig in rule + TUN mode: verify domestic-first dns.final, embedded rule-sets, action:resolve before geoip-cn,
+	// mixed TUN stack, NO sni-bridge-clash, and NO global tun-myhomeip UDP 443 reject.
+	cfg := model.DefaultConfig()
+	cfg.TunEnabled = true
+	cfg.Clash.Enabled = true
+	cfg.Clash.Mode = "rule"
+	cfg.Clash.ListenPort = 21952
+	cfg.Clash.Nodes = []model.ClashNode{
+		{
+			ID:       "cnode-jp01",
+			Name:     "JP-WS-01",
+			Protocol: "socks",
+			Server:   "127.0.0.1",
+			Port:     10809,
+			Outbound: map[string]any{"type": "socks", "server": "127.0.0.1", "server_port": 10809},
+		},
+	}
+
+	workDir := t.TempDir()
+	sbCfg, err := singbox.BuildConfigWithWorkDir(
+		cfg,
+		netenv.EnvironmentSnapshot{PhysicalInterface: "en0"},
+		true,
+		21901,
+		0,
+		"",
+		"utun99",
+		workDir,
+	)
+	if err != nil {
+		t.Fatalf("BuildConfigWithWorkDir failed: %v", err)
+	}
+
+	dnsMap := sbCfg["dns"].(map[string]any)
+	if dnsMap["final"] != "dns-direct" {
+		t.Fatalf("expected domestic-first dns.final=dns-direct in rule mode, got %v", dnsMap["final"])
+	}
+
+	outbounds := sbCfg["outbounds"].([]map[string]any)
+	for _, ob := range outbounds {
+		if ob["tag"] == "sni-bridge-clash" {
+			t.Fatalf("sni-bridge-clash must NOT exist in TUN Clash routing (breaks non-TLS game TCP)")
+		}
+	}
+
+	routeMap := sbCfg["route"].(map[string]any)
+	rsets, _ := routeMap["rule_set"].([]map[string]any)
+	if len(rsets) != 3 {
+		t.Fatalf("expected 3 embedded local rule_sets (geosite-cn, geosite-noncn, geoip-cn), got %+v", rsets)
+	}
+
+	routeRules := routeMap["rules"].([]map[string]any)
+	geositeCNIdx, geositeNonCNIdx, resolveIdx, geoipCNIdx := -1, -1, -1, -1
+	for idx, r := range routeRules {
+		if r["action"] == "reject" {
+			if inbs, ok := r["inbound"].([]string); ok && len(inbs) == 1 && inbs[0] == "tun-myhomeip" {
+				t.Fatalf("tun-myhomeip must NOT globally reject UDP 443 in general proxy mode: %+v", r)
+			}
+		}
+		if r["action"] == "resolve" && r["server"] == "dns-direct" {
+			resolveIdx = idx
+		}
+		if rs, ok := r["rule_set"].([]string); ok && len(rs) == 1 {
+			switch rs[0] {
+			case "geosite-cn":
+				geositeCNIdx = idx
+			case "geosite-noncn":
+				geositeNonCNIdx = idx
+			case "geoip-cn":
+				geoipCNIdx = idx
+			}
+		}
+	}
+	if !(geositeCNIdx >= 0 && geositeCNIdx < geositeNonCNIdx && geositeNonCNIdx < resolveIdx && resolveIdx < geoipCNIdx) {
+		t.Fatalf("expected geosite-cn(%d) < geosite-noncn(%d) < resolve(%d) < geoip-cn(%d)",
+			geositeCNIdx, geositeNonCNIdx, resolveIdx, geoipCNIdx)
+	}
+
+	if bin := singbox.FindBinary(""); bin != "" {
+		raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+		cfgFile := filepath.Join(workDir, "sb-rule-tun-gaming.json")
+		_ = os.WriteFile(cfgFile, raw, 0o600)
+		if out, err := exec.Command(bin, "check", "-c", cfgFile).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check(rule + TUN gaming) failed: %s (%v)", string(out), err)
+		}
+
+		// 4. Live sing-box 1.13 routing verification:
+		// Spin up mock domestic UDP DNS + mock upstream SOCKS5 proxy + real sing-box mixed inbound (no TUN privileges needed)
+		// and prove Douyin CDN, unlisted CN game domain (via resolve -> geoip-cn), and raw CN game IP all bypass the proxy,
+		// while TikTok, OpenAI, and unlisted overseas domains all route through the proxy!
+		dnsConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dnsConn.Close()
+		dnsPort := dnsConn.LocalAddr().(*net.UDPAddr).Port
+		go func() {
+			buf := make([]byte, 512)
+			for {
+				n, addr, rErr := dnsConn.ReadFrom(buf)
+				if rErr != nil || n < 17 {
+					return
+				}
+				// Parse QNAME labels to decide whether to return CN IP (122.247.210.96) or overseas IP (93.184.216.34)
+				var labels []string
+				pos := 12
+				for pos < n && buf[pos] != 0 {
+					ln := int(buf[pos])
+					pos++
+					if pos+ln > n {
+						break
+					}
+					labels = append(labels, strings.ToLower(string(buf[pos:pos+ln])))
+					pos += ln
+				}
+				qEnd := pos + 5
+				if qEnd > n {
+					continue
+				}
+				qname := strings.Join(labels, ".")
+				ansIP := net.IPv4(93, 184, 216, 34).To4()
+				if strings.Contains(qname, "cn-game") || strings.Contains(qname, "douyin") || strings.Contains(qname, "amemv") {
+					ansIP = net.IPv4(122, 247, 210, 96).To4()
+				}
+				resp := make([]byte, 0, qEnd+16)
+				resp = append(resp, buf[0], buf[1], 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+				resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04)
+				resp = append(resp, ansIP...)
+				_, _ = dnsConn.WriteTo(resp, addr)
+			}
+		}()
+
+		proxyLn, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proxyLn.Close()
+		proxyPort := proxyLn.Addr().(*net.TCPAddr).Port
+		var proxyHitsMu sync.Mutex
+		var proxyTargets []string
+		go func() {
+			for {
+				c, aErr := proxyLn.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+					var greet [2]byte
+					if _, err := io.ReadFull(conn, greet[:]); err != nil {
+						return
+					}
+					methods := make([]byte, greet[1])
+					_, _ = io.ReadFull(conn, methods)
+					_, _ = conn.Write([]byte{0x05, 0x00})
+					var reqHdr [4]byte
+					if _, err := io.ReadFull(conn, reqHdr[:]); err != nil {
+						return
+					}
+					var target string
+					switch reqHdr[3] {
+					case 0x01:
+						var ip4 [4]byte
+						_, _ = io.ReadFull(conn, ip4[:])
+						target = net.IP(ip4[:]).String()
+					case 0x03:
+						var l [1]byte
+						_, _ = io.ReadFull(conn, l[:])
+						d := make([]byte, l[0])
+						_, _ = io.ReadFull(conn, d)
+						target = string(d)
+					}
+					var pBuf [2]byte
+					_, _ = io.ReadFull(conn, pBuf[:])
+					proxyHitsMu.Lock()
+					proxyTargets = append(proxyTargets, target)
+					proxyHitsMu.Unlock()
+					_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					_, _ = conn.Write([]byte("VIA_PROXY"))
+				}(c)
+			}
+		}()
+
+		// Mock local target HTTP server to prove direct-nic reaches target without touching proxyLn
+		directLn, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directLn.Close()
+
+		inPort := singbox.PickFreeLoopbackPort(0, map[int]bool{})
+		liveCfg := cfg
+		liveCfg.TunEnabled = false
+		liveCfg.Clash.ListenPort = inPort
+		liveCfg.Clash.Nodes[0].Port = proxyPort
+		liveCfg.Clash.Nodes[0].Outbound = map[string]any{"type": "socks", "server": "127.0.0.1", "server_port": proxyPort}
+
+		liveMap, err := singbox.BuildConfigWithWorkDir(
+			liveCfg,
+			netenv.EnvironmentSnapshot{PhysicalInterface: "lo0"},
+			false,
+			0,
+			0,
+			"",
+			"",
+			workDir,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Point dns-direct at our mock domestic DNS server (and remove bind_interface on direct-nic so loopback test runs portably)
+		for _, srv := range liveMap["dns"].(map[string]any)["servers"].([]map[string]any) {
+			if srv["tag"] == "dns-direct" {
+				srv["server"] = "127.0.0.1"
+				srv["server_port"] = dnsPort
+				delete(srv, "detour")
+			}
+		}
+		for _, ob := range liveMap["outbounds"].([]map[string]any) {
+			if ob["tag"] == "direct-nic" {
+				delete(ob, "bind_interface")
+			}
+		}
+		liveRaw, _ := json.MarshalIndent(liveMap, "", "  ")
+		livePath := filepath.Join(workDir, "sb-live.json")
+		_ = os.WriteFile(livePath, liveRaw, 0o600)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sbCmd := exec.CommandContext(ctx, bin, "run", "-c", livePath)
+		if err := sbCmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			cancel()
+			_ = sbCmd.Wait()
+		}()
+
+		// Wait for mixed port to accept connections
+		inAddr := fmt.Sprintf("127.0.0.1:%d", inPort)
+		ready := false
+		for i := 0; i < 40; i++ {
+			if c, dErr := net.DialTimeout("tcp4", inAddr, 100*time.Millisecond); dErr == nil {
+				_ = c.Close()
+				ready = true
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !ready {
+			t.Fatalf("live sing-box failed to listen on %s", inAddr)
+		}
+
+		tryConnect := func(hostPort string) string {
+			c, dErr := net.DialTimeout("tcp4", inAddr, 2*time.Second)
+			if dErr != nil {
+				t.Fatalf("dial %s failed: %v", inAddr, dErr)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+			_, _ = fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", hostPort, hostPort)
+			buf := make([]byte, 256)
+			n, _ := c.Read(buf)
+			if strings.Contains(string(buf[:n]), "200") {
+				n2, _ := c.Read(buf)
+				if strings.Contains(string(buf[:n2]), "VIA_PROXY") {
+					return "PROXY"
+				}
+			}
+			return "NOT_PROXY"
+		}
+
+		// Overseas sites (geosite-noncn and unlisted non-CN IP) MUST hit proxyLn ("VIA_PROXY")
+		for _, foreignHost := range []string{"www.tiktok.com:443", "api.openai.com:443", "unlisted-foreign-game.invalid:443"} {
+			if got := tryConnect(foreignHost); got != "PROXY" {
+				t.Fatalf("expected %s to route via PROXY, got %s", foreignHost, got)
+			}
+		}
+
+		// Douyin video CDN, Douyin core API, and unlisted domestic game domain (resolved to 122.247.210.96 -> geoip-cn)
+		// MUST go direct-nic (so they NEVER appear in proxyTargets!)
+		proxyHitsMu.Lock()
+		beforeCnt := len(proxyTargets)
+		proxyHitsMu.Unlock()
+
+		// Use closed/unreachable port 1 on CN domains so direct-nic fails fast locally without touching external internet,
+		// proving zero packets are ever sent to proxyLn!
+		for _, cnHost := range []string{"v26-web.douyinvod.com:1", "api5-normal-c-lf.amemv.com:1", "unlisted-cn-game-2026.invalid:1", "122.247.210.96:1"} {
+			if got := tryConnect(cnHost); got == "PROXY" {
+				t.Fatalf("expected domestic target %s to bypass proxy (DIRECT), but it routed via PROXY!", cnHost)
+			}
+		}
+
+		proxyHitsMu.Lock()
+		afterTargets := append([]string(nil), proxyTargets...)
+		proxyHitsMu.Unlock()
+		if len(afterTargets) != beforeCnt {
+			t.Fatalf("expected ZERO proxy hits for Douyin & domestic game targets, but proxy received new targets: %+v", afterTargets[beforeCnt:])
+		}
+	}
+}

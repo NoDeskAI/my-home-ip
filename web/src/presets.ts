@@ -1,0 +1,506 @@
+import type { InstalledApp, Series, SeriesApp } from "./types";
+
+export interface RecommendedAppSpec {
+  key: string;
+  name: string;
+  desc: string;
+  matchHints: string[];
+}
+
+export interface SeriesPreset {
+  key: string;
+  label: string;
+  name: string;
+  nameAliases?: string[];
+  nameKeywords?: string[];
+  anchorDomain: string;
+  appHints: string[];
+  recommendedApps: RecommendedAppSpec[];
+  domains: string[];
+}
+
+export const SERIES_PRESETS: SeriesPreset[] = [
+  {
+    key: "google",
+    label: "Google 系列",
+    name: "Google / Gemini 系列",
+    nameAliases: ["google 系列", "gemini 系列"],
+    nameKeywords: ["google", "gemini", "antigravity"],
+    anchorDomain: "google.com",
+    appHints: ["antigravity", "gemini", "google drive", "googledrivefs", "android studio", "studio64", "google earth"],
+    recommendedApps: [
+      { key: "antigravity", name: "Antigravity", desc: "AI 编程 IDE", matchHints: ["antigravity"] },
+      { key: "google-drive", name: "Google Drive", desc: "云端硬盘客户端", matchHints: ["google drive", "googledrivefs"] },
+      { key: "android-studio", name: "Android Studio", desc: "Android 开发环境", matchHints: ["android studio", "studio64"] },
+      { key: "google-earth", name: "Google Earth Pro", desc: "桌面地球客户端", matchHints: ["google earth", "googleearth"] },
+    ],
+    domains: [
+      "google.com",
+      "googleapis.com",
+      "gstatic.com",
+      "googleusercontent.com",
+      "googlevideo.com",
+      "gemini.google.com",
+      "aistudio.google.com",
+      "makersuite.google.com",
+      "deepmind.google",
+      "withgoogle.com",
+      "youtube.com",
+      "youtu.be",
+      "ytimg.com",
+      "ggpht.com",
+      "gvt1.com",
+      "gvt2.com",
+      "1e100.net",
+      "android.com",
+      "chrome.com",
+      "recaptcha.net",
+    ],
+  },
+  {
+    key: "openai",
+    label: "OpenAI 系列",
+    name: "OpenAI / ChatGPT 系列",
+    nameAliases: ["openai 系列", "chatgpt 系列"],
+    nameKeywords: ["openai", "chatgpt", "codex"],
+    anchorDomain: "openai.com",
+    appHints: ["chatgpt", "codex"],
+    recommendedApps: [
+      { key: "chatgpt", name: "ChatGPT", desc: "官方桌面客户端", matchHints: ["chatgpt"] },
+      { key: "codex", name: "Codex", desc: "AI 编程客户端", matchHints: ["codex"] },
+    ],
+    domains: [
+      "openai.com",
+      "chatgpt.com",
+      "oaistatic.com",
+      "oaiusercontent.com",
+      "sora.com",
+      "auth0.openai.com",
+      "auth0.com",
+      "featuregates.org",
+      "statsigapi.net",
+      "livekit.cloud",
+      "challenges.cloudflare.com",
+      "arkoselabs.com",
+      "funcaptcha.com",
+    ],
+  },
+  {
+    key: "claude",
+    label: "Claude 系列",
+    name: "Anthropic / Claude 系列",
+    nameAliases: ["claude 系列", "anthropic 系列"],
+    nameKeywords: ["claude", "anthropic"],
+    anchorDomain: "claude.ai",
+    appHints: ["claude"],
+    recommendedApps: [
+      { key: "claude", name: "Claude", desc: "官方桌面客户端", matchHints: ["claude"] },
+    ],
+    domains: [
+      "claude.ai",
+      "anthropic.com",
+      "claudeusercontent.com",
+      "claude.com",
+      "challenges.cloudflare.com",
+      "stripe.com",
+      "stripecdn.com",
+      "stripe.network",
+      "intercom.io",
+    ],
+  },
+  {
+    key: "cursor",
+    label: "Cursor 系列",
+    name: "Cursor / Windsurf 系列",
+    nameAliases: ["cursor 系列", "windsurf 系列"],
+    nameKeywords: ["cursor", "windsurf", "codeium"],
+    anchorDomain: "cursor.com",
+    appHints: ["cursor", "windsurf", "codeium"],
+    recommendedApps: [
+      { key: "cursor", name: "Cursor", desc: "AI 代码编辑器", matchHints: ["cursor"] },
+      { key: "windsurf", name: "Windsurf", desc: "AI 代码编辑器", matchHints: ["windsurf", "codeium"] },
+    ],
+    domains: [
+      "cursor.sh",
+      "cursor.com",
+      "cursorapi.com",
+      "windsurf.com",
+      "codeium.com",
+    ],
+  },
+  {
+    key: "x",
+    label: "X / Grok 系列",
+    name: "X / Grok 系列",
+    nameAliases: ["x (x.com) 系列", "x 系列", "twitter 系列", "grok 系列"],
+    nameKeywords: ["grok", "twitter"],
+    anchorDomain: "x.com",
+    appHints: ["grok", "tweetdeck", "twitter"],
+    recommendedApps: [
+      { key: "grok", name: "Grok", desc: "Grok 桌面端", matchHints: ["grok"] },
+      { key: "x-app", name: "X / TweetDeck", desc: "X 桌面客户端", matchHints: ["x", "twitter", "tweetdeck"] },
+    ],
+    domains: [
+      "x.com",
+      "twitter.com",
+      "twimg.com",
+      "t.co",
+      "twitter.co",
+      "cms-twdigitalassets.com",
+      "pscp.tv",
+      "periscope.tv",
+      "x.ai",
+      "grok.com",
+      "ads-twitter.com",
+      "arkoselabs.com",
+      "funcaptcha.com",
+    ],
+  },
+  {
+    key: "instagram",
+    label: "Instagram 系列",
+    name: "Instagram 系列",
+    nameAliases: ["ig 系列", "meta / instagram 系列"],
+    nameKeywords: ["instagram", "threads"],
+    anchorDomain: "instagram.com",
+    appHints: ["instagram", "threads", "messenger"],
+    recommendedApps: [
+      { key: "instagram", name: "Instagram", desc: "桌面端应用", matchHints: ["instagram"] },
+      { key: "threads", name: "Threads", desc: "桌面端应用", matchHints: ["threads"] },
+      { key: "messenger", name: "Messenger", desc: "Meta 消息桌面端", matchHints: ["messenger"] },
+    ],
+    domains: [
+      "instagram.com",
+      "cdninstagram.com",
+      "fbcdn.net",
+      "ig.me",
+      "instagr.am",
+      "facebook.com",
+      "facebook.net",
+      "fbsbx.com",
+      "meta.com",
+      "fb.com",
+      "fb.me",
+      "tfbnw.net",
+      "threads.net",
+      "threads.com",
+    ],
+  },
+  {
+    key: "tiktok",
+    label: "TikTok 系列",
+    name: "TikTok 系列",
+    nameAliases: ["tk 系列"],
+    nameKeywords: ["tiktok"],
+    anchorDomain: "tiktok.com",
+    appHints: ["tiktok", "livestudio", "capcut"],
+    recommendedApps: [
+      { key: "tiktok", name: "TikTok", desc: "桌面客户端", matchHints: ["tiktok"] },
+      { key: "tiktok-live-studio", name: "TikTok LIVE Studio", desc: "直播推流桌面端", matchHints: ["tiktok live studio", "livestudio"] },
+      { key: "capcut", name: "CapCut", desc: "剪映国际版桌面端", matchHints: ["capcut"] },
+    ],
+    domains: [
+      "tiktok.com",
+      "tiktokv.com",
+      "tiktokv.org",
+      "tiktokv.us",
+      "tiktokv.eu",
+      "tiktokw.us",
+      "tiktokw.eu",
+      "tiktokcdn.com",
+      "tiktokcdn-us.com",
+      "tiktokcdn-eu.com",
+      "tiktokrow-cdn.com",
+      "ttwstatic.com",
+      "tiktokapis.com",
+      "tik-tokapi.com",
+      "musical.ly",
+      "muscdn.com",
+      "byteoversea.com",
+      "byteintl.com",
+      "ibyteimg.com",
+      "ibytedtos.com",
+      "sgsnssdk.com",
+    ],
+  },
+  {
+    key: "shopify",
+    label: "Shopify 系列",
+    name: "Shopify 系列",
+    nameKeywords: ["shopify"],
+    anchorDomain: "shopify.com",
+    appHints: ["shopify"],
+    recommendedApps: [
+      { key: "shopify", name: "Shopify", desc: "商家管理桌面端", matchHints: ["shopify"] },
+    ],
+    domains: [
+      "shopify.com",
+      "myshopify.com",
+      "shopifypreview.com",
+      "shopifycdn.com",
+      "shopifycdn.net",
+      "shopifycloud.com",
+      "shopifysvc.com",
+      "shopifycs.com",
+      "shopifyinc.com",
+      "shopifyapps.com",
+      "shop.app",
+      "shoppay.com",
+      "shop.dev",
+      "shopify.dev",
+      "shopify.ai",
+      "shopify.plus",
+      "shopifyplus.com",
+      "shopifystatus.com",
+      "linkpop.com",
+      "shopify.ca",
+      "shopify.co.uk",
+      "shopify.jp",
+      "shopify.hk",
+      "shopify.sg",
+      "shopify.de",
+      "shopify.fr",
+      "shopify.com.au",
+      "stripe.com",
+      "stripe.network",
+      "stripecdn.com",
+      "hcaptcha.com",
+      "challenges.cloudflare.com",
+      "recaptcha.net",
+      "px-cloud.net",
+      "px-cdn.net",
+      "pxchk.net",
+      "perimeterx.net",
+      "nr-data.net",
+      "newrelic.com",
+      "arkoselabs.com",
+      "funcaptcha.com",
+    ],
+  },
+];
+
+// Never auto-select generic browsers (Chrome, Safari, etc.) when filling a preset;
+// browsers route matching domains automatically via Series domain rules.
+const BROWSER_NAMES = ["chrome", "safari", "firefox", "arc", "edge", "brave", "opera", "ego", "vivaldi"];
+
+function extractExecutableStem(appPath: string): string {
+  const clean = appPath.trim().replace(/[\\/]+$/, "");
+  const base = clean.split(/[\\/]/).pop() || "";
+  return base.replace(/\.(app|exe|lnk)$/i, "").trim().toLowerCase();
+}
+
+export function appMatchesRecommendation(
+  appName: string,
+  appPath: string,
+  spec: RecommendedAppSpec
+): boolean {
+  const lowerName = appName.trim().toLowerCase();
+  const stem = extractExecutableStem(appPath);
+  if (BROWSER_NAMES.some((b) => lowerName.includes(b) || stem.includes(b))) {
+    return false;
+  }
+  if (spec.key === "tiktok" && (lowerName.includes("live studio") || stem.includes("livestudio"))) {
+    return false;
+  }
+  if (lowerName === spec.name.toLowerCase()) {
+    return true;
+  }
+  return spec.matchHints.some((hint) => {
+    const h = hint.toLowerCase();
+    if (h.length <= 2) {
+      return lowerName === h || stem === h;
+    }
+    return lowerName.includes(h) || stem.includes(h);
+  });
+}
+
+export function matchPresetApps(preset: SeriesPreset, installedApps: InstalledApp[]): SeriesApp[] {
+  const out: SeriesApp[] = [];
+  const seenPaths = new Set<string>();
+  for (const spec of preset.recommendedApps) {
+    const found = installedApps.find((app) => appMatchesRecommendation(app.name, app.path, spec));
+    if (found) {
+      const key = found.path.toLowerCase();
+      if (!seenPaths.has(key)) {
+        seenPaths.add(key);
+        out.push({ app_name: found.name || spec.name, app_path: found.path });
+      }
+    }
+  }
+  return out;
+}
+
+export interface RecommendedAppStatus {
+  spec: RecommendedAppSpec;
+  linked?: SeriesApp;
+  detected?: InstalledApp;
+}
+
+export interface SeriesAppsAnalysis {
+  preset: SeriesPreset | null;
+  recommended: RecommendedAppStatus[];
+  customLinked: SeriesApp[];
+}
+
+export function resolveSeriesPreset(seriesName: string, domains: string[]): SeriesPreset | null {
+  const sName = seriesName.trim().toLowerCase();
+  const existingSet = new Set((domains || []).map(normalizeBareDomain).filter(Boolean));
+
+  if (sName) {
+    const exact = SERIES_PRESETS.find(
+      (p) =>
+        p.name.toLowerCase() === sName ||
+        p.label.toLowerCase() === sName ||
+        (p.nameAliases || []).some((alias) => alias.toLowerCase() === sName)
+    );
+    if (exact) return exact;
+
+    const byKeyword = SERIES_PRESETS.find((p) =>
+      (p.nameKeywords || []).some((kw) => sName.includes(kw.toLowerCase()))
+    );
+    if (byKeyword) return byKeyword;
+  }
+
+  const byAnchor = SERIES_PRESETS.filter((p) => existingSet.has(p.anchorDomain));
+  if (byAnchor.length === 1) {
+    return byAnchor[0];
+  }
+  return null;
+}
+
+export function analyzeSeriesApps(
+  preset: SeriesPreset | null,
+  linkedApps: SeriesApp[],
+  installedApps: InstalledApp[]
+): SeriesAppsAnalysis {
+  if (!preset) {
+    return {
+      preset: null,
+      recommended: [],
+      customLinked: linkedApps || [],
+    };
+  }
+
+  const claimedPaths = new Set<string>();
+  const recommended: RecommendedAppStatus[] = preset.recommendedApps.map((spec) => {
+    const linked = (linkedApps || []).find(
+      (a) =>
+        !claimedPaths.has(a.app_path.toLowerCase()) &&
+        appMatchesRecommendation(a.app_name, a.app_path, spec)
+    );
+    if (linked) {
+      claimedPaths.add(linked.app_path.toLowerCase());
+    }
+    const detected = (installedApps || []).find((inst) =>
+      appMatchesRecommendation(inst.name, inst.path, spec)
+    );
+    return { spec, linked, detected };
+  });
+
+  const customLinked = (linkedApps || []).filter(
+    (a) => !claimedPaths.has(a.app_path.toLowerCase())
+  );
+
+  return { preset, recommended, customLinked };
+}
+
+export function suggestDomainsForApp(appName: string): { seriesName: string; domains: string[] } {
+  const lower = appName.toLowerCase();
+  for (const preset of SERIES_PRESETS) {
+    if (preset.appHints.some((h) => lower.includes(h))) {
+      return { seriesName: preset.name, domains: preset.domains };
+    }
+  }
+  return { seriesName: `${appName} 系列`, domains: [] };
+}
+
+export function parseDomainInput(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const rawLine of text.split(/[\n\r,，]+/)) {
+    const noComment = rawLine.split("#")[0]?.trim() || "";
+    if (!noComment) continue;
+    let mode = "suffix";
+    let body = noComment;
+    const lower = body.toLowerCase();
+    if (lower.startsWith("full:")) {
+      mode = "full";
+      body = body.slice(5).trim();
+    } else if (lower.startsWith("domain:")) {
+      mode = "full";
+      body = body.slice(7).trim();
+    } else if (lower.startsWith("keyword:")) {
+      mode = "keyword";
+      body = body.slice(8).trim();
+    } else if (lower.startsWith("suffix:")) {
+      mode = "suffix";
+      body = body.slice(7).trim();
+    }
+    if (mode === "keyword") {
+      const kw = body.toLowerCase();
+      if (!kw || /[\s/\\]/.test(kw)) continue;
+      const val = `keyword:${kw}`;
+      if (!seen.has(val)) {
+        seen.add(val);
+        out.push(val);
+      }
+      continue;
+    }
+    const schemeIdx = body.indexOf("://");
+    if (schemeIdx >= 0) {
+      body = body.slice(schemeIdx + 3);
+    }
+    body = body.split(/[/?#\\]/)[0] || "";
+    const atIdx = body.lastIndexOf("@");
+    if (atIdx >= 0) {
+      body = body.slice(atIdx + 1);
+    }
+    body = body
+      .replace(/[。．｡]/g, ".")
+      .replace(/:\d+$/, "")
+      .replace(/^\*\./, "")
+      .replace(/^\.+/, "")
+      .replace(/\.+$/, "")
+      .trim()
+      .toLowerCase();
+    if (
+      !body ||
+      !body.includes(".") ||
+      !/^[\p{L}\p{N}\p{M}._-]+$/u.test(body) ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(body)
+    ) {
+      continue;
+    }
+    const norm = mode === "full" ? `full:${body}` : body;
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function normalizeBareDomain(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^(suffix:|full:|domain:)/, "")
+    .replace(/^\*\./, "")
+    .replace(/^\.+|\.+$/g, "");
+}
+
+export function findMissingPresetDomains(
+  series: Series
+): { preset: SeriesPreset; missing: string[] } | null {
+  const matchedPreset = resolveSeriesPreset(series.name, series.domains || []);
+  if (!matchedPreset) {
+    return null;
+  }
+
+  const existingSet = new Set((series.domains || []).map(normalizeBareDomain).filter(Boolean));
+  const missing = matchedPreset.domains.filter((d) => !existingSet.has(normalizeBareDomain(d)));
+  if (missing.length === 0) {
+    return null;
+  }
+  return { preset: matchedPreset, missing };
+}
