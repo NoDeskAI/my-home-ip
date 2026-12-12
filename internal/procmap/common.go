@@ -1,6 +1,7 @@
 package procmap
 
 import (
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -83,21 +84,21 @@ func ExtractOuterAppBundle(execPath string) (bundlePath, displayName string) {
 		return trimmed, name
 	}
 
-	clean := filepath.Clean(trimmed)
+	clean := path.Clean(trimmed)
 	if clean == "" || clean == "." {
 		return "", ""
 	}
 	lower := strings.ToLower(clean)
 	if strings.HasSuffix(lower, ".app") {
-		base := filepath.Base(clean)
-		return clean, strings.TrimSuffix(base, filepath.Ext(base))
+		base := path.Base(clean)
+		return clean, strings.TrimSuffix(base, path.Ext(base))
 	}
 	if idx := strings.Index(lower, ".app/"); idx >= 0 {
 		bundle := clean[:idx+4]
-		base := filepath.Base(bundle)
-		return bundle, strings.TrimSuffix(base, filepath.Ext(base))
+		base := path.Base(bundle)
+		return bundle, strings.TrimSuffix(base, path.Ext(base))
 	}
-	return "", filepath.Base(clean)
+	return "", path.Base(clean)
 }
 
 // WindowsAppInstallDir returns the normalized lowercase directory prefix (with trailing '\')
@@ -168,11 +169,11 @@ func MatchesBypassApps(pinfo ProcessInfo, bypassApps []model.SeriesApp) (bool, m
 	normWinExec := strings.ToLower(strings.ReplaceAll(execTrim, "/", `\`))
 	cleanUnixExec := ""
 	if execTrim != "" && !strings.Contains(execTrim, `\`) {
-		cleanUnixExec = filepath.Clean(execTrim)
+		cleanUnixExec = path.Clean(execTrim)
 	}
 	cleanUnixBundle := ""
 	if bundleTrim != "" && !strings.Contains(bundleTrim, `\`) {
-		cleanUnixBundle = filepath.Clean(bundleTrim)
+		cleanUnixBundle = path.Clean(bundleTrim)
 	}
 
 	for _, entry := range bypassApps {
@@ -219,7 +220,7 @@ func MatchesBypassApps(pinfo ProcessInfo, bypassApps []model.SeriesApp) (bool, m
 		}
 
 		// Unix / macOS path matching (.app bundle + helper binaries, exact binary, directory prefix, or resolved symlink target)
-		cleanTarget := filepath.Clean(target)
+		cleanTarget := path.Clean(target)
 		if idx := strings.Index(strings.ToLower(cleanTarget), ".app/"); idx >= 0 {
 			cleanTarget = cleanTarget[:idx+4]
 		}
@@ -228,7 +229,7 @@ func MatchesBypassApps(pinfo ProcessInfo, bypassApps []model.SeriesApp) (bool, m
 		}
 		candidates := []string{cleanTarget}
 		if resolved, err := filepath.EvalSymlinks(cleanTarget); err == nil && resolved != "" {
-			resClean := filepath.Clean(resolved)
+			resClean := path.Clean(filepath.ToSlash(resolved))
 			if idx := strings.Index(strings.ToLower(resClean), ".app/"); idx >= 0 {
 				resClean = resClean[:idx+4]
 			}
@@ -240,7 +241,7 @@ func MatchesBypassApps(pinfo ProcessInfo, bypassApps []model.SeriesApp) (bool, m
 		if cleanUnixExec != "" {
 			execCandidates = append(execCandidates, cleanUnixExec)
 			if resExec, err := filepath.EvalSymlinks(cleanUnixExec); err == nil && resExec != "" && !strings.EqualFold(resExec, cleanUnixExec) {
-				execCandidates = append(execCandidates, filepath.Clean(resExec))
+				execCandidates = append(execCandidates, path.Clean(filepath.ToSlash(resExec)))
 			}
 		}
 		for _, candTarget := range candidates {

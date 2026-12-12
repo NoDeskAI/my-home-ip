@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -566,7 +567,7 @@ func CleanCrossPlatformAppPath(raw string) string {
 		}
 		return norm
 	}
-	clean := filepath.Clean(trimmed)
+	clean := path.Clean(trimmed)
 	if clean == "" || clean == "." {
 		return ""
 	}

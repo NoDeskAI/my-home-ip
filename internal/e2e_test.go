@@ -4869,25 +4869,189 @@ proxies:
 		}
 	}
 
-	// 4b. Plain HTTP Proxy GET via Dispatcher
+	// 4b. Plain HTTP Proxy GET via Dispatcher (including HTTP/1.1 Keep-Alive multi-chunk, 302 cross-host redirect, custom Host header, HEAD, and WebSocket Upgrade)
 	{
+		cdn1Hits := 0
+		cdn2Hits := 0
+		var cdnMu sync.Mutex
+
+		var cdn1Addr, cdn2Addr string
+		cdn1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cdnMu.Lock()
+			cdn1Hits++
+			cdnMu.Unlock()
+			if strings.HasPrefix(r.RequestURI, "http://") || r.Header.Get("Proxy-Connection") != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, "RAW_PROXY_REQUEST_LEAKED")
+				return
+			}
+			switch r.URL.Path {
+			case "/auth":
+				w.Header().Set("Content-Length", "7")
+				_, _ = io.WriteString(w, "AUTH_OK")
+			case "/depot/chunk1":
+				http.Redirect(w, r, "http://"+cdn2Addr+"/depot/chunk1_real", http.StatusFound)
+			case "/depot/chunk2":
+				if r.Host != cdn1Addr {
+					w.WriteHeader(http.StatusMisdirectedRequest)
+					_, _ = io.WriteString(w, "BAD_HOST:"+r.Host)
+					return
+				}
+				if r.Method == http.MethodHead {
+					w.Header().Set("Content-Length", "4096")
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				payload := "CHUNK2_PAYLOAD_OK"
+				w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				_, _ = io.WriteString(w, payload)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer cdn1Srv.Close()
+		cdn1Addr = cdn1Srv.Listener.Addr().String()
+
+		cdn2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cdnMu.Lock()
+			cdn2Hits++
+			cdnMu.Unlock()
+			if strings.HasPrefix(r.RequestURI, "http://") || r.Header.Get("Proxy-Connection") != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, "RAW_PROXY_REQUEST_LEAKED_CDN2")
+				return
+			}
+			if r.URL.Path == "/depot/chunk1_real" {
+				payload := "REDIRECTED_CHUNK1_OK"
+				w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				_, _ = io.WriteString(w, payload)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer cdn2Srv.Close()
+		cdn2Addr = cdn2Srv.Listener.Addr().String()
+
+		// Reuse ONE persistent TCP connection to Dispatcher for 4 sequential HTTP/1.1 proxy requests across 2 different origin servers!
 		c, dErr := net.DialTimeout("tcp4", dispAddr, 2*time.Second)
 		if dErr != nil {
 			t.Fatal(dErr)
 		}
-		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
-		_, _ = fmt.Fprintf(c, "GET http://%s/health HTTP/1.1\r\nHost: %s\r\nProxy-Connection: keep-alive\r\n\r\n", targetAddr, targetAddr)
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 		br := bufio.NewReader(c)
-		resp, rErr := http.ReadResponse(br, nil)
-		if rErr != nil || resp.StatusCode != 200 {
+
+		// Req #1: Authenticate on CDN 1
+		_, _ = fmt.Fprintf(c, "GET http://%s/auth HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n\r\n", cdn1Addr, cdn1Addr)
+		resp1, err1 := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err1 != nil || resp1.StatusCode != 200 {
 			_ = c.Close()
-			t.Fatalf("expected plain HTTP 200 from forced-direct Dispatcher, got resp=%+v err=%v", resp, rErr)
+			t.Fatalf("keep-alive req #1 failed: resp=%+v err=%v", resp1, err1)
 		}
-		body, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
+		b1, _ := io.ReadAll(resp1.Body)
+		_ = resp1.Body.Close()
+		if string(b1) != "AUTH_OK" {
+			_ = c.Close()
+			t.Fatalf("unexpected req #1 body: %q", string(b1))
+		}
+
+		// Req #2 on SAME proxy socket: CDN 1 returns 302 Found pointing to CDN 2 ( proxy must return 302 as-is without breaking framing )
+		_, _ = fmt.Fprintf(c, "GET http://%s/depot/chunk1 HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n\r\n", cdn1Addr, cdn1Addr)
+		resp2, err2 := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err2 != nil || resp2.StatusCode != http.StatusFound {
+			_ = c.Close()
+			t.Fatalf("keep-alive req #2 expected 302, got resp=%+v err=%v", resp2, err2)
+		}
+		_, _ = io.ReadAll(resp2.Body)
+		_ = resp2.Body.Close()
+		loc := resp2.Header.Get("Location")
+
+		// Req #3 on SAME proxy socket: client follows redirect to CDN 2 (different target host:port!)
+		_, _ = fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n\r\n", loc, cdn2Addr)
+		resp3, err3 := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err3 != nil || resp3.StatusCode != 200 {
+			_ = c.Close()
+			t.Fatalf("keep-alive cross-host req #3 failed: resp=%+v err=%v", resp3, err3)
+		}
+		b3, _ := io.ReadAll(resp3.Body)
+		_ = resp3.Body.Close()
+		if string(b3) != "REDIRECTED_CHUNK1_OK" {
+			_ = c.Close()
+			t.Fatalf("unexpected cross-host req #3 body: %q", string(b3))
+		}
+
+		// Req #4 on SAME proxy socket: HEAD request (Content-Length: 4096 with 0-byte body), followed by Req #5 GET with Proxy-Connection: close
+		_, _ = fmt.Fprintf(c, "HEAD http://%s/depot/chunk2 HTTP/1.1\r\nHost: %s\r\nProxy-Connection: Keep-Alive\r\n\r\n", cdn1Addr, cdn1Addr)
+		resp4, err4 := http.ReadResponse(br, &http.Request{Method: http.MethodHead})
+		if err4 != nil || resp4.StatusCode != 200 || resp4.ContentLength != 4096 {
+			_ = c.Close()
+			t.Fatalf("keep-alive HEAD req #4 failed: resp=%+v err=%v", resp4, err4)
+		}
+		_ = resp4.Body.Close()
+
+		_, _ = fmt.Fprintf(c, "GET http://%s/depot/chunk2 HTTP/1.1\r\nHost: %s\r\nProxy-Connection: close\r\n\r\n", cdn1Addr, cdn1Addr)
+		resp5, err5 := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err5 != nil || resp5.StatusCode != 200 {
+			_ = c.Close()
+			t.Fatalf("keep-alive final req #5 failed: resp=%+v err=%v", resp5, err5)
+		}
+		b5, _ := io.ReadAll(resp5.Body)
+		_ = resp5.Body.Close()
 		_ = c.Close()
-		if string(body) != "HTTP_DIRECT_OK" {
-			t.Fatalf("expected HTTP_DIRECT_OK over plain HTTP direct bypass, got %q", string(body))
+		if string(b5) != "CHUNK2_PAYLOAD_OK" {
+			t.Fatalf("unexpected req #5 body: %q", string(b5))
+		}
+
+		cdnMu.Lock()
+		gotC1, gotC2 := cdn1Hits, cdn2Hits
+		cdnMu.Unlock()
+		if gotC1 != 4 || gotC2 != 1 {
+			t.Fatalf("expected cdn1Hits=4, cdn2Hits=1, got %d and %d", gotC1, gotC2)
+		}
+
+		// Also verify plain HTTP WebSocket Upgrade over forced-direct proxy
+		wsLn, wErr := net.Listen("tcp4", "127.0.0.1:0")
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		defer wsLn.Close()
+		wsAddr := wsLn.Addr().String()
+		go func() {
+			sc, aErr := wsLn.Accept()
+			if aErr != nil {
+				return
+			}
+			defer sc.Close()
+			_ = sc.SetDeadline(time.Now().Add(2 * time.Second))
+			sbr := bufio.NewReader(sc)
+			upReq, uErr := http.ReadRequest(sbr)
+			if uErr != nil || strings.HasPrefix(upReq.RequestURI, "http://") || !strings.EqualFold(upReq.Header.Get("Upgrade"), "websocket") {
+				return
+			}
+			_, _ = io.WriteString(sc, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			frame := make([]byte, 7)
+			if _, rErr := io.ReadFull(sbr, frame); rErr == nil && string(frame) == "WS_PING" {
+				_, _ = io.WriteString(sc, "WS_PONG")
+			}
+		}()
+
+		wc, wdErr := net.DialTimeout("tcp4", dispAddr, 2*time.Second)
+		if wdErr != nil {
+			t.Fatal(wdErr)
+		}
+		_ = wc.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = fmt.Fprintf(wc, "GET http://%s/cmsocket/ HTTP/1.1\r\nHost: cmp2-hkg1.steamserver.net:27025\r\nProxy-Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n", wsAddr)
+		wbr := bufio.NewReader(wc)
+		wsResp, wrErr := http.ReadResponse(wbr, &http.Request{Method: http.MethodGet})
+		if wrErr != nil || wsResp.StatusCode != http.StatusSwitchingProtocols {
+			_ = wc.Close()
+			t.Fatalf("expected 101 Switching Protocols for WebSocket upgrade, got resp=%+v err=%v", wsResp, wrErr)
+		}
+		_, _ = io.WriteString(wc, "WS_PING")
+		pong := make([]byte, 7)
+		_, pErr := io.ReadFull(wbr, pong)
+		_ = wc.Close()
+		if pErr != nil || string(pong) != "WS_PONG" {
+			t.Fatalf("expected WS_PONG over upgraded WebSocket stream, got %q (%v)", string(pong), pErr)
 		}
 	}
 
