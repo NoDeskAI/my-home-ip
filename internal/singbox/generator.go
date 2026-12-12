@@ -612,7 +612,16 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 				resSelOpts := make([]string, 0, len(clashNodeTags)+1)
 				resSelOpts = append(resSelOpts, "clash-select")
 				resSelOpts = append(resSelOpts, clashNodeTags...)
-				initDefault := PickInitialResidentialTransitTag(p, cfg.Clash.Nodes, clashTagByID)
+				var initDefault string
+				if clashAPIPort > 0 {
+					// Keep the serialized JSON default invariant across runtime telemetry mutations
+					// (AutoTransitNodeID patrol, LastCountry probe, and node LatencyMs speed tests)
+					// so Manager.Apply hot-switches res-transit-<id> via clash_api without restarting
+					// sing-box or tearing down the Windows WinTun adapter.
+					initDefault = pickStableResidentialSelectorDefault(p, cfg.Clash.Nodes, clashTagByID)
+				} else {
+					initDefault = PickInitialResidentialTransitTag(p, cfg.Clash.Nodes, clashTagByID)
+				}
 				outbounds = append(outbounds, map[string]any{
 					"type":                        "selector",
 					"tag":                         resSelTag,
@@ -913,26 +922,10 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 		})
 	}
 
-	// Private LAN / loopback & explicit bypass pool always direct — must precede pinned app rules and series rules.
-	routeRules = append(routeRules, map[string]any{
-		"ip_is_private": true,
-		"outbound":      "direct-nic",
-	})
-	if len(bypassDomains) > 0 {
-		routeRules = append(routeRules, map[string]any{
-			"domain_suffix": bypassDomains,
-			"outbound":      "direct-nic",
-		})
-	}
-	if len(bypassCIDRs) > 0 {
-		routeRules = append(routeRules, map[string]any{
-			"ip_cidr":  bypassCIDRs,
-			"outbound": "direct-nic",
-		})
-	}
-
-	// Parse custom TUN interface & subnet early so Priority-0 forced-direct rules can also answer
-	// DNS packets addressed to the synthetic TUN peer IP (e.g. 198.51.100.2:53) via dns-direct.
+	// Parse custom TUN interface & subnet and evaluate active Residential / Clash TUN state AHEAD of
+	// ip_is_private so DNS packets sent into tun-myhomeip (including the RFC 5737 synthetic TUN peer IP
+	// 198.51.100.2:53, where ip_is_private evaluates to true in sing-box 1.13!) are always hijacked by
+	// sing-box's DNS engine instead of leaking out direct-nic onto the physical ISP network.
 	tunSpec := strings.TrimSpace(customTUNName)
 	tunIfName := tunSpec
 	tunSubnet := "198.51.100.1/30"
@@ -946,63 +939,6 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 		tunIfName = "utun99"
 		if runtime.GOOS == "windows" {
 			tunIfName = "MyHomeIP"
-		}
-	}
-
-	// Priority 0: User-configured Forced-Direct Apps & Processes (cfg.BypassApps).
-	// Placed AHEAD of Residential Series pinned apps, Series domain rules, TUN sniff/QUIC rules,
-	// Clash Global mode, and Clash Rule mode so matched apps/games bypass all proxies across TCP/UDP/DNS.
-	userBypassProcNames, userBypassPathRegexes := compileUserBypassProcessMatchers(cfg.BypassApps)
-	if len(userBypassProcNames) > 0 || len(userBypassPathRegexes) > 0 {
-		var topDNS []map[string]any
-		if len(userBypassProcNames) > 0 {
-			topDNS = append(topDNS, map[string]any{
-				"process_name": userBypassProcNames,
-				"server":       "dns-direct",
-			})
-		}
-		if len(userBypassPathRegexes) > 0 {
-			topDNS = append(topDNS, map[string]any{
-				"process_path_regex": userBypassPathRegexes,
-				"server":             "dns-direct",
-			})
-		}
-		dnsRules = append(topDNS, dnsRules...)
-
-		// If the OS sends a DNS query from the forced-direct app to the synthetic TUN peer IP (198.51.100.2:53),
-		// hijack ONLY that synthetic TUN subnet on port 53 so sing-box resolves it via topDNS -> dns-direct (223.5.5.5)
-		// instead of forwarding an unroutable 198.51.100.2 packet onto the physical router. Direct DNS queries to
-		// real DNS servers (e.g. 223.5.5.5:53, 114.114.114.114:53, 8.8.8.8:53) fall right through to direct-nic.
-		if allowTUN && cfg.TunEnabled {
-			if len(userBypassProcNames) > 0 {
-				routeRules = append(routeRules, map[string]any{
-					"process_name": userBypassProcNames,
-					"ip_cidr":      []string{tunSubnet},
-					"port":         []int{53},
-					"action":       "hijack-dns",
-				})
-			}
-			if len(userBypassPathRegexes) > 0 {
-				routeRules = append(routeRules, map[string]any{
-					"process_path_regex": userBypassPathRegexes,
-					"ip_cidr":            []string{tunSubnet},
-					"port":               []int{53},
-					"action":             "hijack-dns",
-				})
-			}
-		}
-
-		if len(userBypassProcNames) > 0 {
-			routeRules = append(routeRules, map[string]any{
-				"process_name": userBypassProcNames,
-				"outbound":     "direct-nic",
-			})
-		}
-		if len(userBypassPathRegexes) > 0 {
-			routeRules = append(routeRules, map[string]any{
-				"process_path_regex": userBypassPathRegexes,
-				"outbound":           "direct-nic",
-			})
 		}
 	}
 
@@ -1066,13 +1002,113 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 	clashNeedTUN := clashActive && cfg.TunEnabled
 	wantTUN := allowTUN && (resNeedTUN || clashNeedTUN)
 
+	// Priority 0: User-configured Forced-Direct Apps & Processes (cfg.BypassApps).
+	// Placed AHEAD of general TUN DNS hijack, ip_is_private, Residential Series pinned apps, Series domain rules,
+	// TUN sniff/QUIC rules, Clash Global mode, and Clash Rule mode so matched apps/games bypass all proxies.
+	userBypassProcNames, userBypassPathRegexes := compileUserBypassProcessMatchers(cfg.BypassApps)
+	if len(userBypassProcNames) > 0 || len(userBypassPathRegexes) > 0 {
+		var topDNS []map[string]any
+		if len(userBypassProcNames) > 0 {
+			topDNS = append(topDNS, map[string]any{
+				"process_name": userBypassProcNames,
+				"server":       "dns-direct",
+			})
+		}
+		if len(userBypassPathRegexes) > 0 {
+			topDNS = append(topDNS, map[string]any{
+				"process_path_regex": userBypassPathRegexes,
+				"server":             "dns-direct",
+			})
+		}
+		dnsRules = append(topDNS, dnsRules...)
+
+		// If the OS sends a DNS query from the forced-direct app to the synthetic TUN peer IP (198.51.100.2:53),
+		// hijack ONLY that synthetic TUN subnet on port 53 so sing-box resolves it via topDNS -> dns-direct (223.5.5.5)
+		// instead of forwarding an unroutable 198.51.100.2 packet onto the physical router. Direct DNS queries to
+		// real DNS servers (e.g. 223.5.5.5:53, 114.114.114.114:53, 8.8.8.8:53) match the direct-nic rules below.
+		if wantTUN {
+			if len(userBypassProcNames) > 0 {
+				routeRules = append(routeRules, map[string]any{
+					"inbound":      []string{"tun-myhomeip"},
+					"process_name": userBypassProcNames,
+					"ip_cidr":      []string{tunSubnet},
+					"port":         []int{53},
+					"action":       "hijack-dns",
+				})
+			}
+			if len(userBypassPathRegexes) > 0 {
+				routeRules = append(routeRules, map[string]any{
+					"inbound":            []string{"tun-myhomeip"},
+					"process_path_regex": userBypassPathRegexes,
+					"ip_cidr":            []string{tunSubnet},
+					"port":               []int{53},
+					"action":             "hijack-dns",
+				})
+			}
+		}
+
+		if len(userBypassProcNames) > 0 {
+			routeRules = append(routeRules, map[string]any{
+				"process_name": userBypassProcNames,
+				"outbound":     "direct-nic",
+			})
+		}
+		if len(userBypassPathRegexes) > 0 {
+			routeRules = append(routeRules, map[string]any{
+				"process_path_regex": userBypassPathRegexes,
+				"outbound":           "direct-nic",
+			})
+		}
+	}
+
+	// TUN DNS Hijack MUST precede ip_is_private: true because 198.51.100.2 (RFC 5737 TEST-NET-2)
+	// matches ip_is_private in sing-box 1.13, and port 53 must be matched directly by port (not un-sniffed protocol:"dns").
+	if wantTUN {
+		if len(domGroups) > 0 || clashNeedTUN {
+			routeRules = append(routeRules, map[string]any{
+				"inbound": []string{"tun-myhomeip"},
+				"port":    []int{53},
+				"action":  "hijack-dns",
+			})
+		} else {
+			// Pinned-App-only TUN mode: answer OS DNS queries sent to the synthetic TUN peer IP (198.51.100.2:53)
+			// without globally hijacking unconfigured apps' direct queries to external DNS servers.
+			routeRules = append(routeRules, map[string]any{
+				"inbound": []string{"tun-myhomeip"},
+				"ip_cidr": []string{tunSubnet},
+				"port":    []int{53},
+				"action":  "hijack-dns",
+			})
+		}
+	}
+	if len(pinnedRegexes) > 0 {
+		routeRules = append(routeRules, map[string]any{
+			"process_path_regex": pinnedRegexes,
+			"port":               []int{53},
+			"action":             "hijack-dns",
+		})
+	}
+
+	// Private LAN / loopback & explicit bypass pool always direct — must precede pinned app rules and series rules.
+	routeRules = append(routeRules, map[string]any{
+		"ip_is_private": true,
+		"outbound":      "direct-nic",
+	})
+	if len(bypassDomains) > 0 {
+		routeRules = append(routeRules, map[string]any{
+			"domain_suffix": bypassDomains,
+			"outbound":      "direct-nic",
+		})
+	}
+	if len(bypassCIDRs) > 0 {
+		routeRules = append(routeRules, map[string]any{
+			"ip_cidr":  bypassCIDRs,
+			"outbound": "direct-nic",
+		})
+	}
+
 	if wantTUN && (len(domGroups) > 0 || clashNeedTUN) {
 		routeRules = append(routeRules,
-			map[string]any{
-				"inbound":  []string{"tun-myhomeip"},
-				"protocol": "dns",
-				"action":   "hijack-dns",
-			},
 			map[string]any{
 				"inbound": []string{"tun-myhomeip"},
 				"network": []string{"tcp", "udp"},
@@ -1127,14 +1163,9 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 		}
 	}
 
-	// Priority 1a: Pinned Apps (strictly scoped DNS hijack & QUIC-to-TCP fallback)
+	// Priority 1a: Pinned Apps (strictly scoped QUIC-to-TCP fallback & proxy routing; port-53 DNS hijack sits ahead of ip_is_private)
 	if len(pinnedRegexes) > 0 {
 		routeRules = append(routeRules,
-			map[string]any{
-				"process_path_regex": pinnedRegexes,
-				"protocol":           "dns",
-				"action":             "hijack-dns",
-			},
 			map[string]any{
 				"process_path_regex": pinnedRegexes,
 				"network":            []string{"udp"},
@@ -1424,6 +1455,11 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 			},
 		}, dnsRules...)
 
+		// On Windows (when no corporate Split-Tunnel VPN adapter is active and general Clash / Series Domain TUN
+		// routing is enabled), enable sing-tun's dynamic WFP strict_route filters ("block ipv4 dns", "block ipv6 dns",
+		// "block ipv6" on non-TUN interfaces while permitting sing-box.exe and tun-myhomeip) so Windows Dnscache SMHNR
+		// cannot leak parallel plaintext DNS queries out physical Wi-Fi/Ethernet (192.168.x.1:53 / fe80::...:53) to GFW.
+		strictRoute := runtime.GOOS == "windows" && len(env.VPNTunnels) == 0 && (clashNeedTUN || len(domGroups) > 0)
 		inbounds = append([]map[string]any{
 			{
 				"type":                  "tun",
@@ -1432,7 +1468,7 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 				"address":               []string{tunSubnet},
 				"mtu":                   1500,
 				"auto_route":            true,
-				"strict_route":          false,
+				"strict_route":          strictRoute,
 				"stack":                 "mixed",
 				"route_address":         HighPriorityTUNRoutes,
 				"route_exclude_address": env.LocalSubnets,
@@ -3387,6 +3423,27 @@ func PickInitialResidentialTransitTag(proxy model.ResidentialProxy, nodes []mode
 	pNoIncumbent := proxy
 	pNoIncumbent.AutoTransitNodeID = ""
 	if cands := SelectTransitProbeCandidates(pNoIncumbent, nodes, 1); len(cands) > 0 {
+		if cTag, ok := tagByID[cands[0].ID]; ok && cTag != "" {
+			return cTag
+		}
+	}
+	return "clash-select"
+}
+
+// pickStableResidentialSelectorDefault computes a deterministic initial selector default that depends ONLY on
+// static subscription node attributes (protocol, server, port, name) and never on runtime-probed fields
+// (AutoTransitNodeID, LastCountry, or LatencyMs), preventing background patrols or delay tests from altering
+// sing-box-runtime.json's hash and restarting WinTun while clash_api hot-switches the live target.
+func pickStableResidentialSelectorDefault(proxy model.ResidentialProxy, nodes []model.ClashNode, tagByID map[string]string) string {
+	pClean := proxy
+	pClean.AutoTransitNodeID = ""
+	pClean.LastCountry = ""
+	cleanNodes := make([]model.ClashNode, len(nodes))
+	for i := range nodes {
+		cleanNodes[i] = nodes[i]
+		cleanNodes[i].LatencyMs = 0
+	}
+	if cands := SelectTransitProbeCandidates(pClean, cleanNodes, 1); len(cands) > 0 {
 		if cTag, ok := tagByID[cands[0].ID]; ok && cTag != "" {
 			return cTag
 		}

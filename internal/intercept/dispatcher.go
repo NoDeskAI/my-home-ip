@@ -79,6 +79,7 @@ type Dispatcher struct {
 	directRecent       []RecentEvent // Dedicated Buffer 2b: Direct / VPN hits
 	ptMu                sync.Mutex
 	ptConns             map[net.Conn]struct{}
+	directConns         map[net.Conn]struct{}
 	ptPortMeta          map[uint16]*PassthroughPortMeta
 	resPortMeta         map[uint16]*ResidentialPortMeta
 	directHTTPTransport *http.Transport
@@ -110,6 +111,7 @@ func NewDispatcher() *Dispatcher {
 		cnDomains:           append([]string(nil), model.DefaultCNDomainSuffixes...),
 		ruleHits:            map[string]uint64{},
 		ptConns:             map[net.Conn]struct{}{},
+		directConns:         map[net.Conn]struct{}{},
 		ptPortMeta:          map[uint16]*PassthroughPortMeta{},
 		resPortMeta:         map[uint16]*ResidentialPortMeta{},
 		directHTTPTransport: newForcedDirectHTTPTransport(),
@@ -162,6 +164,8 @@ func (d *Dispatcher) Stop() {
 	if tr != nil {
 		tr.CloseIdleConnections()
 	}
+	d.ClosePassthroughConnections()
+	d.closeForcedDirectConnections()
 }
 
 func (d *Dispatcher) directTransport() *http.Transport {
@@ -520,6 +524,7 @@ func (d *Dispatcher) trackPassthrough(c1, c2 net.Conn, add bool) {
 }
 
 // ClosePassthroughConnections closes idle/pooled passthrough connections so browsers cut over immediately when switching nodes/modes.
+// Forced-direct bypass connections (trackForcedDirect) are strictly excluded so switching Clash nodes never drops direct apps/games.
 func (d *Dispatcher) ClosePassthroughConnections() {
 	d.ptMu.Lock()
 	conns := make([]net.Conn, 0, len(d.ptConns))
@@ -527,6 +532,34 @@ func (d *Dispatcher) ClosePassthroughConnections() {
 		conns = append(conns, c)
 	}
 	d.ptConns = map[net.Conn]struct{}{}
+	d.ptMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (d *Dispatcher) trackForcedDirect(c1, c2 net.Conn, add bool) {
+	d.ptMu.Lock()
+	defer d.ptMu.Unlock()
+	if d.directConns == nil {
+		d.directConns = map[net.Conn]struct{}{}
+	}
+	if add {
+		d.directConns[c1] = struct{}{}
+		d.directConns[c2] = struct{}{}
+	} else {
+		delete(d.directConns, c1)
+		delete(d.directConns, c2)
+	}
+}
+
+func (d *Dispatcher) closeForcedDirectConnections() {
+	d.ptMu.Lock()
+	conns := make([]net.Conn, 0, len(d.directConns))
+	for c := range d.directConns {
+		conns = append(conns, c)
+	}
+	d.directConns = map[net.Conn]struct{}{}
 	d.ptMu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
@@ -617,9 +650,9 @@ func (d *Dispatcher) handleForcedDirectBypass(client net.Conn, pinfo procmap.Pro
 				return
 			}
 			d.RecordGeneralHit("direct", "强制直连", dispName, iconPath, hostLabel, exitLabel, pinfo.PID)
-			d.trackPassthrough(client, upstream, true)
+			d.trackForcedDirect(client, upstream, true)
 			defer func() {
-				d.trackPassthrough(client, upstream, false)
+				d.trackForcedDirect(client, upstream, false)
 				_ = upstream.Close()
 			}()
 			if _, wErr := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); wErr != nil {
@@ -667,9 +700,9 @@ func (d *Dispatcher) handleForcedDirectBypass(client net.Conn, pinfo procmap.Pro
 				return
 			}
 			d.RecordGeneralHit("direct", "强制直连", dispName, iconPath, hostLabel, exitLabel, pinfo.PID)
-			d.trackPassthrough(client, upstream, true)
+			d.trackForcedDirect(client, upstream, true)
 			defer func() {
-				d.trackPassthrough(client, upstream, false)
+				d.trackForcedDirect(client, upstream, false)
 				_ = upstream.Close()
 			}()
 			req.RequestURI = ""
@@ -822,9 +855,9 @@ func (d *Dispatcher) handleForcedDirectSOCKS5(
 		hostLabel = targetAddr
 	}
 	d.RecordGeneralHit("direct", "强制直连", dispName, iconPath, hostLabel, exitLabel, pid)
-	d.trackPassthrough(client, upstream, true)
+	d.trackForcedDirect(client, upstream, true)
 	defer func() {
-		d.trackPassthrough(client, upstream, false)
+		d.trackForcedDirect(client, upstream, false)
 		_ = upstream.Close()
 	}()
 	pipeBidirectional(client, upstream, br)

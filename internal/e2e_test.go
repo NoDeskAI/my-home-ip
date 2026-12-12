@@ -5094,3 +5094,205 @@ proxies:
 		t.Fatalf("expected >=3 强制直连 direct hits recorded in Dispatcher stats, got %+v", stats)
 	}
 }
+
+func TestTUNDNSHijackPriorityWinTunStabilityAndSteamCDNRules(t *testing.T) {
+	// 1. Verify Steam Mainland China CDN domains match DefaultCNDomainSuffixes (including dl1.steam.clngaa.com,
+	// xz.pphimalayanrt.com, Tencent tnkjmec.com, Alibaba steampipe, SteamChina, and 8686c static CDN),
+	// while overseas Steam Store / Community domains are NOT misclassified as domestic CN.
+	mustDirectSteamHosts := []string{
+		"dl.steam.clngaa.com",
+		"dl1.steam.clngaa.com",
+		"dl2.steam.clngaa.com",
+		"xz.pphimalayanrt.com",
+		"st.dl.eccdnx.com",
+		"st.dl.bscstorage.net",
+		"steampipe.steamcontent.tnkjmec.com",
+		"alibaba.cdn.steampipe.steamcontent.com",
+		"cdn-ws.content.steamchina.com",
+		"wmsjsteam.com",
+		"steampowered.com.8686c.com",
+		"steamstatic.com.8686c.com",
+	}
+	for _, h := range mustDirectSteamHosts {
+		if !model.MatchCNDomain(h, model.DefaultCNDomainSuffixes) {
+			t.Fatalf("expected domestic Steam CDN host %q to match DefaultCNDomainSuffixes", h)
+		}
+	}
+	mustProxySteamHosts := []string{
+		"store.steampowered.com",
+		"steamcommunity.com",
+		"api.steampowered.com",
+		"akamai.cdn.steampipe.steamcontent.com",
+	}
+	for _, h := range mustProxySteamHosts {
+		if model.MatchCNDomain(h, model.DefaultCNDomainSuffixes) {
+			t.Fatalf("expected overseas Steam host %q NOT to match DefaultCNDomainSuffixes", h)
+		}
+	}
+
+	// 2. Verify TUN port-53 DNS hijack rule sits strictly AHEAD of ip_is_private: true (so 198.51.100.2:53
+	// never leaks out direct-nic), uses port:[53] instead of un-sniffed protocol:"dns", and keeps
+	// sing-box-runtime.json byte-identical when AutoTransitNodeID / LastCountry / LatencyMs change.
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.Proxies = []model.ResidentialProxy{
+		{
+			ID:          "res-us1",
+			Name:        "US Home",
+			Protocol:    "socks5",
+			Server:      "203.0.113.55",
+			Port:        10800,
+			LocalPort:   24710,
+			TransitMode: model.TransitModeAuto,
+		},
+	}
+	parsedNodes, _, _, _, pErr := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "HK BGP 中转"
+    type: socks5
+    server: 198.51.100.21
+    port: 1080
+  - name: "US Direct 01"
+    type: socks5
+    server: 198.51.100.22
+    port: 1080
+`, "sub-v233")
+	if pErr != nil {
+		t.Fatal(pErr)
+	}
+	cfg.Clash.Enabled = true
+	cfg.Clash.Mode = "rule"
+	cfg.Clash.ListenPort = 24720
+	cfg.Clash.Nodes = parsedNodes
+
+	workDir := t.TempDir()
+	env := netenv.EnvironmentSnapshot{
+		PhysicalInterface: "WLAN 2",
+		LocalSubnets:      []string{"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"},
+	}
+	sbBefore, err := singbox.BuildConfigWithWorkDir(cfg, env, true, 24701, 24703, "sec123", "MyHomeIP|198.51.100.1/30", workDir)
+	if err != nil {
+		t.Fatalf("BuildConfigWithWorkDir failed: %v", err)
+	}
+	rawBefore, err := json.MarshalIndent(sbBefore, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	routeObj := sbBefore["route"].(map[string]any)
+	rules := routeObj["rules"].([]map[string]any)
+	tunDNSHijackIdx := -1
+	ipPrivateIdx := -1
+	for i, r := range rules {
+		if r["ip_is_private"] == true && ipPrivateIdx < 0 {
+			ipPrivateIdx = i
+		}
+		if r["action"] == "hijack-dns" {
+			if r["protocol"] == "dns" {
+				t.Fatalf("found legacy un-sniffed protocol=dns rule at idx %d: %+v", i, r)
+			}
+			inbs, _ := r["inbound"].([]string)
+			ports, _ := r["port"].([]int)
+			_, hasProc := r["process_name"]
+			if !hasProc && len(inbs) == 1 && inbs[0] == "tun-myhomeip" && len(ports) == 1 && ports[0] == 53 {
+				tunDNSHijackIdx = i
+			}
+		}
+	}
+	if tunDNSHijackIdx < 0 || ipPrivateIdx < 0 || tunDNSHijackIdx >= ipPrivateIdx {
+		t.Fatalf("expected tun-myhomeip port-53 hijack-dns (idx=%d) strictly BEFORE ip_is_private (idx=%d):\n%s",
+			tunDNSHijackIdx, ipPrivateIdx, string(rawBefore))
+	}
+
+	inbounds := sbBefore["inbounds"].([]map[string]any)
+	wantStrict := runtime.GOOS == "windows"
+	if inbounds[0]["strict_route"] != wantStrict {
+		t.Fatalf("expected strict_route=%v on %s without corporate VPNTunnels, got %v", wantStrict, runtime.GOOS, inbounds[0]["strict_route"])
+	}
+
+	// Mutate runtime telemetry (AutoTransitNodeID, LastCountry, LatencyMs) as background silent patrol & speed tests do;
+	// generated JSON must remain byte-for-byte identical so WinTun is never destroyed/recreated!
+	cfgAfter := cfg
+	cfgAfter.Proxies = append([]model.ResidentialProxy(nil), cfg.Proxies...)
+	cfgAfter.Proxies[0].AutoTransitNodeID = cfg.Clash.Nodes[0].ID
+	cfgAfter.Proxies[0].LastCountry = "US"
+	cfgAfter.Clash.Nodes = append([]model.ClashNode(nil), cfg.Clash.Nodes...)
+	cfgAfter.Clash.Nodes[0].LatencyMs = 28
+	cfgAfter.Clash.Nodes[1].LatencyMs = 165
+
+	sbAfter, err := singbox.BuildConfigWithWorkDir(cfgAfter, env, true, 24701, 24703, "sec123", "MyHomeIP|198.51.100.1/30", workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAfter, err := json.MarshalIndent(sbAfter, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawBefore) != string(rawAfter) {
+		t.Fatalf("expected runtime patrol/latency updates NOT to alter sing-box-runtime.json hash!\nbefore:\n%s\nafter:\n%s",
+			string(rawBefore), string(rawAfter))
+	}
+
+	if sbBin := singbox.FindBinary(""); sbBin != "" {
+		chkPath := filepath.Join(workDir, "sb-v233-check.json")
+		_ = os.WriteFile(chkPath, rawBefore, 0o600)
+		if out, cErr := exec.Command(sbBin, "check", "-c", chkPath).CombinedOutput(); cErr != nil {
+			t.Fatalf("sing-box check failed: %s (%v)", string(out), cErr)
+		}
+	}
+
+	// 3. Verify ClosePassthroughConnections() (called on Clash node switch) does NOT sever active forced-direct tunnels!
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, aErr := echoLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	disp := intercept.NewDispatcher()
+	dispPort := singbox.PickFreeLoopbackPort(24750, map[int]bool{})
+	if err := disp.Start(dispPort); err != nil {
+		t.Fatal(err)
+	}
+	defer disp.Stop()
+	disp.SetBypassApps([]model.SeriesApp{{AppName: "SelfTest", AppPath: selfExe}})
+
+	c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", dispPort), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	echoAddr := echoLn.Addr().String()
+	_, _ = fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", echoAddr, echoAddr)
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("CONNECT failed: resp=%+v err=%v", resp, err)
+	}
+
+	// Simulate user switching Clash nodes while Steam CM / game tunnel is active
+	disp.ClosePassthroughConnections()
+
+	_, _ = io.WriteString(c, "STILL_ALIVE_AFTER_NODE_SWITCH")
+	reply := make([]byte, len("STILL_ALIVE_AFTER_NODE_SWITCH"))
+	if _, err := io.ReadFull(br, reply); err != nil || string(reply) != "STILL_ALIVE_AFTER_NODE_SWITCH" {
+		t.Fatalf("expected forced-direct tunnel to survive ClosePassthroughConnections(), got %q (err=%v)", string(reply), err)
+	}
+}

@@ -709,25 +709,11 @@ func detectSubnetsAndVPNTunnelsWindows(rows []mibIPForwardRow, physIfIdx int, ot
 		add(ep)
 	}
 
-	// Protect static /32 public gateway routes installed on physIfIdx by active VPN clients
-	if physIfIdx > 0 {
-		for _, r := range rows {
-			if int(r.ForwardIfIndex) != physIfIdx || r.ForwardDest == 0 || r.ForwardType != mibIPRouteTypeIndirect {
-				continue
-			}
-			mask := net.IPMask(uint32ToIPv4(r.ForwardMask))
-			ones, bits := mask.Size()
-			if bits != 32 || ones < 16 {
-				continue
-			}
-			dstIP := uint32ToIPv4(r.ForwardDest)
-			if dstIP == nil || dstIP.IsPrivate() || dstIP.IsLoopback() || dstIP.IsMulticast() || dstIP.IsLinkLocalUnicast() || isReservedProxyTunIP(dstIP) {
-				continue
-			}
-			cidr := (&net.IPNet{IP: dstIP.Mask(mask), Mask: mask}).String()
-			add(cidr)
-		}
-	}
+	// Note: Do NOT harvest dynamic /16../32 indirect routes on physIfIdx into LocalSubnets (tun.route_exclude_address)
+	// on Windows. HighPriorityTUNRoutes uses /9../2 prefixes, so any /16../32 route installed on physIfIdx by OpenVPN,
+	// corporate VPNs, or game accelerators (such as NetEase UU Accelerator rotating /32 node routes) ALREADY wins
+	// Longest-Prefix Match in the Windows IPv4 routing table natively — whereas embedding transient /32 routes into
+	// route_exclude_address alters sing-box-runtime.json's hash and needlessly tears down/recreates the WinTun adapter.
 
 	ifaces, _ := net.Interfaces()
 	vpnOwnerByIdx := map[int]string{}
