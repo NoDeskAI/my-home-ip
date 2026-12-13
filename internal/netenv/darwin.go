@@ -934,3 +934,8 @@ func setSystemProxyOS(enable bool, host string, port int, customBypass ...string
 	}
 	return nil
 }
+
+// UnregisterWindowsElevatedDaemonTask is a no-op on non-Windows platforms.
+func UnregisterWindowsElevatedDaemonTask() error {
+	return nil
+}

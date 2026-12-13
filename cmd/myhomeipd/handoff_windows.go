@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"my-home-ip/internal/netenv"
 	"my-home-ip/internal/singbox"
 )
 
@@ -36,9 +37,12 @@ func forceReclaimSameDirDaemon() {
 	singbox.ReapOtherSameDirDaemons("")
 }
 
-func preparePlatformStartup(_ bool, _, _, singboxBin string) {
+func preparePlatformStartup(elevateHandoff bool, configDir, userHome, singboxBin string) {
 	singbox.ReapOrphanedSingBox(singboxBin, 0)
 	if exe, err := os.Executable(); err == nil {
+		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
+			exe = resolved
+		}
 		dir := filepath.Dir(exe)
 		if entries, rErr := os.ReadDir(dir); rErr == nil {
 			for _, e := range entries {
@@ -48,6 +52,18 @@ func preparePlatformStartup(_ bool, _, _, singboxBin string) {
 						_ = os.Remove(filepath.Join(dir, e.Name()))
 					}
 				}
+			}
+		}
+		if netenv.IsPrivileged() && (elevateHandoff || netenv.IsWindowsElevatedDaemonTaskRegistered(exe)) {
+			sbPath := strings.TrimSpace(singboxBin)
+			if sbPath == "" {
+				cand := filepath.Join(dir, "sing-box.exe")
+				if _, sErr := os.Stat(cand); sErr == nil {
+					sbPath = cand
+				}
+			}
+			if regErr := netenv.RegisterWindowsElevatedDaemonTask(exe, configDir, userHome, sbPath); regErr != nil {
+				log.Printf("warn: register elevated scheduled task failed: %v", regErr)
 			}
 		}
 	}

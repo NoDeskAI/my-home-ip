@@ -30,7 +30,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "2.3.4"
+const DaemonVersion = "2.3.5"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -664,6 +664,9 @@ func (s *Server) handleDaemonShutdown(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
+	}
+	if r.URL.Query().Get("drop_privilege") == "1" {
+		_ = netenv.UnregisterWindowsElevatedDaemonTask()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	go func() {

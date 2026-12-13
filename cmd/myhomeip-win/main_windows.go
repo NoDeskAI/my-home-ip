@@ -25,7 +25,7 @@ import (
 	"my-home-ip/internal/procmap"
 )
 
-var appVersion = "2.3.4"
+var appVersion = "2.3.5"
 
 const (
 	wmDestroy        = 0x0002
@@ -441,10 +441,14 @@ func readLastDaemonLogLine(configDir string) string {
 }
 
 func (st *trayAppState) ensureDaemonRunning() bool {
-	return st.ensureDaemonRunningAllowSwitch(false)
+	return st.ensureDaemonRunningMode(false, true)
 }
 
 func (st *trayAppState) ensureDaemonRunningAllowSwitch(allowDuringSwitch bool) bool {
+	return st.ensureDaemonRunningMode(allowDuringSwitch, true)
+}
+
+func (st *trayAppState) ensureDaemonRunningMode(allowDuringSwitch bool, preferElevatedTask bool) bool {
 	if st.quitting.Load() || (!allowDuringSwitch && st.switchingPriv.Load()) {
 		return false
 	}
@@ -458,11 +462,31 @@ func (st *trayAppState) ensureDaemonRunningAllowSwitch(allowDuringSwitch bool) b
 		return false
 	}
 
-	// Spawn unprivileged myhomeipd.exe directly in background (CREATE_NO_WINDOW)
 	daemonExe := filepath.Join(st.exeDir, "myhomeipd.exe")
 	if _, err := os.Stat(daemonExe); err != nil {
 		return false
 	}
+
+	// If the user previously authorized Administrator mode, silently trigger the persisted
+	// Windows Scheduled Task so myhomeipd.exe starts elevated with zero UAC prompts.
+	if preferElevatedTask && netenv.IsWindowsElevatedDaemonTaskRegistered(daemonExe) {
+		if err := netenv.RunWindowsElevatedDaemonTask(); err == nil {
+			elevDeadline := time.Now().Add(5500 * time.Millisecond)
+			for time.Now().Before(elevDeadline) {
+				_, curAddr := readTokenAndAddr(st.configDir)
+				if curAddr != "" {
+					st.listenAddr = curAddr
+				}
+				if ok, priv := pingDaemon(st.listenAddr); ok {
+					st.daemonPrivileged.Store(priv)
+					return true
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
+		}
+	}
+
+	// Fallback: spawn unprivileged myhomeipd.exe directly in background (CREATE_NO_WINDOW)
 	args := []string{"--config-dir", st.configDir}
 	if st.userHome != "" {
 		args = append(args, "--user-home", st.userHome)
@@ -1104,7 +1128,51 @@ func (st *trayAppState) setDaemonPrivilege(wantEnable bool, notifyWeb bool) {
 				return
 			}
 
+			// Fast-path: if the elevated scheduled task is already registered for this binary,
+			// hand off silently via Task Scheduler without prompting UAC again.
+			if netenv.IsWindowsElevatedDaemonTaskRegistered(daemonExe) {
+				if tok != "" {
+					req, reqErr := http.NewRequest(http.MethodPost, "http://"+addr+"/api/daemon/shutdown", nil)
+					if reqErr == nil {
+						req.Header.Set("X-MyHomeIP-Token", tok)
+						cl := &http.Client{
+							Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+							Timeout:   1200 * time.Millisecond,
+						}
+						if resp, dErr := cl.Do(req); dErr == nil {
+							_ = resp.Body.Close()
+						}
+					}
+					waitFree := time.Now().Add(2500 * time.Millisecond)
+					for time.Now().Before(waitFree) {
+						if ok, _ := pingDaemon(addr); !ok {
+							break
+						}
+						time.Sleep(120 * time.Millisecond)
+					}
+				}
+				if netenv.RunWindowsElevatedDaemonTask() == nil {
+					taskDeadline := time.Now().Add(5500 * time.Millisecond)
+					for time.Now().Before(taskDeadline) {
+						_, curAddr := readTokenAndAddr(st.configDir)
+						if ok, priv := pingDaemon(curAddr); ok && priv {
+							st.daemonPrivileged.Store(true)
+							st.updateTrayTip()
+							newTok, _ := readTokenAndAddr(st.configDir)
+							if notifyWeb {
+								st.postPrivResultToWeb(true, "已启用管理员权限（支持 TUN 模式）", newTok)
+							} else if st.hwnd != 0 {
+								procPostMessageW.Call(st.hwnd, wmReloadPanelMsg, 0, 0)
+							}
+							return
+						}
+						time.Sleep(150 * time.Millisecond)
+					}
+				}
+			}
+
 			argParts := []string{
+				"--elevate-handoff",
 				"--wait-port-handoff",
 				"--config-dir", syscall.EscapeArg(st.configDir),
 			}
@@ -1226,12 +1294,13 @@ func (st *trayAppState) setDaemonPrivilege(wantEnable bool, notifyWeb bool) {
 			return
 		}
 
-		// Drop back to standard user mode: gracefully stop elevated daemon and respawn unelevated from tray
+		// Drop back to standard user mode: ask elevated daemon to unregister persistent scheduled task,
+		// shut down cleanly, and respawn unelevated from tray.
 		if tok != "" {
-			req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/daemon/shutdown", nil)
+			req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/daemon/shutdown?drop_privilege=1", nil)
 			if err == nil {
 				req.Header.Set("X-MyHomeIP-Token", tok)
-				cl := &http.Client{Timeout: 1800 * time.Millisecond}
+				cl := &http.Client{Timeout: 2500 * time.Millisecond}
 				if resp, dErr := cl.Do(req); dErr == nil {
 					_ = resp.Body.Close()
 				}
@@ -1244,7 +1313,7 @@ func (st *trayAppState) setDaemonPrivilege(wantEnable bool, notifyWeb bool) {
 			}
 			time.Sleep(150 * time.Millisecond)
 		}
-		ok := st.ensureDaemonRunningAllowSwitch(true)
+		ok := st.ensureDaemonRunningMode(true, false)
 		st.updateTrayTip()
 		newTok, _ := readTokenAndAddr(st.configDir)
 		if ok {
@@ -1718,15 +1787,16 @@ func runUninstall(exePath, exeDir, stage2Dir string) {
 	cfgDir := netenv.DefaultConfigDir(userHome)
 	tok, addr := readTokenAndAddr(cfgDir)
 	if tok != "" {
-		req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/daemon/shutdown", nil)
+		req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/daemon/shutdown?drop_privilege=1", nil)
 		if err == nil {
 			req.Header.Set("X-MyHomeIP-Token", tok)
-			cl := &http.Client{Timeout: 1200 * time.Millisecond}
+			cl := &http.Client{Timeout: 1800 * time.Millisecond}
 			if resp, dErr := cl.Do(req); dErr == nil {
 				_ = resp.Body.Close()
 			}
 		}
 	}
+	_ = netenv.UnregisterWindowsElevatedDaemonTask()
 	for _, img := range []string{"MyHomeIP.exe", "myhomeipd.exe", "sing-box.exe"} {
 		k := exec.Command("taskkill.exe", "/IM", img, "/F")
 		netenv.HideSubprocessWindow(k)

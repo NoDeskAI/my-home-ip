@@ -26,7 +26,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-var setupVersion = "2.3.4"
+var setupVersion = "2.3.5"
 
 //go:embed payload/*
 var embeddedPayloadFS embed.FS
@@ -74,6 +74,11 @@ func isTCPAddrListening(addr string) bool {
 }
 
 func stopRunningProcesses(installDir string) {
+	// Stop tray shell first so its supervisor does not respawn myhomeipd.exe during upgrade extraction
+	killTray := exec.Command("taskkill.exe", "/IM", "MyHomeIP.exe", "/F")
+	netenv.HideSubprocessWindow(killTray)
+	_ = killTray.Run()
+
 	userHome, _ := os.UserHomeDir()
 	cfgDir := netenv.DefaultConfigDir(userHome)
 	listenAddr := "127.0.0.1:21899"

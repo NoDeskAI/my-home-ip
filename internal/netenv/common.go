@@ -765,3 +765,160 @@ func detectClashMixedPortFromPaths(candidates []string, ownPortMin, ownPortMax i
 	}
 	return 0
 }
+
+// WindowsElevatedDaemonTaskName is the Windows Task Scheduler task name used to persist
+// one-time UAC Administrator authorization across future MyHomeIP launches without UAC prompts.
+const WindowsElevatedDaemonTaskName = "MyHomeIP_ElevatedDaemon"
+
+var winTaskXMLEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	`"`, "&quot;",
+	"'", "&apos;",
+)
+
+var winTaskXMLUnescaper = strings.NewReplacer(
+	"&quot;", `"`,
+	"&apos;", "'",
+	"&lt;", "<",
+	"&gt;", ">",
+	"&amp;", "&",
+)
+
+// EscapeWindowsCmdArg quotes a command-line argument following Windows CommandLineToArgvW rules.
+func EscapeWindowsCmdArg(s string) string {
+	if len(s) == 0 {
+		return `""`
+	}
+	needsQuote := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '"' {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	b.WriteByte('"')
+	slashes := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			slashes++
+		case '"':
+			for ; slashes > 0; slashes-- {
+				b.WriteString(`\\`)
+			}
+			b.WriteString(`\"`)
+		default:
+			for ; slashes > 0; slashes-- {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(s[i])
+		}
+	}
+	for ; slashes > 0; slashes-- {
+		b.WriteString(`\\`)
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// BuildWindowsElevatedTaskXML constructs a Windows Task Scheduler 1.2 XML definition that runs
+// myhomeipd.exe in the interactive user's session with HighestAvailable privileges on demand.
+func BuildWindowsElevatedTaskXML(userID, daemonExe, configDir, userHome, singboxBin string) string {
+	var argParts []string
+	argParts = append(argParts, "--wait-port-handoff")
+	if strings.TrimSpace(configDir) != "" {
+		argParts = append(argParts, "--config-dir", EscapeWindowsCmdArg(strings.TrimSpace(configDir)))
+	}
+	if strings.TrimSpace(userHome) != "" {
+		argParts = append(argParts, "--user-home", EscapeWindowsCmdArg(strings.TrimSpace(userHome)))
+	}
+	if strings.TrimSpace(singboxBin) != "" {
+		argParts = append(argParts, "--singbox-bin", EscapeWindowsCmdArg(strings.TrimSpace(singboxBin)))
+	}
+	argsStr := strings.Join(argParts, " ")
+
+	cleanExe := strings.TrimSpace(daemonExe)
+	workDir := ""
+	if idx := strings.LastIndexAny(cleanExe, `\/`); idx > 0 {
+		workDir = cleanExe[:idx]
+		if len(workDir) == 2 && workDir[1] == ':' {
+			workDir += `\`
+		}
+	}
+
+	var workDirTag string
+	if workDir != "" {
+		workDirTag = "\n      <WorkingDirectory>" + winTaskXMLEscaper.Replace(workDir) + "</WorkingDirectory>"
+	}
+
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>MyHomeIP Elevated Daemon</Description>
+    <URI>\%s</URI>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>%s</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Triggers />
+  <Actions Context="Author">
+    <Exec>
+      <Command>%s</Command>
+      <Arguments>%s</Arguments>%s
+    </Exec>
+  </Actions>
+</Task>`,
+		WindowsElevatedDaemonTaskName,
+		winTaskXMLEscaper.Replace(strings.TrimSpace(userID)),
+		winTaskXMLEscaper.Replace(cleanExe),
+		winTaskXMLEscaper.Replace(argsStr),
+		workDirTag,
+	)
+}
+
+// ExtractWindowsTaskXMLCommand extracts and unescapes the <Command> executable path from schtasks XML output.
+func ExtractWindowsTaskXMLCommand(xmlText string) string {
+	lower := strings.ToLower(xmlText)
+	start := strings.Index(lower, "<command>")
+	if start < 0 {
+		return ""
+	}
+	start += len("<command>")
+	endRel := strings.Index(lower[start:], "</command>")
+	if endRel < 0 {
+		return ""
+	}
+	rawCmd := strings.TrimSpace(xmlText[start : start+endRel])
+	rawCmd = winTaskXMLUnescaper.Replace(rawCmd)
+	return strings.Trim(strings.TrimSpace(rawCmd), `"`)
+}

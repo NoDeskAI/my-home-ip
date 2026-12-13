@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -5443,5 +5444,160 @@ proxies:
 		if out, cErr := exec.Command(sbBin, "check", "-c", chkPath).CombinedOutput(); cErr != nil {
 			t.Fatalf("sing-box check failed: %s (%v)", string(out), cErr)
 		}
+	}
+}
+
+func TestV235TarkovLauncherBuildBypassAndElevatedTaskXML(t *testing.T) {
+	// 1. Verify WindowsAppInstallDir steps up across launcher/build/binaries/win64 without stepping into shared containers
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   `H:\SteamLibrary\steamapps\common\Escape from Tarkov\launcher\BsgLauncher.exe`,
+			want: `h:\steamlibrary\steamapps\common\escape from tarkov\`,
+		},
+		{
+			in:   `H:\SteamLibrary\steamapps\common\Escape from Tarkov\build\EscapeFromTarkov.exe`,
+			want: `h:\steamlibrary\steamapps\common\escape from tarkov\`,
+		},
+		{
+			in:   `D:\Escape from Tarkov\launcher\BsgLauncher.exe`,
+			want: `d:\escape from tarkov\`,
+		},
+		{
+			in:   `H:\SteamLibrary\steamapps\common\PUBG\TslGame\Binaries\Win64\TslGame.exe`,
+			want: `h:\steamlibrary\steamapps\common\pubg\tslgame\`,
+		},
+		{
+			in:   `H:\SteamLibrary\steamapps\common\Dota 2\game\bin\win64\dota2.exe`,
+			want: `h:\steamlibrary\steamapps\common\dota 2\`,
+		},
+		{
+			in:   `H:\SteamLibrary\steamapps\common\Game\Game.exe`,
+			want: `h:\steamlibrary\steamapps\common\game\`,
+		},
+		{
+			in:   `D:\Games\Launcher\foo.exe`,
+			want: `d:\games\launcher\`,
+		},
+		{
+			in:   `C:\Users\Alice\bin\tool.exe`,
+			want: `c:\users\alice\bin\`,
+		},
+		{
+			in:   `C:\Windows\System32\curl.exe`,
+			want: ``,
+		},
+	}
+	for _, tc := range cases {
+		if got := procmap.WindowsAppInstallDir(tc.in); got != tc.want {
+			t.Fatalf("WindowsAppInstallDir(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 2. Verify selecting BsgLauncher.exe automatically bypasses EscapeFromTarkov.exe, EscapeFromTarkov_BE.exe,
+	// and BEService_x64.exe in both Dispatcher (MatchesBypassApps) and sing-box TUN (process_path_regex),
+	// while NOT matching sibling Steam games!
+	bypass := []model.SeriesApp{
+		{
+			AppName: "BsgLauncher",
+			AppPath: `H:\SteamLibrary\steamapps\common\Escape from Tarkov\launcher\BsgLauncher.exe`,
+		},
+	}
+	mustMatch := []procmap.ProcessInfo{
+		{ProcessName: "BsgLauncher.exe", ExecPath: `H:\SteamLibrary\steamapps\common\Escape from Tarkov\launcher\BsgLauncher.exe`},
+		{ProcessName: "EscapeFromTarkov.exe", ExecPath: `H:\SteamLibrary\steamapps\common\Escape from Tarkov\build\EscapeFromTarkov.exe`},
+		{ProcessName: "EscapeFromTarkov_BE.exe", ExecPath: `H:\SteamLibrary\steamapps\common\Escape from Tarkov\build\EscapeFromTarkov_BE.exe`},
+		{ProcessName: "BEService_x64.exe", ExecPath: `H:\SteamLibrary\steamapps\common\Escape from Tarkov\build\BattlEye\BEService_x64.exe`},
+	}
+	for _, pi := range mustMatch {
+		if ok, _ := procmap.MatchesBypassApps(pi, bypass); !ok {
+			t.Fatalf("expected MatchesBypassApps=true for %+v", pi)
+		}
+	}
+	mustNotMatch := []procmap.ProcessInfo{
+		{ProcessName: "dota2.exe", ExecPath: `H:\SteamLibrary\steamapps\common\Dota 2\game\bin\win64\dota2.exe`},
+		{ProcessName: "steam.exe", ExecPath: `C:\Program Files (x86)\Steam\steam.exe`},
+	}
+	for _, pi := range mustNotMatch {
+		if ok, _ := procmap.MatchesBypassApps(pi, bypass); ok {
+			t.Fatalf("expected MatchesBypassApps=false for sibling/unrelated app %+v", pi)
+		}
+	}
+
+	parsedNodes, _, _, _, err := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "SG-1"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+`, "sub-v235")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.BypassApps = bypass
+	cfg.Clash.Enabled = true
+	cfg.Clash.Nodes = parsedNodes
+	workDir := t.TempDir()
+	env := netenv.EnvironmentSnapshot{
+		PhysicalInterface: "WLAN 2",
+		LocalSubnets:      []string{"127.0.0.0/8", "192.168.0.0/16"},
+	}
+	sbMap, err := singbox.BuildConfigWithWorkDir(cfg, env, true, 24811, 24813, "sec789", "MyHomeIP|198.51.100.1/30", workDir)
+	if err != nil {
+		t.Fatalf("BuildConfigWithWorkDir failed: %v", err)
+	}
+	routeRules := sbMap["route"].(map[string]any)["rules"].([]map[string]any)
+	matchedTarkovInTUN := false
+	for _, rr := range routeRules {
+		if rr["outbound"] != "direct-nic" {
+			continue
+		}
+		rxs, ok := rr["process_path_regex"].([]string)
+		if !ok {
+			continue
+		}
+		for _, rx := range rxs {
+			re, rErr := regexp.Compile(rx)
+			if rErr != nil {
+				t.Fatalf("invalid process_path_regex %q: %v", rx, rErr)
+			}
+			if re.MatchString(`H:\SteamLibrary\steamapps\common\Escape from Tarkov\build\EscapeFromTarkov.exe`) {
+				matchedTarkovInTUN = true
+			}
+			if re.MatchString(`H:\SteamLibrary\steamapps\common\Dota 2\game\bin\win64\dota2.exe`) {
+				t.Fatalf("process_path_regex %q unexpectedly matched sibling game Dota 2", rx)
+			}
+		}
+	}
+	if !matchedTarkovInTUN {
+		t.Fatalf("expected TUN direct-nic process_path_regex to match build\\EscapeFromTarkov.exe")
+	}
+
+	// 3. Verify Windows persistent elevated Scheduled Task XML builder & <Command> parser
+	exePath := `C:\Users\张三 & Admin\AppData\Local\Programs\MyHomeIP\myhomeipd.exe`
+	cfgPath := `C:\Users\张三 & Admin\AppData\Roaming\MyHomeIP`
+	homePath := `C:\Users\张三 & Admin`
+	sbPath := `C:\Users\张三 & Admin\AppData\Local\Programs\MyHomeIP\sing-box.exe`
+	xmlText := netenv.BuildWindowsElevatedTaskXML("S-1-5-21-1000-2000-3000-500", exePath, cfgPath, homePath, sbPath)
+	for _, requiredFragment := range []string{
+		"<RunLevel>HighestAvailable</RunLevel>",
+		"<LogonType>InteractiveToken</LogonType>",
+		"<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>",
+		"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+		"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+		"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+		"--wait-port-handoff",
+	} {
+		if !strings.Contains(xmlText, requiredFragment) {
+			t.Fatalf("task XML missing %q:\n%s", requiredFragment, xmlText)
+		}
+	}
+	if gotCmd := netenv.ExtractWindowsTaskXMLCommand(xmlText); gotCmd != exePath {
+		t.Fatalf("ExtractWindowsTaskXMLCommand = %q, want %q", gotCmd, exePath)
 	}
 }

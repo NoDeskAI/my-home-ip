@@ -3,17 +3,23 @@
 package netenv
 
 import (
+	"context"
+	"encoding/binary"
 	"fmt"
 	"io/fs"
 	"math"
 	"net"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -45,6 +51,7 @@ var (
 	modKernel32              = syscall.NewLazyDLL("kernel32.dll")
 	procGetCurrentProcess    = modKernel32.NewProc("GetCurrentProcess")
 	procCloseHandle          = modKernel32.NewProc("CloseHandle")
+	procMultiByteToWideChar  = modKernel32.NewProc("MultiByteToWideChar")
 
 	modWininet               = syscall.NewLazyDLL("wininet.dll")
 	procInternetSetOptionW   = modWininet.NewProc("InternetSetOptionW")
@@ -1035,4 +1042,164 @@ func setSystemProxyOS(enable bool, host string, port int, customBypass ...string
 func notifyWinINetProxyChanged() {
 	_, _, _ = procInternetSetOptionW.Call(0, internetOptionSettingsChanged, 0, 0)
 	_, _, _ = procInternetSetOptionW.Call(0, internetOptionRefresh, 0, 0)
+}
+
+func encodeUTF16LEWithBOM(s string) []byte {
+	u16 := utf16.Encode([]rune(s))
+	buf := make([]byte, 2+len(u16)*2)
+	buf[0] = 0xFF
+	buf[1] = 0xFE
+	for i, v := range u16 {
+		binary.LittleEndian.PutUint16(buf[2+i*2:], v)
+	}
+	return buf
+}
+
+func decodeWindowsCLIOutput(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		n := (len(raw) - 2) / 2
+		u16 := make([]uint16, n)
+		for i := 0; i < n; i++ {
+			u16[i] = binary.LittleEndian.Uint16(raw[2+i*2:])
+		}
+		return string(utf16.Decode(u16))
+	}
+	if utf8.Valid(raw) {
+		return string(raw)
+	}
+	// Convert active Windows ANSI codepage (e.g. CP936/GBK) via MultiByteToWideChar(CP_ACP=0)
+	const cpACP = 0
+	r1, _, _ := procMultiByteToWideChar.Call(
+		cpACP,
+		0,
+		uintptr(unsafe.Pointer(&raw[0])),
+		uintptr(len(raw)),
+		0,
+		0,
+	)
+	if r1 == 0 {
+		return string(raw)
+	}
+	wbuf := make([]uint16, int(r1))
+	r2, _, _ := procMultiByteToWideChar.Call(
+		cpACP,
+		0,
+		uintptr(unsafe.Pointer(&raw[0])),
+		uintptr(len(raw)),
+		uintptr(unsafe.Pointer(&wbuf[0])),
+		r1,
+	)
+	if r2 == 0 {
+		return string(raw)
+	}
+	return string(utf16.Decode(wbuf[:int(r2)]))
+}
+
+func resolveCurrentWindowsUserID() string {
+	if u, err := user.Current(); err == nil && u != nil {
+		if sid := strings.TrimSpace(u.Uid); sid != "" {
+			return sid
+		}
+		if uname := strings.TrimSpace(u.Username); uname != "" {
+			return uname
+		}
+	}
+	if uname := strings.TrimSpace(os.Getenv("USERNAME")); uname != "" {
+		if dom := strings.TrimSpace(os.Getenv("USERDOMAIN")); dom != "" {
+			return dom + `\` + uname
+		}
+		return uname
+	}
+	return ""
+}
+
+// RegisterWindowsElevatedDaemonTask creates or updates the MyHomeIP_ElevatedDaemon scheduled task
+// so future MyHomeIP launches can start myhomeipd.exe elevated without repeated UAC prompts.
+func RegisterWindowsElevatedDaemonTask(daemonExe, configDir, userHome, singboxBin string) error {
+	cleanExe := filepath.Clean(strings.TrimSpace(daemonExe))
+	if cleanExe == "" || cleanExe == "." {
+		return fmt.Errorf("empty daemon executable path")
+	}
+	userID := resolveCurrentWindowsUserID()
+	if userID == "" {
+		return fmt.Errorf("unable to resolve current Windows user SID")
+	}
+	xmlText := BuildWindowsElevatedTaskXML(userID, cleanExe, configDir, userHome, singboxBin)
+
+	tmpFile, err := os.CreateTemp("", "myhomeip-task-*.xml")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, wErr := tmpFile.Write(encodeUTF16LEWithBOM(xmlText)); wErr != nil {
+		_ = tmpFile.Close()
+		return wErr
+	}
+	if cErr := tmpFile.Close(); cErr != nil {
+		return cErr
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "schtasks.exe", "/Create", "/TN", WindowsElevatedDaemonTaskName, "/XML", tmpPath, "/F")
+	HideSubprocessWindow(cmd)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		return fmt.Errorf("schtasks /Create failed: %w (%s)", runErr, strings.TrimSpace(decodeWindowsCLIOutput(out)))
+	}
+	return nil
+}
+
+// IsWindowsElevatedDaemonTaskRegistered reports whether MyHomeIP_ElevatedDaemon exists in Windows Task Scheduler
+// and (when expectDaemonExe is non-empty) points to expectDaemonExe.
+func IsWindowsElevatedDaemonTaskRegistered(expectDaemonExe string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "schtasks.exe", "/Query", "/TN", WindowsElevatedDaemonTaskName, "/XML")
+	HideSubprocessWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return false
+	}
+	xmlText := decodeWindowsCLIOutput(out)
+	registeredCmd := ExtractWindowsTaskXMLCommand(xmlText)
+	if registeredCmd == "" {
+		return false
+	}
+	expect := strings.TrimSpace(expectDaemonExe)
+	if expect == "" {
+		return true
+	}
+	return strings.EqualFold(filepath.Clean(registeredCmd), filepath.Clean(expect))
+}
+
+// RunWindowsElevatedDaemonTask triggers MyHomeIP_ElevatedDaemon silently via Windows Task Scheduler (zero UAC).
+func RunWindowsElevatedDaemonTask() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "schtasks.exe", "/Run", "/TN", WindowsElevatedDaemonTaskName)
+	HideSubprocessWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("schtasks /Run failed: %w (%s)", err, strings.TrimSpace(decodeWindowsCLIOutput(out)))
+	}
+	return nil
+}
+
+// UnregisterWindowsElevatedDaemonTask removes MyHomeIP_ElevatedDaemon when the user disables Administrator mode or uninstalls.
+func UnregisterWindowsElevatedDaemonTask() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "schtasks.exe", "/Delete", "/TN", WindowsElevatedDaemonTaskName, "/F")
+	HideSubprocessWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("schtasks /Delete failed: %w (%s)", err, strings.TrimSpace(decodeWindowsCLIOutput(out)))
+	}
+	return nil
 }

@@ -101,6 +101,28 @@ func ExtractOuterAppBundle(execPath string) (bundlePath, displayName string) {
 	return "", path.Base(clean)
 }
 
+func isSharedWindowsContainerDir(name string) bool {
+	switch name {
+	case "system32", "syswow64", "windows", "windowsapps",
+		"program files", "program files (x86)", "programs",
+		"downloads", "desktop", "documents", "temp", "tmp",
+		"local", "roaming", "users", "appdata",
+		"common", "steamapps", "steamlibrary", "games":
+		return true
+	default:
+		return false
+	}
+}
+
+func isWindowsAppStepUpSubdir(name string) bool {
+	switch name {
+	case "bin", "binaries", "client", "launcher", "build", "win64", "win32", "x64", "x86", "game":
+		return true
+	default:
+		return false
+	}
+}
+
 // WindowsAppInstallDir returns the normalized lowercase directory prefix (with trailing '\')
 // if a Windows executable resides in its own dedicated application directory rather than a shared system/user folder.
 func WindowsAppInstallDir(appPath string) string {
@@ -125,25 +147,29 @@ func WindowsAppInstallDir(appPath string) string {
 		return ""
 	}
 	leaf := parts[len(parts)-1]
-	switch leaf {
-	case "system32", "syswow64", "windows", "windowsapps", "downloads", "desktop", "documents", "temp", "tmp", "local", "roaming", "programs":
+	if isSharedWindowsContainerDir(leaf) {
 		return ""
-	case "bin", "client":
-		// Step up to parent app directory for layouts like "Android Studio\bin\studio64.exe" or "Google Earth Pro\client\googleearth.exe"
-		if len(parts) >= 4 {
-			parent := parts[len(parts)-2]
-			switch parent {
-			case "windows", "program files", "program files (x86)", "programs", "local", "roaming", "users", "appdata":
-			default:
-				return strings.Join(parts[:len(parts)-1], `\`) + `\`
-			}
+	}
+	// Step up through dedicated binary/launcher/build subdirectories (up to 3 levels, e.g.
+	// "Escape from Tarkov\launcher\BsgLauncher.exe" -> "Escape from Tarkov\",
+	// "Android Studio\bin\studio64.exe" -> "Android Studio\",
+	// "TslGame\Binaries\Win64\TslGame.exe" -> "TslGame\") without stepping into shared containers.
+	for step := 0; step < 3 && len(parts) >= 3 && isWindowsAppStepUpSubdir(parts[len(parts)-1]); step++ {
+		parent := parts[len(parts)-2]
+		if isSharedWindowsContainerDir(parent) {
+			break
 		}
+		if len(parts)-1 == 3 && parts[1] == "users" {
+			// Never step up into a user profile root like "c:\users\alice"
+			break
+		}
+		parts = parts[:len(parts)-1]
 	}
 	if len(parts) == 3 && parts[1] == "users" {
 		// e.g. "c:\users\alice"
 		return ""
 	}
-	return lowerDir + `\`
+	return strings.Join(parts, `\`) + `\`
 }
 
 // MatchesBypassApps reports whether a resolved client process (ProcessInfo) matches any user-configured
