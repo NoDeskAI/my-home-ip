@@ -883,6 +883,9 @@ func isSafeCNOrPrivateHost(host string, bypassDomains []string, domainGroups []m
 	if model.MatchCustomDirectHost(h, customRules) {
 		return true
 	}
+	if !model.IsDomainOverriddenByCustomNonDirect(h, customRules) && model.MatchDomainSuffixList(h, model.BuiltInDirectServiceDomains) {
+		return true
+	}
 	return model.MatchCNDomain(h, cnDomains)
 }
 
