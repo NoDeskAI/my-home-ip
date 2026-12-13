@@ -58,6 +58,7 @@ var (
 
 	modIPHlpAPI           = syscall.NewLazyDLL("iphlpapi.dll")
 	procGetIpForwardTable = modIPHlpAPI.NewProc("GetIpForwardTable")
+	procGetPerAdapterInfo = modIPHlpAPI.NewProc("GetPerAdapterInfo")
 
 	modDnsAPI                 = syscall.NewLazyDLL("dnsapi.dll")
 	procDnsFlushResolverCache = modDnsAPI.NewProc("DnsFlushResolverCache")
@@ -598,6 +599,7 @@ func detectOS(ownPortMin, ownPortMax int, userHome string) EnvironmentSnapshot {
 	return EnvironmentSnapshot{
 		PhysicalInterface: physNIC,
 		PhysicalIPv4:      interfacePrimaryIPv4(physNIC),
+		PhysicalDNS:       detectPhysicalDNSWindows(physIfIdx, physNIC),
 		LocalSubnets:      localSubnets,
 		VPNTunnels:        vpnTunnels,
 		SystemProxy:       detectSystemProxyWindows(ownPortMin, ownPortMax),
@@ -1202,4 +1204,81 @@ func UnregisterWindowsElevatedDaemonTask() error {
 		return fmt.Errorf("schtasks /Delete failed: %w (%s)", err, strings.TrimSpace(decodeWindowsCLIOutput(out)))
 	}
 	return nil
+}
+
+type winIPAddrString struct {
+	Next      *winIPAddrString
+	IpAddress [16]byte
+	IpMask    [16]byte
+	Context   uint32
+}
+
+type winIPPerAdapterInfo struct {
+	AutoconfigEnabled uint32
+	AutoconfigActive  uint32
+	CurrentDnsServer  *winIPAddrString
+	DnsServerList     winIPAddrString
+}
+
+// Compile-time ABI checks for Win64 IP_ADDR_STRING (48 bytes) & IP_PER_ADAPTER_INFO (64 bytes).
+var (
+	_ [48]byte = [unsafe.Sizeof(winIPAddrString{})]byte{}
+	_ [64]byte = [unsafe.Sizeof(winIPPerAdapterInfo{})]byte{}
+)
+
+func detectPhysicalDNSWindows(physIfIdx int, physNIC string) []string {
+	if physIfIdx <= 0 && physNIC != "" {
+		if ifi, err := net.InterfaceByName(physNIC); err == nil {
+			physIfIdx = ifi.Index
+		}
+	}
+	if physIfIdx <= 0 || procGetPerAdapterInfo.Find() != nil {
+		return nil
+	}
+	var bufLen uint32
+	r1, _, _ := procGetPerAdapterInfo.Call(uintptr(physIfIdx), 0, uintptr(unsafe.Pointer(&bufLen)))
+	if r1 != errorInsufficientBuffer || bufLen < uint32(unsafe.Sizeof(winIPPerAdapterInfo{})) || bufLen > 65536 {
+		return nil
+	}
+	buf := make([]byte, bufLen)
+	r2, _, _ := procGetPerAdapterInfo.Call(uintptr(physIfIdx), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&bufLen)))
+	if r2 != 0 {
+		return nil
+	}
+	info := (*winIPPerAdapterInfo)(unsafe.Pointer(&buf[0]))
+	var rawIPs []string
+	cur := &info.DnsServerList
+	for steps := 0; cur != nil && steps < 16; steps++ {
+		s := readASCIIZAt(cur.IpAddress[:], 0)
+		if s != "" {
+			rawIPs = append(rawIPs, s)
+		}
+		cur = cur.Next
+	}
+	return SanitizePhysicalDNS(rawIPs)
+}
+
+func bindSocketToInterfaceControl(physNIC string) func(network, address string, c syscall.RawConn) error {
+	clean := strings.TrimSpace(physNIC)
+	if clean == "" {
+		return nil
+	}
+	ifi, err := net.InterfaceByName(clean)
+	if err != nil || ifi.Index <= 0 {
+		return nil
+	}
+	// MSDN IP_UNICAST_IF (31): 4-byte interface index in network byte order (big-endian).
+	var idxBE [4]byte
+	binary.BigEndian.PutUint32(idxBE[:], uint32(ifi.Index))
+	optVal := int(binary.LittleEndian.Uint32(idxBE[:]))
+	const winIPUnicastIf = 31
+	return func(_, _ string, c syscall.RawConn) error {
+		var sockErr error
+		if cErr := c.Control(func(fd uintptr) {
+			sockErr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, winIPUnicastIf, optVal)
+		}); cErr != nil {
+			return cErr
+		}
+		return sockErr
+	}
 }

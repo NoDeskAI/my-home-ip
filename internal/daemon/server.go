@@ -30,7 +30,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "2.3.8"
+const DaemonVersion = "2.3.9"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -54,15 +54,20 @@ type Server struct {
 	autoTransitMu       sync.Mutex
 	autoTransitWakeCh   chan struct{}
 	lastAutoTransitUnix atomic.Int64
+	directDNSWakeCh     chan struct{}
+	dohUnreachable      atomic.Bool
+	dohNetworkChanged   atomic.Bool
+	dohFailStreak       atomic.Int32
 	connSampleMu        sync.Mutex
-	seenConnIDs   map[string]int64
-	lastSampleMs  int64
-	monitor       *MonitorTracker
-	updater       *Updater
-	lastError       string
-	lastPhysicalNIC string
-	bootingCh       chan struct{}
-	stopCh          chan struct{}
+	seenConnIDs         map[string]int64
+	lastSampleMs        int64
+	monitor             *MonitorTracker
+	updater             *Updater
+	lastError           string
+	lastPhysicalNIC     string
+	lastPhysicalIPv4    string
+	bootingCh           chan struct{}
+	stopCh              chan struct{}
 }
 
 func NewServer(store *model.Store, singboxBin, userHome string) *Server {
@@ -86,6 +91,7 @@ func NewServer(store *model.Store, singboxBin, userHome string) *Server {
 		seenConnIDs:       map[string]int64{},
 		monitor:           newMonitorTracker(),
 		autoTransitWakeCh: make(chan struct{}, 1),
+		directDNSWakeCh:   make(chan struct{}, 1),
 		stopCh:            make(chan struct{}),
 	}
 	s.updater = newUpdater(s)
@@ -149,8 +155,82 @@ func (s *Server) StartBackgroundWatcher() error {
 	}()
 	go s.subscriptionAutoRefreshLoop()
 	go s.autoTransitRefreshLoop()
+	go s.directDNSPatrolLoop()
 	go s.updateAutoCheckLoop()
 	return nil
+}
+
+func (s *Server) wakeDirectDNSLoop() {
+	select {
+	case s.directDNSWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) directDNSPatrolLoop() {
+	initialProbed := false
+	waitDur := 1500 * time.Millisecond
+
+	for {
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-s.stopCh:
+			timer.Stop()
+			return
+		case <-s.directDNSWakeCh:
+			timer.Stop()
+		case <-timer.C:
+		}
+
+		cfg := s.store.Snapshot()
+		if model.EffectiveDirectDNSMode(cfg) != model.DirectDNSModeAuto {
+			s.dohFailStreak.Store(0)
+			waitDur = 60 * time.Second
+			continue
+		}
+
+		s.mu.Lock()
+		physNIC := s.lastPhysicalNIC
+		s.mu.Unlock()
+		if physNIC == "" {
+			env := netenv.Detect(21899, 21999, s.userHome)
+			physNIC = env.PhysicalInterface
+			if physNIC != "" {
+				s.mu.Lock()
+				s.lastPhysicalNIC = physNIC
+				s.lastPhysicalIPv4 = env.PhysicalIPv4
+				s.mu.Unlock()
+			}
+		}
+
+		ok := netenv.ProbeDirectDoH(context.Background(), physNIC)
+		netSwitched := s.dohNetworkChanged.Swap(false)
+		firstRun := !initialProbed
+		initialProbed = true
+
+		if ok {
+			s.dohFailStreak.Store(0)
+			if s.dohUnreachable.Swap(false) {
+				_ = s.Reconcile()
+				netenv.FlushSystemDNSCache()
+			}
+			waitDur = 60 * time.Second
+			continue
+		}
+
+		streak := s.dohFailStreak.Add(1)
+		// Degrade immediately on initial boot into a Captive Portal/restricted LAN or right after a physical NIC/Wi-Fi switch;
+		// during steady-state operation on the same NIC, require 2 consecutive failures (with a fast 4s confirm retry) to avoid WinTun flap.
+		if firstRun || netSwitched || streak >= 2 {
+			if !s.dohUnreachable.Swap(true) {
+				_ = s.Reconcile()
+				netenv.FlushSystemDNSCache()
+			}
+			waitDur = 12 * time.Second
+		} else {
+			waitDur = 4 * time.Second
+		}
+	}
 }
 
 func (s *Server) wakeAutoTransitLoop() {
@@ -517,9 +597,17 @@ func (s *Server) Reconcile() error {
 	env := netenv.Detect(21899, 21999, s.userHome)
 	if env.PhysicalInterface != "" {
 		s.mu.Lock()
+		prevNIC := s.lastPhysicalNIC
+		prevIP := s.lastPhysicalIPv4
 		s.lastPhysicalNIC = env.PhysicalInterface
+		s.lastPhysicalIPv4 = env.PhysicalIPv4
 		s.mu.Unlock()
+		if prevNIC != "" && (prevNIC != env.PhysicalInterface || prevIP != env.PhysicalIPv4) {
+			s.dohNetworkChanged.Store(true)
+			s.wakeDirectDNSLoop()
+		}
 	}
+	env.DirectDoHUnreachable = s.dohUnreachable.Load()
 
 	if err := s.disp.Start(cfg.DispatcherPort); err != nil {
 		return err
@@ -905,8 +993,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if env.PhysicalInterface != "" {
 		s.mu.Lock()
 		s.lastPhysicalNIC = env.PhysicalInterface
+		s.lastPhysicalIPv4 = env.PhysicalIPv4
 		s.mu.Unlock()
 	}
+	env.DirectDoHUnreachable = s.dohUnreachable.Load()
+	_, effectiveDirectDNS := singbox.ResolveDirectDNSServer(cfg, env)
 	sysManaged, sysPort := netenv.IsSystemProxyInRange(21899, 21999)
 	clashActive := cfg.Clash.Enabled && len(cfg.Clash.Nodes) > 0
 	tunActive := s.privileged && s.sb.TUNRunning() &&
@@ -926,6 +1017,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	lastErr := s.getLastError()
 	resRuntimeErrs, clashRuntimeErr := s.monitor.ActiveRuntimeErrors(time.Now().Unix())
 	scrubbed := scrubConfigPasswords(cfg)
+	scrubbed.DirectDNSMode = model.EffectiveDirectDNSMode(cfg)
 	for i := range scrubbed.Proxies {
 		if scrubbed.Proxies[i].LastError == "" {
 			if rtErr := resRuntimeErrs[scrubbed.Proxies[i].ID]; rtErr != "" {
@@ -951,6 +1043,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"clash_local_used_text":  clashUsedText,
 		"clash_sub_rule_count":   subRuleCount,
 		"clash_total_rule_count": totalRuleCount,
+		"effective_direct_dns":   effectiveDirectDNS,
 		"last_error":             lastErr,
 		"health_warnings":        healthWarnings,
 		"config":                 scrubbed,
@@ -3245,6 +3338,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"default_bypass_entries":    model.DefaultBypassEntries,
 			"bypass_apps":               model.NormalizeBypassApps(cfg.BypassApps),
 			"set_system_proxy":          cfg.Clash.SetSystemProxy,
+			"direct_dns_mode":           model.EffectiveDirectDNSMode(cfg),
 			"residential_transit_mode":  cfg.ResidentialTransitMode,
 			"residential_transit_uri":   cfg.ResidentialTransitURI,
 			"auto_transit_interval_min": cfg.AutoTransitIntervalMin,
@@ -3262,6 +3356,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			AddBypassApp           *model.SeriesApp   `json:"add_bypass_app"`
 			RemoveBypassApp        *string            `json:"remove_bypass_app"`
 			SetSystemProxy         *bool              `json:"set_system_proxy"`
+			DirectDNSMode          *string            `json:"direct_dns_mode"`
 			ResidentialTransitMode *string            `json:"residential_transit_mode"`
 			ResidentialTransitURI  *string            `json:"residential_transit_uri"`
 			AutoTransitIntervalMin *int               `json:"auto_transit_interval_min"`
@@ -3345,6 +3440,14 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				cfg.Clash.SetSystemProxy = *req.SetSystemProxy
 			}
 
+			if req.DirectDNSMode != nil {
+				normDNSMode, ok := model.ParseDirectDNSMode(*req.DirectDNSMode)
+				if !ok {
+					return fmt.Errorf("无效的直连 DNS 模式: %s", *req.DirectDNSMode)
+				}
+				cfg.DirectDNSMode = normDNSMode
+			}
+
 			if req.ResidentialTransitMode != nil || req.ResidentialTransitURI != nil {
 				mode := cfg.ResidentialTransitMode
 				if req.ResidentialTransitMode != nil {
@@ -3399,7 +3502,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		needReconcile := req.ResetBypass || req.BypassEntries != nil || req.BypassText != nil ||
 			req.AddBypass != nil || req.RemoveBypass != nil ||
 			req.BypassApps != nil || req.AddBypassApp != nil || req.RemoveBypassApp != nil ||
-			req.SetSystemProxy != nil ||
+			req.SetSystemProxy != nil || req.DirectDNSMode != nil ||
 			req.ResidentialTransitMode != nil || req.ResidentialTransitURI != nil
 		if needReconcile {
 			if err := s.Reconcile(); err != nil {
@@ -3410,6 +3513,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			s.monitor.ClearAllRuntimeErrors()
 			s.sb.CloseClashConnections()
 			s.disp.ClosePassthroughConnections()
+		}
+		if req.DirectDNSMode != nil {
+			netenv.FlushSystemDNSCache()
+			if model.EffectiveDirectDNSMode(updatedCfg) == model.DirectDNSModeAuto {
+				s.dohNetworkChanged.Store(true)
+				s.wakeDirectDNSLoop()
+			}
 		}
 		if req.AutoTransitIntervalMin != nil {
 			s.wakeAutoTransitLoop()
@@ -3425,6 +3535,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"bypass_customized":         updatedCfg.BypassCustomized,
 			"bypass_apps":               model.NormalizeBypassApps(updatedCfg.BypassApps),
 			"set_system_proxy":          updatedCfg.Clash.SetSystemProxy,
+			"direct_dns_mode":           model.EffectiveDirectDNSMode(updatedCfg),
 			"residential_transit_mode":  updatedCfg.ResidentialTransitMode,
 			"residential_transit_uri":   updatedCfg.ResidentialTransitURI,
 			"auto_transit_interval_min": updatedCfg.AutoTransitIntervalMin,

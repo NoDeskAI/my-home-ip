@@ -552,8 +552,11 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 	}
 	model.NormalizeClashConfig(&cfg.Clash)
 
+	directDNSSrv, _ := ResolveDirectDNSServer(cfg, env)
+	cacheProbeDirectDNSServer(directDNSSrv)
+
 	dnsServers := []map[string]any{
-		buildDirectDNSServer(),
+		directDNSSrv,
 	}
 	dnsRules := []map[string]any{}
 	inbounds := []map[string]any{}
@@ -1626,7 +1629,35 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 	return root, nil
 }
 
+var (
+	probeDirectDNSMu  sync.RWMutex
+	probeDirectDNSSrv map[string]any
+)
+
+func cacheProbeDirectDNSServer(srv map[string]any) {
+	if len(srv) == 0 {
+		return
+	}
+	cp := make(map[string]any, len(srv))
+	for k, v := range srv {
+		cp[k] = v
+	}
+	probeDirectDNSMu.Lock()
+	probeDirectDNSSrv = cp
+	probeDirectDNSMu.Unlock()
+}
+
 func buildDirectDNSServer() map[string]any {
+	probeDirectDNSMu.RLock()
+	cached := probeDirectDNSSrv
+	probeDirectDNSMu.RUnlock()
+	if len(cached) > 0 {
+		cp := make(map[string]any, len(cached))
+		for k, v := range cached {
+			cp[k] = v
+		}
+		return cp
+	}
 	return map[string]any{
 		"type":        "https",
 		"tag":         "dns-direct",
@@ -1635,6 +1666,37 @@ func buildDirectDNSServer() map[string]any {
 		"path":        "/dns-query",
 		"detour":      "direct-nic",
 	}
+}
+
+// ResolveDirectDNSServer resolves the effective sing-box dns-direct server block and a short UI status label
+// according to cfg.DirectDNSMode ("auto" | "doh" | "system"), env.DirectDoHUnreachable, and env.PhysicalDNS.
+func ResolveDirectDNSServer(cfg model.AppConfig, env netenv.EnvironmentSnapshot) (map[string]any, string) {
+	mode := model.EffectiveDirectDNSMode(cfg)
+	useSystem := mode == model.DirectDNSModeSystem || (mode == model.DirectDNSModeAuto && env.DirectDoHUnreachable)
+	if useSystem {
+		cleanDNS := netenv.SanitizePhysicalDNS(env.PhysicalDNS)
+		target := "223.5.5.5"
+		suffix := "UDP"
+		if len(cleanDNS) > 0 {
+			target = cleanDNS[0]
+			suffix = "系统"
+		}
+		return map[string]any{
+			"type":        "udp",
+			"tag":         "dns-direct",
+			"server":      target,
+			"server_port": 53,
+			"detour":      "direct-nic",
+		}, fmt.Sprintf("%s (%s)", target, suffix)
+	}
+	return map[string]any{
+		"type":        "https",
+		"tag":         "dns-direct",
+		"server":      "223.5.5.5",
+		"server_port": 443,
+		"path":        "/dns-query",
+		"detour":      "direct-nic",
+	}, "223.5.5.5 (DoH)"
 }
 
 func clashNodeTag(nodeID string) string {

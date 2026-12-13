@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -136,6 +137,7 @@ func detectOS(ownPortMin, ownPortMax int, userHome string) EnvironmentSnapshot {
 	snap := EnvironmentSnapshot{
 		PhysicalInterface:  physNIC,
 		PhysicalIPv4:       interfacePrimaryIPv4(physNIC),
+		PhysicalDNS:        detectPhysicalDNSDarwin(physNIC),
 		LocalSubnets:       localSubnets,
 		VPNTunnels:         vpnTunnels,
 		TunnelProcessPaths: tunnelProcPaths,
@@ -938,4 +940,78 @@ func setSystemProxyOS(enable bool, host string, port int, customBypass ...string
 // UnregisterWindowsElevatedDaemonTask is a no-op on non-Windows platforms.
 func UnregisterWindowsElevatedDaemonTask() error {
 	return nil
+}
+
+func detectPhysicalDNSDarwin(physNIC string) []string {
+	var candidates []string
+	if physNIC != "" {
+		if out, err := exec.Command("/usr/sbin/ipconfig", "getoption", physNIC, "domain_name_server").Output(); err == nil {
+			candidates = append(candidates, strings.TrimSpace(string(out)))
+		}
+	}
+	if out, err := exec.Command("/usr/sbin/scutil", "--dns").Output(); err == nil {
+		var curServers []string
+		var curIf string
+		var fallbackServers []string
+		flush := func() {
+			if len(curServers) > 0 {
+				if physNIC != "" && curIf == physNIC {
+					candidates = append(candidates, curServers...)
+				} else if curIf == "" && !strings.HasPrefix(curIf, "utun") {
+					fallbackServers = append(fallbackServers, curServers...)
+				}
+			}
+			curServers = nil
+			curIf = ""
+		}
+		sc := bufio.NewScanner(strings.NewReader(string(out)))
+		for sc.Scan() {
+			trimmed := strings.TrimSpace(sc.Text())
+			if strings.HasPrefix(trimmed, "resolver #") {
+				flush()
+				continue
+			}
+			k, v, ok := strings.Cut(trimmed, ":")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if strings.HasPrefix(k, "nameserver[") {
+				curServers = append(curServers, v)
+			} else if k == "if_index" {
+				if open := strings.IndexByte(v, '('); open >= 0 {
+					if closeIdx := strings.IndexByte(v[open+1:], ')'); closeIdx > 0 {
+						curIf = strings.TrimSpace(v[open+1 : open+1+closeIdx])
+					}
+				}
+			}
+		}
+		flush()
+		if len(candidates) == 0 {
+			candidates = append(candidates, fallbackServers...)
+		}
+	}
+	return SanitizePhysicalDNS(candidates)
+}
+
+func bindSocketToInterfaceControl(physNIC string) func(network, address string, c syscall.RawConn) error {
+	clean := strings.TrimSpace(physNIC)
+	if clean == "" {
+		return nil
+	}
+	ifi, err := net.InterfaceByName(clean)
+	if err != nil || ifi.Index <= 0 {
+		return nil
+	}
+	const darwinIPBoundIf = 25 // IP_BOUND_IF on macOS
+	return func(_, _ string, c syscall.RawConn) error {
+		var sockErr error
+		if cErr := c.Control(func(fd uintptr) {
+			sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, darwinIPBoundIf, ifi.Index)
+		}); cErr != nil {
+			return cErr
+		}
+		return sockErr
+	}
 }

@@ -77,6 +77,7 @@ import type {
   ClashRulesResponse,
   ClashRuleType,
   ClashSubscription,
+  DirectDNSMode,
   HealthWarning,
   InstalledApp,
   MonitorResponse,
@@ -2452,6 +2453,7 @@ export default function App() {
   const bypassCustomized = Boolean(status?.config.bypass_customized);
   const bypassApps = useMemo(() => status?.config.bypass_apps || [], [status?.config.bypass_apps]);
   const autoTransitIntervalMin = status?.config.auto_transit_interval_min || 10;
+  const directDNSMode: DirectDNSMode = status?.config.direct_dns_mode || "auto";
 
   const normalizeBypassAppKey = useCallback((rawPath: string): string => {
     const trimmed = rawPath.trim().replace(/^['"]+|['"]+$/g, "");
@@ -2756,6 +2758,21 @@ export default function App() {
       await api("/api/settings", "POST", { set_system_proxy: next });
       await refreshStatus();
       showMsg(next ? "已开启自动接管系统代理" : "已关闭系统代理接管", "success");
+    } catch (e) {
+      showMsg(e instanceof Error ? e.message : "设置失败", "destructive");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleChangeDirectDNSMode = async (mode: DirectDNSMode) => {
+    if (mode === directDNSMode) return;
+    setSavingSettings(true);
+    try {
+      await api("/api/settings", "POST", { direct_dns_mode: mode });
+      await refreshStatus();
+      const label = mode === "doh" ? "加密 DoH" : mode === "system" ? "系统 DNS" : "自动";
+      showMsg(`直连 DNS 已切换为：${label}`, "success");
     } catch (e) {
       showMsg(e instanceof Error ? e.message : "设置失败", "destructive");
     } finally {
@@ -5905,6 +5922,42 @@ export default function App() {
                           >
                             <Copy className="h-3 w-3" />
                           </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 px-3 py-2">
+                        <span
+                          className="text-muted-foreground"
+                          data-tip={
+                            status?.effective_direct_dns
+                              ? `当前生效: ${status.effective_direct_dns}`
+                              : undefined
+                          }
+                        >
+                          直连 DNS
+                        </span>
+                        <div className="flex items-center rounded-md bg-muted p-0.5">
+                          {(
+                            [
+                              ["auto", "自动"],
+                              ["doh", "加密 DoH"],
+                              ["system", "系统 DNS"],
+                            ] as [DirectDNSMode, string][]
+                          ).map(([mode, label]) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              disabled={savingSettings}
+                              onClick={() => void handleChangeDirectDNSMode(mode)}
+                              className={`rounded px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                                directDNSMode === mode
+                                  ? "bg-background text-foreground shadow-sm"
+                                  : "text-muted-foreground hover:text-foreground"
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
                         </div>
                       </div>
 

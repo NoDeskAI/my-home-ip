@@ -1,4 +1,5 @@
 export type TransitMode = "auto" | "clash" | "direct" | "custom";
+export type DirectDNSMode = "auto" | "doh" | "system";
 
 export interface ResidentialProxy {
   id: string;
@@ -313,6 +314,7 @@ export interface StatusResponse {
   clash_local_used_text?: string;
   clash_sub_rule_count?: number;
   clash_total_rule_count?: number;
+  effective_direct_dns?: string;
   last_error: string;
   health_warnings?: HealthWarning[];
   config: {
@@ -322,6 +324,7 @@ export interface StatusResponse {
     listen_addr: string;
     dispatcher_port: number;
     next_local_port: number;
+    direct_dns_mode?: DirectDNSMode;
     residential_transit_mode?: TransitMode;
     residential_transit_uri?: string;
     auto_transit_interval_min?: number;
@@ -339,6 +342,8 @@ export interface StatusResponse {
   environment: {
     physical_interface: string;
     physical_ipv4?: string;
+    physical_dns?: string[];
+    direct_doh_unreachable?: boolean;
     local_subnets: string[];
     vpn_tunnels?: VPNTunnelInfo[];
     system_proxy: {

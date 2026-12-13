@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,15 +42,17 @@ type VPNTunnelInfo struct {
 }
 
 type EnvironmentSnapshot struct {
-	PhysicalInterface  string           `json:"physical_interface"`
-	PhysicalIPv4       string           `json:"physical_ipv4,omitempty"`
-	LocalSubnets       []string         `json:"local_subnets"`
-	VPNTunnels         []VPNTunnelInfo  `json:"vpn_tunnels,omitempty"`
-	TunnelProcessPaths []string         `json:"tunnel_process_paths,omitempty"`
-	SystemProxy        SystemProxyState `json:"system_proxy"`
-	ClashMixedPort     int              `json:"clash_mixed_port,omitempty"`
-	OtherProxyTUN      string           `json:"other_proxy_tun,omitempty"`
-	ShellProxyWarning  string           `json:"shell_proxy_warning,omitempty"`
+	PhysicalInterface    string           `json:"physical_interface"`
+	PhysicalIPv4         string           `json:"physical_ipv4,omitempty"`
+	PhysicalDNS          []string         `json:"physical_dns,omitempty"`
+	DirectDoHUnreachable bool             `json:"direct_doh_unreachable,omitempty"`
+	LocalSubnets         []string         `json:"local_subnets"`
+	VPNTunnels           []VPNTunnelInfo  `json:"vpn_tunnels,omitempty"`
+	TunnelProcessPaths   []string         `json:"tunnel_process_paths,omitempty"`
+	SystemProxy          SystemProxyState `json:"system_proxy"`
+	ClashMixedPort       int              `json:"clash_mixed_port,omitempty"`
+	OtherProxyTUN        string           `json:"other_proxy_tun,omitempty"`
+	ShellProxyWarning    string           `json:"shell_proxy_warning,omitempty"`
 }
 
 // DiscoveredApp represents an installed desktop application discovered on the host OS.
@@ -921,4 +926,103 @@ func ExtractWindowsTaskXMLCommand(xmlText string) string {
 	rawCmd := strings.TrimSpace(xmlText[start : start+endRel])
 	rawCmd = winTaskXMLUnescaper.Replace(rawCmd)
 	return strings.Trim(strings.TrimSpace(rawCmd), `"`)
+}
+
+// SanitizePhysicalDNS filters candidate DNS server strings down to clean, non-loopback,
+// non-FakeIP (198.18.0.0/15), non-TUN-synthetic (198.51.100.0/24) IPv4 unicast addresses.
+func SanitizePhysicalDNS(candidates []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range candidates {
+		for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+		}) {
+			ip := net.ParseIP(strings.TrimSpace(tok))
+			if ip == nil {
+				continue
+			}
+			ip4 := ip.To4()
+			if ip4 == nil || ip4.IsUnspecified() || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsMulticast() {
+				continue
+			}
+			if ip4[0] == 255 {
+				continue
+			}
+			// Reject RFC 2544 Fake-IP range (198.18.0.0/15) and RFC 5737 synthetic TUN subnet (198.51.100.0/24)
+			if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19 || (ip4[1] == 51 && ip4[2] == 100)) {
+				continue
+			}
+			s := ip4.String()
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// rfc8484ProbeQuery is a 28-byte DNS wire query (ID=0, RD=1, QNAME=taobao.com, QTYPE=A, QCLASS=IN).
+var rfc8484ProbeQuery = []byte{
+	0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x06, 't', 'a', 'o', 'b', 'a', 'o', 0x03, 'c', 'o', 'm', 0x00,
+	0x00, 0x01, 0x00, 0x01,
+}
+
+// ProbeDirectDoH verifies whether encrypted DoH (https://223.5.5.5/dns-query) is genuinely reachable
+// directly over the specified physical network interface (bypassing TUN routes and detecting Captive Portal
+// or enterprise firewall TLS interception/blocking).
+func ProbeDirectDoH(ctx context.Context, physNIC string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 1600*time.Millisecond)
+	defer cancel()
+
+	dialer := &net.Dialer{
+		Timeout: 1300 * time.Millisecond,
+		Control: bindSocketToInterfaceControl(physNIC),
+	}
+	tr := &http.Transport{
+		Proxy:               nil,
+		DialContext:         dialer.DialContext,
+		DisableKeepAlives:   true,
+		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: 1300 * time.Millisecond,
+		TLSClientConfig: &tls.Config{
+			ServerName: "223.5.5.5",
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, "https://223.5.5.5/dns-query", bytes.NewReader(rfc8484ProbeQuery))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("Accept", "application/dns-message")
+
+	cl := &http.Client{
+		Transport: tr,
+		Timeout:   1600 * time.Millisecond,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(ct, "application/dns-message") {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if err != nil || len(body) < 12 {
+		return false
+	}
+	// QR bit must be 1 (response) and RCODE must be 0 (NOERROR)
+	return (body[2]&0x80) != 0 && (body[3]&0x0F) == 0
 }

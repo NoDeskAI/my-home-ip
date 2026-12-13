@@ -26,6 +26,10 @@ const (
 	DefaultAutoTransitIntervalMin = 10
 	MinAutoTransitIntervalMin     = 1
 	MaxAutoTransitIntervalMin     = 240
+
+	DirectDNSModeAuto   = "auto"   // Default: encrypted DoH (223.5.5.5:443) with automatic fallback to physical NIC DHCP/system DNS
+	DirectDNSModeDoH    = "doh"    // Force encrypted DoH (https://223.5.5.5/dns-query)
+	DirectDNSModeSystem = "system" // Force physical NIC DHCP/system DNS (udp://<nic_dns>:53, fallback 223.5.5.5:53)
 )
 
 // ResidentialProxy represents a user-configured residential proxy endpoint.
@@ -151,6 +155,7 @@ type AppConfig struct {
 	ListenAddr             string             `json:"listen_addr"`
 	DispatcherPort         int                `json:"dispatcher_port"`
 	NextLocalPort          int                `json:"next_local_port"`
+	DirectDNSMode          string             `json:"direct_dns_mode,omitempty"`
 	ResidentialTransitMode string             `json:"residential_transit_mode,omitempty"`
 	ResidentialTransitURI  string             `json:"residential_transit_uri,omitempty"`
 	AutoTransitIntervalMin int                `json:"auto_transit_interval_min,omitempty"`
@@ -162,6 +167,32 @@ type AppConfig struct {
 	Series                 []Series           `json:"series"`
 	Clash                  ClashConfig        `json:"clash"`
 	Update                 UpdateConfig       `json:"update,omitempty"`
+}
+
+// EffectiveDirectDNSMode returns the normalized direct DNS mode ("auto", "doh", or "system").
+func EffectiveDirectDNSMode(cfg AppConfig) string {
+	switch strings.ToLower(strings.TrimSpace(cfg.DirectDNSMode)) {
+	case DirectDNSModeDoH:
+		return DirectDNSModeDoH
+	case DirectDNSModeSystem:
+		return DirectDNSModeSystem
+	default:
+		return DirectDNSModeAuto
+	}
+}
+
+// ParseDirectDNSMode validates a user-supplied direct_dns_mode value.
+func ParseDirectDNSMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", DirectDNSModeAuto:
+		return DirectDNSModeAuto, true
+	case DirectDNSModeDoH:
+		return DirectDNSModeDoH, true
+	case DirectDNSModeSystem:
+		return DirectDNSModeSystem, true
+	default:
+		return "", false
+	}
 }
 
 // EffectiveBypassEntries returns the active non-proxied bypass entries.

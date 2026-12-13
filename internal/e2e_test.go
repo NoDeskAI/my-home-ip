@@ -5662,3 +5662,183 @@ proxies:
 		}
 	}
 }
+
+func TestV239DirectDNSModesAndSanitizePhysicalDNS(t *testing.T) {
+	// 1. SanitizePhysicalDNS rejects loopback, Fake-IP (198.18/15), TUN synthetic (198.51.100/24), link-local, unspecified
+	gotDNS := netenv.SanitizePhysicalDNS([]string{
+		"127.0.0.1, 0.0.0.0",
+		"198.18.0.41",
+		"198.19.12.34",
+		"198.51.100.2",
+		"169.254.10.1",
+		"192.168.0.1; 10.10.0.53",
+		"192.168.0.1",
+		"114.114.114.114",
+	})
+	wantDNS := []string{"192.168.0.1", "10.10.0.53", "114.114.114.114"}
+	if len(gotDNS) != len(wantDNS) {
+		t.Fatalf("SanitizePhysicalDNS = %v, want %v", gotDNS, wantDNS)
+	}
+	for i := range wantDNS {
+		if gotDNS[i] != wantDNS[i] {
+			t.Fatalf("SanitizePhysicalDNS[%d] = %q, want %q", i, gotDNS[i], wantDNS[i])
+		}
+	}
+
+	// 2. Verify ResolveDirectDNSServer & BuildConfigWithWorkDir across auto / doh / system + unreachable fallback
+	parsedNodes, _, _, _, err := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "JP-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+`, "sub-v239")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		mode        string
+		unreachable bool
+		physDNS     []string
+		wantType    string
+		wantServer  string
+		wantPort    int
+		wantSummary string
+	}{
+		{
+			name:        "auto-reachable",
+			mode:        "auto",
+			unreachable: false,
+			physDNS:     []string{"192.168.0.1"},
+			wantType:    "https",
+			wantServer:  "223.5.5.5",
+			wantPort:    443,
+			wantSummary: "223.5.5.5 (DoH)",
+		},
+		{
+			name:        "auto-captive-fallback-to-dhcp",
+			mode:        "auto",
+			unreachable: true,
+			physDNS:     []string{"192.168.0.1"},
+			wantType:    "udp",
+			wantServer:  "192.168.0.1",
+			wantPort:    53,
+			wantSummary: "192.168.0.1 (系统)",
+		},
+		{
+			name:        "doh-pinned-ignores-unreachable",
+			mode:        "doh",
+			unreachable: true,
+			physDNS:     []string{"192.168.0.1"},
+			wantType:    "https",
+			wantServer:  "223.5.5.5",
+			wantPort:    443,
+			wantSummary: "223.5.5.5 (DoH)",
+		},
+		{
+			name:        "system-uses-physical-dns",
+			mode:        "system",
+			unreachable: false,
+			physDNS:     []string{"10.20.30.1"},
+			wantType:    "udp",
+			wantServer:  "10.20.30.1",
+			wantPort:    53,
+			wantSummary: "10.20.30.1 (系统)",
+		},
+		{
+			name:        "system-empty-fallback-udp",
+			mode:        "system",
+			unreachable: false,
+			physDNS:     nil,
+			wantType:    "udp",
+			wantServer:  "223.5.5.5",
+			wantPort:    53,
+			wantSummary: "223.5.5.5 (UDP)",
+		},
+	}
+
+	workDir := t.TempDir()
+	bin, _ := exec.LookPath("sing-box")
+
+	for _, tc := range cases {
+		cfg := model.DefaultConfig()
+		cfg.TunEnabled = true
+		cfg.DirectDNSMode = tc.mode
+		cfg.Clash.Enabled = true
+		cfg.Clash.Mode = "rule"
+		cfg.Clash.Nodes = parsedNodes
+
+		env := netenv.EnvironmentSnapshot{
+			PhysicalInterface:    "Ethernet",
+			PhysicalDNS:          tc.physDNS,
+			DirectDoHUnreachable: tc.unreachable,
+		}
+		srv, summary := singbox.ResolveDirectDNSServer(cfg, env)
+		if summary != tc.wantSummary {
+			t.Fatalf("[%s] summary = %q, want %q", tc.name, summary, tc.wantSummary)
+		}
+		if srv["type"] != tc.wantType || srv["server"] != tc.wantServer || srv["server_port"] != tc.wantPort {
+			t.Fatalf("[%s] unexpected srv = %#v", tc.name, srv)
+		}
+
+		sbCfg, bErr := singbox.BuildConfigWithWorkDir(cfg, env, true, 0, 0, "", "", workDir)
+		if bErr != nil {
+			t.Fatalf("[%s] BuildConfigWithWorkDir failed: %v", tc.name, bErr)
+		}
+		if bin != "" {
+			raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+			cfgFile := filepath.Join(workDir, "check-"+tc.name+".json")
+			if wErr := os.WriteFile(cfgFile, raw, 0o600); wErr != nil {
+				t.Fatal(wErr)
+			}
+			if out, cErr := exec.Command(bin, "check", "-c", cfgFile).CombinedOutput(); cErr != nil {
+				t.Fatalf("[%s] sing-box check failed: %v (%s)", tc.name, cErr, string(out))
+			}
+		}
+	}
+
+	// 3. Verify /api/settings persistence & /api/status effective_direct_dns field
+	srvDir := t.TempDir()
+	st, err := model.NewStore(srvDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := daemon.NewServer(st, "", srvDir)
+	defer srv.Shutdown()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	postBody := bytes.NewBufferString(`{"direct_dns_mode":"system"}`)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/settings", postBody)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-MyHomeIP-Token", st.Token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/settings status = %d", resp.StatusCode)
+	}
+	if gotMode := model.EffectiveDirectDNSMode(st.Snapshot()); gotMode != model.DirectDNSModeSystem {
+		t.Fatalf("persisted DirectDNSMode = %q, want %q", gotMode, model.DirectDNSModeSystem)
+	}
+
+	stReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/status", nil)
+	stReq.Header.Set("X-MyHomeIP-Token", st.Token())
+	stResp, err := http.DefaultClient.Do(stReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stResp.Body.Close()
+	var stMap map[string]any
+	if err := json.NewDecoder(stResp.Body).Decode(&stMap); err != nil {
+		t.Fatal(err)
+	}
+	effStr, _ := stMap["effective_direct_dns"].(string)
+	if strings.TrimSpace(effStr) == "" || strings.Contains(effStr, "DoH") {
+		t.Fatalf("expected non-DoH effective_direct_dns in system mode, got %q", effStr)
+	}
+}
