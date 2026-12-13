@@ -30,7 +30,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "2.3.9"
+const DaemonVersion = "2.3.10"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {

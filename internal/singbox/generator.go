@@ -1195,6 +1195,27 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 		})
 	}
 
+	// Layer-3 ICMP Echo (ping / game datacenter latency probes / traceroute) is not supported by L4/L5 proxy
+	// protocols and carries no user-process socket PID in the Windows kernel. Route TUN ICMP packets through
+	// direct-nic (resolving Fake-IP domains via dns-direct first) after VPN split-tunnel CIDRs and private LAN
+	// rules so overseas ICMP probes never drop at clash-select or residential SOCKS5/HTTP outbounds.
+	if wantTUN {
+		routeRules = append(routeRules,
+			map[string]any{
+				"inbound":  []string{"tun-myhomeip"},
+				"network":  []string{"icmp"},
+				"action":   "resolve",
+				"server":   "dns-direct",
+				"strategy": "ipv4_only",
+			},
+			map[string]any{
+				"inbound":  []string{"tun-myhomeip"},
+				"network":  []string{"icmp"},
+				"outbound": "direct-nic",
+			},
+		)
+	}
+
 	if wantTUN && (len(domGroups) > 0 || clashNeedTUN) {
 		routeRules = append(routeRules,
 			map[string]any{

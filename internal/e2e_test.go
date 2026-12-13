@@ -5842,3 +5842,95 @@ proxies:
 		t.Fatalf("expected non-DoH effective_direct_dns in system mode, got %q", effStr)
 	}
 }
+
+func TestV2310TUNICMPDirectRoute(t *testing.T) {
+	parsedNodes, _, _, _, err := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "JP-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+`, "sub-v2310")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"rule", "global"} {
+		cfg := model.DefaultConfig()
+		cfg.Enabled = true
+		cfg.TunEnabled = true
+		cfg.Clash.Enabled = true
+		cfg.Clash.Mode = mode
+		cfg.Clash.Nodes = parsedNodes
+
+		workDir := t.TempDir()
+		env := netenv.EnvironmentSnapshot{
+			PhysicalInterface: "WLAN 2",
+			LocalSubnets:      []string{"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"},
+			VPNTunnels: []netenv.VPNTunnelInfo{
+				{
+					Interface: "Radmin VPN",
+					Routes:    []string{"26.0.0.0/8"},
+				},
+			},
+		}
+
+		sbMap, err := singbox.BuildConfigWithWorkDir(cfg, env, true, 24831, 24833, "sec-icmp", "MyHomeIP|198.51.100.1/30", workDir)
+		if err != nil {
+			t.Fatalf("[%s] BuildConfigWithWorkDir failed: %v", mode, err)
+		}
+		rawJSON, err := json.MarshalIndent(sbMap, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		routeObj := sbMap["route"].(map[string]any)
+		if routeObj["final"] != "clash-select" {
+			t.Fatalf("[%s] expected route.final=clash-select, got %v", mode, routeObj["final"])
+		}
+		routeRules := routeObj["rules"].([]map[string]any)
+
+		vpnIdx, icmpResolveIdx, icmpDirectIdx, firstProxyIdx := -1, -1, -1, -1
+		for i, rr := range routeRules {
+			if rr["outbound"] == "direct-vpn-Radmin VPN" && vpnIdx < 0 {
+				vpnIdx = i
+			}
+			nets, _ := rr["network"].([]string)
+			isTUN := false
+			if inbs, ok := rr["inbound"].([]string); ok && len(inbs) == 1 && inbs[0] == "tun-myhomeip" {
+				isTUN = true
+			}
+			if isTUN && len(nets) == 1 && nets[0] == "icmp" {
+				if rr["action"] == "resolve" && rr["server"] == "dns-direct" && icmpResolveIdx < 0 {
+					icmpResolveIdx = i
+				}
+				if rr["outbound"] == "direct-nic" && icmpDirectIdx < 0 {
+					icmpDirectIdx = i
+				}
+			}
+			if rr["outbound"] == "clash-select" && firstProxyIdx < 0 {
+				// Ignore in-delay-probe auth_user rules, which target cnode-* rather than clash-select
+				firstProxyIdx = i
+			}
+		}
+
+		if vpnIdx < 0 || icmpResolveIdx < 0 || icmpDirectIdx < 0 || firstProxyIdx < 0 {
+			t.Fatalf("[%s] missing expected route rules (vpn=%d icmpResolve=%d icmpDirect=%d firstProxy=%d):\n%s",
+				mode, vpnIdx, icmpResolveIdx, icmpDirectIdx, firstProxyIdx, string(rawJSON))
+		}
+		if !(vpnIdx < icmpResolveIdx && icmpResolveIdx < icmpDirectIdx && icmpDirectIdx < firstProxyIdx) {
+			t.Fatalf("[%s] unexpected ICMP rule ordering: vpn=%d icmpResolve=%d icmpDirect=%d firstProxy=%d",
+				mode, vpnIdx, icmpResolveIdx, icmpDirectIdx, firstProxyIdx)
+		}
+
+		if sbBin := singbox.FindBinary(""); sbBin != "" {
+			chkPath := filepath.Join(workDir, "sb-v2310-icmp-"+mode+".json")
+			if wErr := os.WriteFile(chkPath, rawJSON, 0o600); wErr != nil {
+				t.Fatal(wErr)
+			}
+			if out, cErr := exec.Command(sbBin, "check", "-c", chkPath).CombinedOutput(); cErr != nil {
+				t.Fatalf("[%s] sing-box check failed: %s (%v)", mode, string(out), cErr)
+			}
+		}
+	}
+}
