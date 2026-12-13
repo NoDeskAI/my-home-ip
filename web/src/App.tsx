@@ -525,7 +525,7 @@ function SpeedSparkline({
   const upLine = buildPath(upSeries);
 
   return (
-    <div className="relative h-14 w-full overflow-hidden rounded-md bg-muted/30">
+    <div className="relative h-11 w-full overflow-hidden rounded-md bg-muted/30">
       <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className="h-full w-full">
         <defs>
           <linearGradient id="dlGrad" x1="0" y1="0" x2="0" y2="1">
@@ -4788,11 +4788,11 @@ export default function App() {
 
           {/* VIEW 4: MONITOR */}
           {activeNav === "monitor" && (
-            <div className="space-y-3.5">
+            <div className="space-y-2.5">
               {/* Top Row: Live Speed Waveform + Categorized Traffic Usage */}
-              <div className="grid grid-cols-12 gap-3">
+              <div className="grid grid-cols-12 gap-2.5">
                 <Card className="col-span-12 lg:col-span-5">
-                  <CardContent className="p-3.5 space-y-2.5">
+                  <CardContent className="p-3 space-y-2">
                     {(() => {
                       const scopeDownBps =
                         chartScope === "residential"
@@ -4875,10 +4875,10 @@ export default function App() {
                   </CardContent>
                 </Card>
 
-                <div className="col-span-12 lg:col-span-7 grid grid-cols-3 gap-3">
+                <div className="col-span-12 lg:col-span-7 grid grid-cols-3 gap-2.5">
                   {/* Card A: Residential Usage */}
                   <Card>
-                    <CardContent className="p-3.5 flex h-full flex-col justify-between">
+                    <CardContent className="p-3 flex h-full flex-col justify-between">
                       <div>
                         <div className="flex items-center justify-between gap-1">
                           <span className="text-[11px] text-muted-foreground">家宽累计用量</span>
@@ -4886,11 +4886,11 @@ export default function App() {
                             {monitorData?.active_residential || 0} 活跃
                           </Badge>
                         </div>
-                        <div className="mt-1.5 text-xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                        <div className="mt-1 text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
                           {formatBytes((monitorData?.res_down_bytes || 0) + (monitorData?.res_up_bytes || 0))}
                         </div>
                       </div>
-                      <div className="mt-2 space-y-0.5 text-[10.5px] text-muted-foreground font-mono tabular-nums">
+                      <div className="mt-1.5 space-y-0.5 text-[10.5px] text-muted-foreground font-mono tabular-nums">
                         <div>
                           ↓ {formatBytes(monitorData?.res_down_bytes)} / ↑ {formatBytes(monitorData?.res_up_bytes)}
                         </div>
@@ -4903,7 +4903,7 @@ export default function App() {
 
                   {/* Card B: General Clash Usage */}
                   <Card>
-                    <CardContent className="p-3.5 flex h-full flex-col justify-between">
+                    <CardContent className="p-3 flex h-full flex-col justify-between">
                       <div>
                         <div className="flex items-center justify-between gap-1">
                           <span className="text-[11px] text-muted-foreground">常规代理用量</span>
@@ -4914,11 +4914,11 @@ export default function App() {
                             {monitorData?.active_proxy || 0} 活跃
                           </Badge>
                         </div>
-                        <div className="mt-1.5 text-xl font-bold font-mono tabular-nums text-sky-600 dark:text-sky-400">
+                        <div className="mt-1 text-lg font-bold font-mono tabular-nums text-sky-600 dark:text-sky-400">
                           {formatBytes((monitorData?.proxy_down_bytes || 0) + (monitorData?.proxy_up_bytes || 0))}
                         </div>
                       </div>
-                      <div className="mt-2 space-y-0.5 text-[10.5px] text-muted-foreground">
+                      <div className="mt-1.5 space-y-0.5 text-[10.5px] text-muted-foreground">
                         <div className="font-mono tabular-nums">
                           ↓ {formatBytes(monitorData?.proxy_down_bytes)} / ↑ {formatBytes(monitorData?.proxy_up_bytes)}
                         </div>
@@ -4935,7 +4935,7 @@ export default function App() {
 
                   {/* Card C: Direct Usage & System Engine */}
                   <Card>
-                    <CardContent className="p-3.5 flex h-full flex-col justify-between">
+                    <CardContent className="p-3 flex h-full flex-col justify-between">
                       <div>
                         <div className="flex items-center justify-between gap-1">
                           <span className="text-[11px] text-muted-foreground">直连用量</span>
@@ -4943,11 +4943,11 @@ export default function App() {
                             {monitorData?.active_direct || 0} 活跃
                           </Badge>
                         </div>
-                        <div className="mt-1.5 text-xl font-bold font-mono tabular-nums">
+                        <div className="mt-1 text-lg font-bold font-mono tabular-nums">
                           {formatBytes((monitorData?.direct_down_bytes || 0) + (monitorData?.direct_up_bytes || 0))}
                         </div>
                       </div>
-                      <div className="mt-2 space-y-0.5 text-[10.5px] text-muted-foreground font-mono">
+                      <div className="mt-1.5 space-y-0.5 text-[10.5px] text-muted-foreground font-mono">
                         <div
                           className={
                             !status?.system_proxy_managed &&
@@ -4979,7 +4979,7 @@ export default function App() {
               {/* Middle Row: Per-Series Residential Traffic & Hit Breakdown (only enabled & active series) */}
               {activeMonitorSeriesList.length > 0 && (
                 <Card>
-                  <CardContent className="p-3.5 space-y-2.5">
+                  <CardContent className="p-3 space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold">家宽系列用量与命中明细</span>
                       <span className="font-mono text-[11px] text-muted-foreground">
@@ -5063,14 +5063,14 @@ export default function App() {
               {/* Bottom Row: Live Active Connections vs History Log */}
               <Card>
                 <CardContent className="p-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2.5">
-                    <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 border-b px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {/* Mode Switcher: Live vs History */}
-                      <div className="flex items-center gap-0.5 rounded-lg bg-muted p-0.5">
+                      <div className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5">
                         <button
                           type="button"
                           onClick={() => setMonitorTab("live")}
-                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer tabular-nums ${
+                          className={`inline-flex h-6 items-center rounded-md px-2 text-[11px] font-medium transition-colors cursor-pointer tabular-nums ${
                             monitorTab === "live"
                               ? "bg-background text-foreground shadow-sm"
                               : "text-muted-foreground hover:text-foreground"
@@ -5081,7 +5081,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => setMonitorTab("history")}
-                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                          className={`inline-flex h-6 items-center rounded-md px-2 text-[11px] font-medium transition-colors cursor-pointer ${
                             monitorTab === "history"
                               ? "bg-background text-foreground shadow-sm"
                               : "text-muted-foreground hover:text-foreground"
@@ -5092,12 +5092,12 @@ export default function App() {
                       </div>
 
                       {/* Category Filter */}
-                      <div className="flex items-center gap-0.5 rounded-lg bg-muted/70 p-0.5">
+                      <div className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5">
                         {(
                           [
                             ["all", "全部"],
-                            ["residential", "家宽锁定"],
-                            ["proxy", "常规代理"],
+                            ["residential", "家宽"],
+                            ["proxy", "常规"],
                             ["direct", "直连"],
                           ] as [MonitorCategory, string][]
                         ).map(([val, label]) => (
@@ -5105,7 +5105,7 @@ export default function App() {
                             key={val}
                             type="button"
                             onClick={() => setMonitorCategory(val)}
-                            className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                            className={`inline-flex h-6 items-center rounded-md px-2 text-[11px] font-medium transition-colors cursor-pointer ${
                               monitorCategory === val
                                 ? "bg-background text-foreground shadow-sm"
                                 : "text-muted-foreground hover:text-foreground"
@@ -5117,10 +5117,10 @@ export default function App() {
                       </div>
 
                       {monitorTab === "history" && monitorCategory === "residential" && (
-                        <div className="flex items-center gap-0.5 rounded-lg border bg-background/60 p-0.5">
+                        <div className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-lg border bg-background p-0.5">
                           {(
                             [
-                              ["all", "全部方式"],
+                              ["all", "全部"],
                               ["domain", "域名"],
                               ["app", "应用"],
                               ["tun", "TUN"],
@@ -5130,7 +5130,7 @@ export default function App() {
                               key={val}
                               type="button"
                               onClick={() => setMonitorFilter(val)}
-                              className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer ${
+                              className={`inline-flex h-6 items-center rounded-md px-2 text-[11px] font-medium transition-colors cursor-pointer ${
                                 monitorFilter === val
                                   ? "bg-muted text-foreground"
                                   : "text-muted-foreground hover:text-foreground"
@@ -5143,9 +5143,9 @@ export default function App() {
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="ml-auto flex min-w-[230px] flex-1 items-center justify-end gap-1.5">
                       {monitorTab === "live" && (
-                        <div className="flex items-center gap-0.5 rounded-lg bg-muted p-0.5">
+                        <div className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5">
                           {(
                             [
                               ["speed", "按速率"],
@@ -5157,7 +5157,7 @@ export default function App() {
                               key={val}
                               type="button"
                               onClick={() => setLiveSortBy(val)}
-                              className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer ${
+                              className={`inline-flex h-6 items-center rounded-md px-2 text-[11px] font-medium transition-colors cursor-pointer ${
                                 liveSortBy === val
                                   ? "bg-background text-foreground shadow-sm"
                                   : "text-muted-foreground hover:text-foreground"
@@ -5169,39 +5169,49 @@ export default function App() {
                         </div>
                       )}
 
-                      <div className="relative w-52">
-                        <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                      <div className="relative min-w-[116px] flex-1 max-w-[200px]">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
                         <Input
                           value={monitorQuery}
                           onChange={(e) => setMonitorQuery(e.target.value)}
-                          placeholder="搜索域名、IP、进程或节点..."
-                          className="h-7 pl-8 text-[11px]"
+                          placeholder="搜索进程、域名、IP..."
+                          className="h-7 pl-7 pr-6 text-[11px]"
                         />
+                        {monitorQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setMonitorQuery("")}
+                            aria-label="清空搜索"
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
 
                   {monitorTab === "live" ? (
-                    <div className="max-h-[360px] overflow-auto [scrollbar-gutter:stable]">
-                      <table className="w-full min-w-[740px] table-fixed text-left text-[11px]">
+                    <div className="max-h-[400px] overflow-auto [scrollbar-gutter:stable]">
+                      <table className="w-full min-w-[560px] table-fixed text-left text-[11px]">
                         <colgroup>
-                          <col style={{ width: "calc((100% - 292px) * 0.20)" }} />
-                          <col style={{ width: "calc((100% - 292px) * 0.31)" }} />
-                          <col style={{ width: "calc((100% - 292px) * 0.27)" }} />
-                          <col style={{ width: "calc((100% - 292px) * 0.22)" }} />
-                          <col className="w-[140px]" />
-                          <col className="w-[74px]" />
-                          <col className="w-[78px]" />
+                          <col style={{ width: "calc((100% - 228px) * 0.21)" }} />
+                          <col style={{ width: "calc((100% - 228px) * 0.33)" }} />
+                          <col style={{ width: "calc((100% - 228px) * 0.25)" }} />
+                          <col style={{ width: "calc((100% - 228px) * 0.21)" }} />
+                          <col className="w-[98px]" />
+                          <col className="w-[68px]" />
+                          <col className="w-[62px]" />
                         </colgroup>
                         <thead className="sticky top-0 bg-muted/60 text-muted-foreground backdrop-blur">
                           <tr className="border-b">
-                            <th className="px-3.5 py-2 font-medium">进程</th>
-                            <th className="px-2.5 py-2 font-medium">目标</th>
-                            <th className="px-2.5 py-2 font-medium">归属 / 规则</th>
-                            <th className="px-2.5 py-2 font-medium">出口</th>
-                            <th className="px-2.5 py-2 font-medium text-right">实时速率</th>
-                            <th className="px-2.5 py-2 font-medium text-right">已传流量</th>
-                            <th className="px-3.5 py-2 font-medium text-right">时长</th>
+                            <th className="px-3 py-2 font-medium">进程</th>
+                            <th className="px-2 py-2 font-medium">目标</th>
+                            <th className="px-2 py-2 font-medium">归属 / 规则</th>
+                            <th className="px-2 py-2 font-medium">出口</th>
+                            <th className="px-2 py-2 font-medium text-right">速率</th>
+                            <th className="px-2 py-2 font-medium text-right">流量</th>
+                            <th className="px-3 py-2 font-medium text-right">时长</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y">
@@ -5214,14 +5224,13 @@ export default function App() {
                           ) : (
                             filteredLiveConnections.map((c) => {
                               const totalConnBytes = c.download_bytes + c.upload_bytes;
-                              const activeBps = c.down_bps + c.up_bps;
                               return (
                                 <tr
                                   key={c.id}
                                   onClick={() => openConnDetail(c)}
                                   className="group hover:bg-muted/40 transition-colors cursor-pointer"
                                 >
-                                  <td className="px-3.5 py-2">
+                                  <td className="px-3 py-2">
                                     <div className="flex min-w-0 items-center gap-1.5">
                                       <AppIconBadge path={c.source_icon} size="xs" />
                                       <span
@@ -5236,7 +5245,7 @@ export default function App() {
                                       ) : null}
                                     </div>
                                   </td>
-                                  <td className="px-2.5 py-2">
+                                  <td className="px-2 py-2">
                                     <div className="flex min-w-0 items-center gap-1.5">
                                       <Badge variant="outline" className="px-1 py-0 font-mono text-[9.5px] uppercase shrink-0">
                                         {c.network}
@@ -5255,14 +5264,14 @@ export default function App() {
                                       </span>
                                     </div>
                                   </td>
-                                  <td className="px-2.5 py-2">
+                                  <td className="px-2 py-2">
                                     <div className="flex min-w-0 items-center gap-1.5">
                                       {c.category === "proxy" ? (
                                         <Badge
                                           variant="outline"
                                           className="shrink-0 border-sky-500/30 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-600 dark:text-sky-400"
                                         >
-                                          常规代理
+                                          常规
                                         </Badge>
                                       ) : c.category === "direct" ? (
                                         <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] text-muted-foreground">
@@ -5270,15 +5279,15 @@ export default function App() {
                                         </Badge>
                                       ) : c.match_type === "domain" ? (
                                         <Badge variant="success" className="shrink-0 px-1.5 py-0 text-[10px]">
-                                          家宽 / 域名
+                                          家宽·域名
                                         </Badge>
                                       ) : c.match_type === "tun" ? (
                                         <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
-                                          家宽 / TUN
+                                          家宽·TUN
                                         </Badge>
                                       ) : (
                                         <Badge variant="success" className="shrink-0 px-1.5 py-0 text-[10px]">
-                                          家宽 / 应用
+                                          家宽·应用
                                         </Badge>
                                       )}
                                       <span
@@ -5291,7 +5300,7 @@ export default function App() {
                                     </div>
                                   </td>
                                   <td
-                                    className={`truncate px-2.5 py-2 font-mono whitespace-nowrap ${
+                                    className={`truncate px-2 py-2 font-mono whitespace-nowrap ${
                                       c.category === "residential"
                                         ? "text-emerald-600 dark:text-emerald-400"
                                         : c.category === "proxy"
@@ -5303,31 +5312,35 @@ export default function App() {
                                   >
                                     {c.exit_name}
                                   </td>
-                                  <td className="px-2.5 py-2 text-right font-mono tabular-nums whitespace-nowrap">
-                                    {activeBps > 0 ? (
-                                      <span className="inline-flex items-center justify-end gap-1.5">
-                                        {c.down_bps > 0 && (
-                                          <span className="text-emerald-600 dark:text-emerald-400">
-                                            ↓ {formatSpeed(c.down_bps)}
-                                          </span>
-                                        )}
-                                        {c.up_bps > 0 && (
-                                          <span className="text-sky-600 dark:text-sky-400">
-                                            ↑ {formatSpeed(c.up_bps)}
-                                          </span>
-                                        )}
+                                  <td className="overflow-hidden px-2 py-2 text-right font-mono tabular-nums whitespace-nowrap">
+                                    {c.down_bps > 0 && c.up_bps > 0 ? (
+                                      <div className="flex flex-col items-end leading-[1.2] text-[10px]">
+                                        <span className="text-emerald-600 dark:text-emerald-400">
+                                          ↓ {formatSpeed(c.down_bps)}
+                                        </span>
+                                        <span className="text-sky-600 dark:text-sky-400">
+                                          ↑ {formatSpeed(c.up_bps)}
+                                        </span>
+                                      </div>
+                                    ) : c.down_bps > 0 ? (
+                                      <span className="text-emerald-600 dark:text-emerald-400">
+                                        ↓ {formatSpeed(c.down_bps)}
+                                      </span>
+                                    ) : c.up_bps > 0 ? (
+                                      <span className="text-sky-600 dark:text-sky-400">
+                                        ↑ {formatSpeed(c.up_bps)}
                                       </span>
                                     ) : (
                                       <span className="text-muted-foreground/50">-</span>
                                     )}
                                   </td>
                                   <td
-                                    className="px-2.5 py-2 text-right font-mono tabular-nums whitespace-nowrap cursor-help"
+                                    className="px-2 py-2 text-right font-mono tabular-nums whitespace-nowrap cursor-help"
                                     data-tip={`下载 ${formatBytes(c.download_bytes)} / 上传 ${formatBytes(c.upload_bytes)}`}
                                   >
                                     {formatBytes(totalConnBytes)}
                                   </td>
-                                  <td className="px-3.5 py-2 text-right font-mono tabular-nums whitespace-nowrap text-muted-foreground">
+                                  <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap text-muted-foreground">
                                     <div className="inline-flex items-center justify-end gap-1">
                                       <span>{formatDuration(c.duration_sec)}</span>
                                       <button
@@ -5352,8 +5365,8 @@ export default function App() {
                       </table>
                     </div>
                   ) : (
-                    <div className="max-h-[360px] overflow-auto [scrollbar-gutter:stable]">
-                      <table className="w-full min-w-[700px] table-fixed text-left text-[11px]">
+                    <div className="max-h-[400px] overflow-auto [scrollbar-gutter:stable]">
+                      <table className="w-full min-w-[560px] table-fixed text-left text-[11px]">
                         <colgroup>
                           <col className="w-[82px]" />
                           <col style={{ width: "calc((100% - 178px) * 0.22)" }} />
@@ -5412,7 +5425,7 @@ export default function App() {
                                         variant="outline"
                                         className="border-sky-500/30 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-600 dark:text-sky-400"
                                       >
-                                        常规代理
+                                        常规
                                       </Badge>
                                     ) : cat === "direct" ? (
                                       <Badge variant="outline" className="px-1.5 py-0 text-[10px] text-muted-foreground">
@@ -5420,15 +5433,15 @@ export default function App() {
                                       </Badge>
                                     ) : ev.match_type === "domain" ? (
                                       <Badge variant="success" className="px-1.5 py-0 text-[10px]">
-                                        家宽 / 域名
+                                        家宽·域名
                                       </Badge>
                                     ) : ev.match_type === "tun" ? (
                                       <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                                        家宽 / TUN
+                                        家宽·TUN
                                       </Badge>
                                     ) : (
                                       <Badge variant="success" className="px-1.5 py-0 text-[10px]">
-                                        家宽 / 应用
+                                        家宽·应用
                                       </Badge>
                                     )}
                                   </td>

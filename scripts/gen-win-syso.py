@@ -286,7 +286,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--png-dir", required=True)
     parser.add_argument("--ico", required=True)
-    parser.add_argument("--version", default="2.3.6")
+    parser.add_argument("--version", default="2.3.7")
     parser.add_argument("--tray-syso", default="")
     parser.add_argument("--daemon-syso", default="")
     parser.add_argument("--setup-syso", default="")
