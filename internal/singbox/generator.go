@@ -48,6 +48,43 @@ var HighPriorityTUNRoutes = []string{
 	"128.0.0.0/2", "192.0.0.0/2",
 }
 
+// defaultFakeIPFilterSuffixes and defaultFakeIPFilterDomains list OS connectivity checks (Windows NCSI),
+// LAN/mDNS zones, NTP time servers, console STUN endpoints, and local loopback auth helpers that require
+// real IPv4 DNS answers rather than RFC 2544 198.18.0.0/15 FakeIP addresses.
+var defaultFakeIPFilterSuffixes = []string{
+	"lan",
+	"localdomain",
+	"example",
+	"invalid",
+	"localhost",
+	"test",
+	"local",
+	"home.arpa",
+	"msftconnecttest.com",
+	"msftncsi.com",
+	"srv.nintendo.net",
+	"stun.playstation.net",
+	"xboxlive.com",
+	"battlenet.com.cn",
+	"routerlogin.net",
+	"tplogin.cn",
+	"miwifi.com",
+	"pool.ntp.org",
+}
+
+var defaultFakeIPFilterDomains = []string{
+	"time.windows.com",
+	"time.apple.com",
+	"time.asia.apple.com",
+	"ntp.aliyun.com",
+	"ntp1.aliyun.com",
+	"ntp.tencent.com",
+	"ntp1.tencent.com",
+	"captive.apple.com",
+	"localhost.ptlogin2.qq.com",
+	"localhost.sec.qq.com",
+}
+
 type Manager struct {
 	mu                sync.Mutex
 	binPath           string
@@ -1001,6 +1038,59 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 	resNeedTUN := cfg.Enabled && cfg.TunEnabled && (len(pinnedRegexes) > 0 || len(domGroups) > 0)
 	clashNeedTUN := clashActive && cfg.TunEnabled
 	wantTUN := allowTUN && (resNeedTUN || clashNeedTUN)
+	useFakeIP := wantTUN && ((clashNeedTUN && cfg.Clash.Mode != "direct") || len(domGroups) > 0)
+
+	if useFakeIP {
+		dnsServers = append(dnsServers, map[string]any{
+			"type":        "fakeip",
+			"tag":         "dns-fakeip",
+			"inet4_range": "198.18.0.0/15",
+		})
+		var tunFakeIPDNSRules []map[string]any
+		filterSuffixes := excludeSeriesMatched(defaultFakeIPFilterSuffixes, domGroups)
+		filterDomains := excludeSeriesMatched(defaultFakeIPFilterDomains, domGroups)
+		if len(filterDomains) > 0 || len(filterSuffixes) > 0 {
+			filterRule := map[string]any{
+				"server": "dns-direct",
+			}
+			if len(filterDomains) > 0 {
+				filterRule["domain"] = filterDomains
+			}
+			if len(filterSuffixes) > 0 {
+				filterRule["domain_suffix"] = filterSuffixes
+			}
+			tunFakeIPDNSRules = append(tunFakeIPDNSRules, filterRule)
+		}
+		tunFakeIPDNSRules = append(tunFakeIPDNSRules,
+			map[string]any{
+				"inbound":    []string{"tun-myhomeip"},
+				"query_type": []string{"HTTPS", "SVCB"},
+				"action":     "predefined",
+				"rcode":      "NOERROR",
+			},
+			map[string]any{
+				"inbound":    []string{"tun-myhomeip"},
+				"query_type": []string{"A", "AAAA"},
+				"server":     "dns-fakeip",
+			},
+		)
+		// Insert FakeIP rules right after corporate VPN Split-DNS & user bypassDomains (ahead of pinned/series/clash DNS rules),
+		// while myhomeipd and Forced-Direct BypassApps are prepended ahead of everything below.
+		insertPos := 0
+		for insertPos < len(dnsRules) {
+			srv, _ := dnsRules[insertPos]["server"].(string)
+			if srv == "dns-direct" || strings.HasPrefix(srv, "dns-vpn-") {
+				insertPos++
+				continue
+			}
+			break
+		}
+		combinedDNS := make([]map[string]any, 0, len(dnsRules)+len(tunFakeIPDNSRules))
+		combinedDNS = append(combinedDNS, dnsRules[:insertPos]...)
+		combinedDNS = append(combinedDNS, tunFakeIPDNSRules...)
+		combinedDNS = append(combinedDNS, dnsRules[insertPos:]...)
+		dnsRules = combinedDNS
+	}
 
 	// Priority 0: User-configured Forced-Direct Apps & Processes (cfg.BypassApps).
 	// Placed AHEAD of general TUN DNS hijack, ip_is_private, Residential Series pinned apps, Series domain rules,
@@ -1315,6 +1405,24 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 			// Priority 2a: User's Prepend Custom Rules (highest precedence in Clash rule mode)
 			appendClashCustomRules(&dnsRules, &routeRules, prependRules)
 
+			// Built-in Direct Service Domains (steamserver.net CM login/heartbeat & steamconnecttest.com online check):
+			// placed ahead of subscription RuleChunks and geosite-noncn so proxy relays that block non-443 ports
+			// (27015-27030) never drop Steam offline, while still yielding to user Residential Series or Custom Rules.
+			builtInDirectServices := excludeCustomNonDirect(
+				excludeSeriesMatched(model.ToASCIIDomainSlice(model.BuiltInDirectServiceDomains), domGroups),
+				cfg.Clash.CustomRules,
+			)
+			if len(builtInDirectServices) > 0 {
+				dnsRules = append(dnsRules, map[string]any{
+					"domain_suffix": builtInDirectServices,
+					"server":        "dns-direct",
+				})
+				routeRules = append(routeRules, map[string]any{
+					"domain_suffix": builtInDirectServices,
+					"outbound":      "direct-nic",
+				})
+			}
+
 			// Priority 2b: Subscription rules (RuleChunks)
 			for _, chunk := range cfg.Clash.RuleChunks {
 				if dMap := clashChunkToDNSRule(chunk); dMap != nil {
@@ -1500,13 +1608,25 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 		"outbounds": outbounds,
 		"route":     routeObj,
 	}
+	expMap := map[string]any{}
 	if clashAPIPort > 0 {
-		root["experimental"] = map[string]any{
-			"clash_api": map[string]any{
-				"external_controller": fmt.Sprintf("127.0.0.1:%d", clashAPIPort),
-				"secret":              clashAPISecret,
-			},
+		expMap["clash_api"] = map[string]any{
+			"external_controller": fmt.Sprintf("127.0.0.1:%d", clashAPIPort),
+			"secret":              clashAPISecret,
 		}
+	}
+	if useFakeIP {
+		cacheCfg := map[string]any{
+			"enabled":      true,
+			"store_fakeip": true,
+		}
+		if strings.TrimSpace(workDir) != "" {
+			cacheCfg["path"] = filepath.Join(workDir, "fakeip-cache.db")
+		}
+		expMap["cache_file"] = cacheCfg
+	}
+	if len(expMap) > 0 {
+		root["experimental"] = expMap
 	}
 	return root, nil
 }

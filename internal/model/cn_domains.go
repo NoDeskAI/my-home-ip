@@ -209,6 +209,8 @@ var DefaultCNDomainSuffixes = []string{
 	"steampowered.com.8686c.com",
 	"steamstatic.com.8686c.com",
 	"alibaba.cdn.steampipe.steamcontent.com",
+	"steamserver.net",
+	"steamconnecttest.com",
 	"cainiao.com",
 	"tbcache.com",
 	"wechatpay.cn",
@@ -227,6 +229,14 @@ var DefaultCNDomainSuffixes = []string{
 	"kugou.com",
 	"115.com",
 	"yuque.com",
+}
+
+// BuiltInDirectServiceDomains lists latency- and port-sensitive game session/connectivity check domains
+// (such as Steam CM login/heartbeat servers on ports 27015-27030 and Steam online connectivity probes)
+// that are reachable directly nationwide (~30ms) and frequently broken or port-blocked by proxy relays.
+var BuiltInDirectServiceDomains = []string{
+	"steamserver.net",
+	"steamconnecttest.com",
 }
 
 // EffectiveCNDomains returns the user's customized CN domain suffix list if modified,

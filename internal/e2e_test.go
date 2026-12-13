@@ -5296,3 +5296,152 @@ proxies:
 		t.Fatalf("expected forced-direct tunnel to survive ClosePassthroughConnections(), got %q (err=%v)", string(reply), err)
 	}
 }
+
+func TestTUNFakeIPAndBuiltInSteamDirectServiceDomains(t *testing.T) {
+	// 1. Verify steamserver.net and steamconnecttest.com are built-in direct in DefaultCNDomainSuffixes,
+	// while Store & Community remain routed via proxy rules.
+	for _, h := range []string{"cmp1-hkg1.steamserver.net", "ipv6check-http.steamserver.net", "steamconnecttest.com"} {
+		if !model.MatchCNDomain(h, model.DefaultCNDomainSuffixes) {
+			t.Fatalf("expected %q to match DefaultCNDomainSuffixes direct list", h)
+		}
+	}
+	for _, h := range []string{"store.steampowered.com", "steamcommunity.com", "api.steampowered.com"} {
+		if model.MatchCNDomain(h, model.DefaultCNDomainSuffixes) {
+			t.Fatalf("expected %q NOT to match DefaultCNDomainSuffixes", h)
+		}
+	}
+
+	// 2. Verify BuiltInDirectServiceDomains precedes subscription RuleChunks (even if a subscription contains
+	// DOMAIN-KEYWORD,steam,PROXY) and TUN mode enables FakeIP (198.18.0.0/15 + cache_file.store_fakeip)
+	// while keeping BypassApps, Corporate VPN Split-DNS, bypassDomains, and Windows NCSI ahead of dns-fakeip.
+	parsedNodes, _, _, _, err := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "SG-Node"
+    type: socks5
+    server: 127.0.0.1
+    port: 19091
+`, "sub-fakeip")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.BypassApps = []model.SeriesApp{{AppName: "DirectGame", AppPath: "directgame.exe"}}
+	cfg.Clash.Enabled = true
+	cfg.Clash.Mode = "rule"
+	cfg.Clash.ListenPort = 24820
+	cfg.Clash.Nodes = parsedNodes
+	cfg.Clash.CNDomainsCustomized = true
+	cfg.Clash.CNDomains = []string{"cn"}
+	cfg.Clash.RuleChunks = []model.ClashRuleChunk{
+		{
+			Action:  "proxy",
+			Keyword: []string{"steam"},
+			Suffix:  []string{"steamserver.net", "steamcommunity.com"},
+		},
+	}
+
+	workDir := t.TempDir()
+	env := netenv.EnvironmentSnapshot{
+		PhysicalInterface: "WLAN 2",
+		LocalSubnets:      []string{"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"},
+		VPNTunnels: []netenv.VPNTunnelInfo{
+			{
+				Interface:  "utun7",
+				Routes:     []string{"10.77.0.0/16"},
+				DNSServers: []string{"10.77.0.1"},
+				DNSDomains: []string{"corp.internal"},
+			},
+		},
+	}
+
+	sbMap, err := singbox.BuildConfigWithWorkDir(cfg, env, true, 24801, 24803, "sec456", "MyHomeIP|198.51.100.1/30", workDir)
+	if err != nil {
+		t.Fatalf("BuildConfigWithWorkDir failed: %v", err)
+	}
+	rawJSON, err := json.MarshalIndent(sbMap, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Check FakeIP server & experimental.cache_file.store_fakeip
+	dnsObj := sbMap["dns"].(map[string]any)
+	servers := dnsObj["servers"].([]map[string]any)
+	hasFakeIPServer := false
+	for _, s := range servers {
+		if s["type"] == "fakeip" && s["tag"] == "dns-fakeip" && s["inet4_range"] == "198.18.0.0/15" {
+			hasFakeIPServer = true
+			break
+		}
+	}
+	if !hasFakeIPServer {
+		t.Fatalf("expected dns-fakeip server (198.18.0.0/15) in TUN config:\n%s", string(rawJSON))
+	}
+	expObj, _ := sbMap["experimental"].(map[string]any)
+	cacheObj, _ := expObj["cache_file"].(map[string]any)
+	if cacheObj == nil || cacheObj["enabled"] != true || cacheObj["store_fakeip"] != true {
+		t.Fatalf("expected experimental.cache_file.store_fakeip=true, got %+v", expObj)
+	}
+
+	// Verify DNS rule precedence: myhomeipd, BypassApps, VPN Split-DNS, bypassDomains, and NCSI filter precede dns-fakeip!
+	dnsRules := dnsObj["rules"].([]map[string]any)
+	daemonDNSIdx, bypassAppDNSIdx, vpnDNSIdx, ncsiDNSIdx, httpsPredefIdx, fakeIPRuleIdx := -1, -1, -1, -1, -1, -1
+	for i, dr := range dnsRules {
+		b, _ := json.Marshal(dr)
+		s := string(b)
+		if strings.Contains(s, "myhomeipd") && dr["server"] == "dns-direct" && daemonDNSIdx < 0 {
+			daemonDNSIdx = i
+		}
+		if strings.Contains(s, "directgame") && dr["server"] == "dns-direct" && bypassAppDNSIdx < 0 {
+			bypassAppDNSIdx = i
+		}
+		if dr["server"] == "dns-vpn-utun7" && vpnDNSIdx < 0 {
+			vpnDNSIdx = i
+		}
+		if strings.Contains(s, "msftncsi.com") && dr["server"] == "dns-direct" && ncsiDNSIdx < 0 {
+			ncsiDNSIdx = i
+		}
+		if dr["action"] == "predefined" && strings.Contains(s, "HTTPS") && httpsPredefIdx < 0 {
+			httpsPredefIdx = i
+		}
+		if dr["server"] == "dns-fakeip" && fakeIPRuleIdx < 0 {
+			fakeIPRuleIdx = i
+		}
+	}
+	if daemonDNSIdx < 0 || bypassAppDNSIdx < 0 || vpnDNSIdx < 0 || ncsiDNSIdx < 0 || httpsPredefIdx < 0 || fakeIPRuleIdx < 0 {
+		t.Fatalf("missing expected FakeIP DNS rules (daemon=%d bypass=%d vpn=%d ncsi=%d https=%d fakeip=%d):\n%s",
+			daemonDNSIdx, bypassAppDNSIdx, vpnDNSIdx, ncsiDNSIdx, httpsPredefIdx, fakeIPRuleIdx, string(rawJSON))
+	}
+	if !(daemonDNSIdx < fakeIPRuleIdx && bypassAppDNSIdx < fakeIPRuleIdx && vpnDNSIdx < fakeIPRuleIdx && ncsiDNSIdx < fakeIPRuleIdx && httpsPredefIdx < fakeIPRuleIdx) {
+		t.Fatalf("expected direct/VPN/NCSI/HTTPS DNS rules before dns-fakeip (daemon=%d bypass=%d vpn=%d ncsi=%d https=%d fakeip=%d)",
+			daemonDNSIdx, bypassAppDNSIdx, vpnDNSIdx, ncsiDNSIdx, httpsPredefIdx, fakeIPRuleIdx)
+	}
+
+	// Verify Route rule precedence: built-in steamserver.net + steamconnecttest.com -> direct-nic MUST precede subscription RuleChunks -> clash-select!
+	routeRules := sbMap["route"].(map[string]any)["rules"].([]map[string]any)
+	steamDirectIdx, subClashIdx := -1, -1
+	for i, rr := range routeRules {
+		b, _ := json.Marshal(rr)
+		s := string(b)
+		if rr["outbound"] == "direct-nic" && strings.Contains(s, "steamserver.net") && strings.Contains(s, "steamconnecttest.com") && steamDirectIdx < 0 {
+			steamDirectIdx = i
+		}
+		if rr["outbound"] == "clash-select" && strings.Contains(s, "steamcommunity.com") && subClashIdx < 0 {
+			subClashIdx = i
+		}
+	}
+	if steamDirectIdx < 0 || subClashIdx < 0 || steamDirectIdx >= subClashIdx {
+		t.Fatalf("expected built-in steamserver.net direct rule (idx=%d) strictly BEFORE subscription proxy rule (idx=%d):\n%s",
+			steamDirectIdx, subClashIdx, string(rawJSON))
+	}
+
+	if sbBin := singbox.FindBinary(""); sbBin != "" {
+		chkPath := filepath.Join(workDir, "sb-v234-fakeip-check.json")
+		_ = os.WriteFile(chkPath, rawJSON, 0o600)
+		if out, cErr := exec.Command(sbBin, "check", "-c", chkPath).CombinedOutput(); cErr != nil {
+			t.Fatalf("sing-box check failed: %s (%v)", string(out), cErr)
+		}
+	}
+}
