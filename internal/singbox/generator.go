@@ -553,12 +553,7 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 	model.NormalizeClashConfig(&cfg.Clash)
 
 	dnsServers := []map[string]any{
-		{
-			"type":   "udp",
-			"tag":    "dns-direct",
-			"server": "223.5.5.5",
-			"detour": "direct-nic",
-		},
+		buildDirectDNSServer(),
 	}
 	dnsRules := []map[string]any{}
 	inbounds := []map[string]any{}
@@ -1629,6 +1624,17 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 		root["experimental"] = expMap
 	}
 	return root, nil
+}
+
+func buildDirectDNSServer() map[string]any {
+	return map[string]any{
+		"type":        "https",
+		"tag":         "dns-direct",
+		"server":      "223.5.5.5",
+		"server_port": 443,
+		"path":        "/dns-query",
+		"detour":      "direct-nic",
+	}
 }
 
 func clashNodeTag(nodeID string) string {
@@ -2785,12 +2791,7 @@ func AutoMatchTransit(ctx context.Context, binPath, physNIC string, proxy model.
 		"log": map[string]any{"level": "error"},
 		"dns": map[string]any{
 			"servers": []map[string]any{
-				{
-					"type":   "udp",
-					"tag":    "dns-direct",
-					"server": "223.5.5.5",
-					"detour": "direct-nic",
-				},
+				buildDirectDNSServer(),
 			},
 			"final": "dns-direct",
 		},
@@ -3017,7 +3018,7 @@ func testClashNodeBatch(ctx context.Context, binPath, physNIC string, batch []mo
 		"log": map[string]any{"level": "error"},
 		"dns": map[string]any{
 			"servers": []map[string]any{
-				{"type": "udp", "tag": "dns-direct", "server": "223.5.5.5", "detour": "direct-nic"},
+				buildDirectDNSServer(),
 			},
 			"final": "dns-direct",
 		},
@@ -3794,7 +3795,7 @@ func EvaluateOptimalClashTransit(ctx context.Context, binPath, physNIC string, p
 		"log": map[string]any{"level": "error"},
 		"dns": map[string]any{
 			"servers": []map[string]any{
-				{"type": "udp", "tag": "dns-direct", "server": "223.5.5.5", "detour": "direct-nic"},
+				buildDirectDNSServer(),
 			},
 			"final": "dns-direct",
 		},

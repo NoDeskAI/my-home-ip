@@ -4474,8 +4474,10 @@ func TestRuleModeGeositeGeoipResolveAndTUNGamingDirectPath(t *testing.T) {
 		// Point dns-direct at our mock domestic DNS server (and remove bind_interface on direct-nic so loopback test runs portably)
 		for _, srv := range liveMap["dns"].(map[string]any)["servers"].([]map[string]any) {
 			if srv["tag"] == "dns-direct" {
+				srv["type"] = "udp"
 				srv["server"] = "127.0.0.1"
 				srv["server_port"] = dnsPort
+				delete(srv, "path")
 				delete(srv, "detour")
 			}
 		}
@@ -5599,5 +5601,64 @@ proxies:
 	}
 	if gotCmd := netenv.ExtractWindowsTaskXMLCommand(xmlText); gotCmd != exePath {
 		t.Fatalf("ExtractWindowsTaskXMLCommand = %q, want %q", gotCmd, exePath)
+	}
+}
+
+func TestV238DirectDNSUsesEncryptedDoH(t *testing.T) {
+	parsedNodes, _, _, _, err := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "JP-01"
+    type: socks5
+    server: 198.51.100.10
+    port: 1080
+`, "sub-v238")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := model.DefaultConfig()
+	cfg.TunEnabled = true
+	cfg.Clash.Enabled = true
+	cfg.Clash.Mode = "rule"
+	cfg.Clash.Nodes = parsedNodes
+	workDir := t.TempDir()
+	sbCfg, err := singbox.BuildConfigWithWorkDir(
+		cfg,
+		netenv.EnvironmentSnapshot{PhysicalInterface: "Ethernet"},
+		true,
+		0,
+		0,
+		"",
+		"",
+		workDir,
+	)
+	if err != nil {
+		t.Fatalf("BuildConfigWithWorkDir failed: %v", err)
+	}
+	dnsObj, _ := sbCfg["dns"].(map[string]any)
+	servers, _ := dnsObj["servers"].([]map[string]any)
+	var found bool
+	for _, srv := range servers {
+		if srv["tag"] != "dns-direct" {
+			continue
+		}
+		found = true
+		if srv["type"] != "https" || srv["server"] != "223.5.5.5" || srv["server_port"] != 443 || srv["path"] != "/dns-query" || srv["detour"] != "direct-nic" {
+			t.Fatalf("unexpected dns-direct config: %#v", srv)
+		}
+	}
+	if !found {
+		t.Fatalf("dns-direct server not found in dns.servers")
+	}
+
+	if bin, bErr := exec.LookPath("sing-box"); bErr == nil && bin != "" {
+		raw, _ := json.MarshalIndent(sbCfg, "", "  ")
+		cfgFile := filepath.Join(workDir, "check-doh.json")
+		if wErr := os.WriteFile(cfgFile, raw, 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		out, cErr := exec.Command(bin, "check", "-c", cfgFile).CombinedOutput()
+		if cErr != nil {
+			t.Fatalf("sing-box check failed: %v (%s)", cErr, string(out))
+		}
 	}
 }
