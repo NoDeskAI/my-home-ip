@@ -30,7 +30,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "2.3.6"
+const DaemonVersion = "2.3.5"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -477,14 +477,6 @@ func (s *Server) ensureCleanKernelPorts(cfg model.AppConfig, dispPort, bridgePor
 	return updated
 }
 
-func systemProxyBypassArgs(cfg model.AppConfig) []string {
-	entries := append([]string(nil), model.EffectiveBypassEntries(cfg)...)
-	if cfg.Clash.Mode != "global" {
-		entries = append(entries, model.ActiveBuiltInDirectServiceDomains(cfg)...)
-	}
-	return model.ExpandMacOSProxyBypassArgs(entries)
-}
-
 func (s *Server) Reconcile() error {
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
@@ -515,7 +507,7 @@ func (s *Server) Reconcile() error {
 				true,
 				"127.0.0.1",
 				cfg.DispatcherPort,
-				systemProxyBypassArgs(cfg)...,
+				model.ExpandMacOSProxyBypassArgs(bypassEntries)...,
 			)
 		} else if ok, _ := netenv.IsSystemProxyInRange(21899, 21999); ok {
 			_ = netenv.SetMacOSSystemProxy(false, "", 0)
@@ -2180,7 +2172,7 @@ func (s *Server) handleClashToggle(w http.ResponseWriter, r *http.Request) {
 	if !s.privileged {
 		clashActive := updated.Clash.Enabled && len(updated.Clash.Nodes) > 0
 		if clashActive && updated.Clash.SetSystemProxy {
-			_ = netenv.SetMacOSSystemProxy(true, "127.0.0.1", updated.DispatcherPort, systemProxyBypassArgs(updated)...)
+			_ = netenv.SetMacOSSystemProxy(true, "127.0.0.1", updated.DispatcherPort)
 		} else if ok, _ := netenv.IsSystemProxyInRange(21899, 21999); ok {
 			_ = netenv.SetMacOSSystemProxy(false, "", 0)
 		}

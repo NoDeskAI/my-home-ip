@@ -231,69 +231,12 @@ var DefaultCNDomainSuffixes = []string{
 	"yuque.com",
 }
 
-// BuiltInDirectServiceDomains lists latency-, port-, and anti-cheat/WAF-sensitive game session & launcher domains
-// (Steam CM login/heartbeat servers on ports 27015-27030, Steam connectivity probes, and Escape from Tarkov /
-// Battlestate Games login & raid backends that strictly blacklist public airport proxy IPs and require native
-// direct sockets so per-process WFP game accelerators such as NetEase UU can intercept and accelerate them).
+// BuiltInDirectServiceDomains lists latency- and port-sensitive game session/connectivity check domains
+// (such as Steam CM login/heartbeat servers on ports 27015-27030 and Steam online connectivity probes)
+// that are reachable directly nationwide (~30ms) and frequently broken or port-blocked by proxy relays.
 var BuiltInDirectServiceDomains = []string{
 	"steamserver.net",
 	"steamconnecttest.com",
-	"escapefromtarkov.com",
-	"tarkov.com",
-	"battlestategames.com",
-}
-
-// ActiveBuiltInDirectServiceDomains returns BuiltInDirectServiceDomains excluding any domain explicitly
-// claimed by an enabled Residential Series or an enabled non-direct user ClashCustomRule.
-func ActiveBuiltInDirectServiceDomains(cfg AppConfig) []string {
-	var domGroups []DomainRuleGroup
-	if cfg.Enabled {
-		domGroups = EffectiveDomainRules(cfg)
-	}
-	out := make([]string, 0, len(BuiltInDirectServiceDomains))
-	for _, rawDom := range BuiltInDirectServiceDomains {
-		if len(domGroups) > 0 {
-			if matched, _ := MatchDomain(rawDom, domGroups); matched {
-				continue
-			}
-		}
-		if IsDomainOverriddenByCustomNonDirect(rawDom, cfg.Clash.CustomRules) {
-			continue
-		}
-		out = append(out, rawDom)
-	}
-	return out
-}
-
-// IsDomainOverriddenByCustomNonDirect reports whether any enabled non-direct ClashCustomRule matches rawDom.
-func IsDomainOverriddenByCustomNonDirect(rawDom string, customRules []ClashCustomRule) bool {
-	if len(customRules) == 0 {
-		return false
-	}
-	item := CanonicalHostFast(rawDom)
-	for _, cr := range customRules {
-		if !cr.Enabled || cr.Action == "direct" {
-			continue
-		}
-		switch cr.Type {
-		case "DOMAIN":
-			if item == CanonicalHostFast(cr.Value) {
-				return true
-			}
-		case "DOMAIN-SUFFIX":
-			cv := CanonicalHostFast(cr.Value)
-			if item == cv || strings.HasSuffix(item, "."+cv) {
-				return true
-			}
-		case "DOMAIN-KEYWORD":
-			for _, kw := range ExpandKeywordForWire(cr.Value) {
-				if strings.Contains(item, kw) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 // EffectiveCNDomains returns the user's customized CN domain suffix list if modified,

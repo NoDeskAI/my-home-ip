@@ -1883,9 +1883,6 @@ func MatchClashHostRule(host string, cfg ClashConfig) (string, bool, bool) {
 	if act, ok := matchCustomPass(false); ok {
 		return act, true, true
 	}
-	if !IsDomainOverriddenByCustomNonDirect(h, cfg.CustomRules) && MatchDomainSuffixList(h, BuiltInDirectServiceDomains) {
-		return "direct", false, true
-	}
 	for _, ch := range cfg.RuleChunks {
 		for _, d := range ch.Domain {
 			if h == CanonicalHostFast(d) {

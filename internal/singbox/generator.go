@@ -878,23 +878,7 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 			"aTrustAgent.exe",
 			"Corplink.exe",
 			"feilian.exe",
-			// Mainstream domestic game accelerators (WFP/TDI per-process tunnel engines)
-			"uu.exe",
-			"uu_launcher.exe",
-			"uu_neths_helper.exe",
-			"uu_cloudsyn.exe",
-			"uugame.exe",
-			"leigod.exe",
-			"leigod_acc.exe",
-			"xunyou.exe",
-			"qiyou.exe",
-			"akspeedy.exe",
-			"biubiu.exe",
 		}
-		dnsRules = append(dnsRules, map[string]any{
-			"process_name": winDaemonNames,
-			"server":       "dns-direct",
-		})
 		routeRules = append(routeRules, map[string]any{
 			"process_name": winDaemonNames,
 			"outbound":     "direct-nic",
@@ -1063,15 +1047,7 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 			"inet4_range": "198.18.0.0/15",
 		})
 		var tunFakeIPDNSRules []map[string]any
-		rawFilterSuffixes := append([]string(nil), defaultFakeIPFilterSuffixes...)
-		if !clashActive || cfg.Clash.Mode != "global" {
-			builtInRealIP := excludeCustomNonDirect(
-				excludeSeriesMatched(model.ToASCIIDomainSlice(model.BuiltInDirectServiceDomains), domGroups),
-				cfg.Clash.CustomRules,
-			)
-			rawFilterSuffixes = append(rawFilterSuffixes, builtInRealIP...)
-		}
-		filterSuffixes := excludeSeriesMatched(rawFilterSuffixes, domGroups)
+		filterSuffixes := excludeSeriesMatched(defaultFakeIPFilterSuffixes, domGroups)
 		filterDomains := excludeSeriesMatched(defaultFakeIPFilterDomains, domGroups)
 		if len(filterDomains) > 0 || len(filterSuffixes) > 0 {
 			filterRule := map[string]any{
