@@ -22,9 +22,9 @@ export interface SeriesPreset {
 export const SERIES_PRESETS: SeriesPreset[] = [
   {
     key: "google",
-    label: "Google 系列",
-    name: "Google / Gemini 系列",
-    nameAliases: ["google 系列", "gemini 系列"],
+    label: "Google 模板",
+    name: "Google / Gemini 模板",
+    nameAliases: ["google / gemini 系列", "google 系列", "gemini 系列", "google 模板", "gemini 模板"],
     nameKeywords: ["google", "gemini", "antigravity"],
     anchorDomain: "google.com",
     appHints: ["antigravity", "gemini", "google drive", "googledrivefs", "android studio", "studio64", "google earth"],
@@ -59,9 +59,9 @@ export const SERIES_PRESETS: SeriesPreset[] = [
   },
   {
     key: "openai",
-    label: "OpenAI 系列",
-    name: "OpenAI / ChatGPT 系列",
-    nameAliases: ["openai 系列", "chatgpt 系列"],
+    label: "OpenAI 模板",
+    name: "OpenAI / ChatGPT 模板",
+    nameAliases: ["openai / chatgpt 系列", "openai 系列", "chatgpt 系列", "openai 模板", "chatgpt 模板"],
     nameKeywords: ["openai", "chatgpt", "codex"],
     anchorDomain: "openai.com",
     appHints: ["chatgpt", "codex"],
@@ -87,9 +87,9 @@ export const SERIES_PRESETS: SeriesPreset[] = [
   },
   {
     key: "claude",
-    label: "Claude 系列",
-    name: "Anthropic / Claude 系列",
-    nameAliases: ["claude 系列", "anthropic 系列"],
+    label: "Claude 模板",
+    name: "Anthropic / Claude 模板",
+    nameAliases: ["anthropic / claude 系列", "claude 系列", "anthropic 系列", "claude 模板", "anthropic 模板"],
     nameKeywords: ["claude", "anthropic"],
     anchorDomain: "claude.ai",
     appHints: ["claude"],
@@ -110,9 +110,9 @@ export const SERIES_PRESETS: SeriesPreset[] = [
   },
   {
     key: "cursor",
-    label: "Cursor 系列",
-    name: "Cursor / Windsurf 系列",
-    nameAliases: ["cursor 系列", "windsurf 系列"],
+    label: "Cursor 模板",
+    name: "Cursor / Windsurf 模板",
+    nameAliases: ["cursor / windsurf 系列", "cursor 系列", "windsurf 系列", "cursor 模板", "windsurf 模板"],
     nameKeywords: ["cursor", "windsurf", "codeium"],
     anchorDomain: "cursor.com",
     appHints: ["cursor", "windsurf", "codeium"],
@@ -130,9 +130,9 @@ export const SERIES_PRESETS: SeriesPreset[] = [
   },
   {
     key: "x",
-    label: "X / Grok 系列",
-    name: "X / Grok 系列",
-    nameAliases: ["x (x.com) 系列", "x 系列", "twitter 系列", "grok 系列"],
+    label: "X / Grok 模板",
+    name: "X / Grok 模板",
+    nameAliases: ["x / grok 系列", "x (x.com) 系列", "x 系列", "twitter 系列", "grok 系列", "x 模板", "grok 模板"],
     nameKeywords: ["grok", "twitter"],
     anchorDomain: "x.com",
     appHints: ["grok", "tweetdeck", "twitter"],
@@ -158,9 +158,9 @@ export const SERIES_PRESETS: SeriesPreset[] = [
   },
   {
     key: "instagram",
-    label: "Instagram 系列",
-    name: "Instagram 系列",
-    nameAliases: ["ig 系列", "meta / instagram 系列"],
+    label: "Instagram 模板",
+    name: "Instagram 模板",
+    nameAliases: ["instagram 系列", "ig 系列", "meta / instagram 系列", "ig 模板", "meta / instagram 模板"],
     nameKeywords: ["instagram", "threads"],
     anchorDomain: "instagram.com",
     appHints: ["instagram", "threads", "messenger"],
@@ -188,9 +188,9 @@ export const SERIES_PRESETS: SeriesPreset[] = [
   },
   {
     key: "tiktok",
-    label: "TikTok 系列",
-    name: "TikTok 系列",
-    nameAliases: ["tk 系列"],
+    label: "TikTok 模板",
+    name: "TikTok 模板",
+    nameAliases: ["tiktok 系列", "tk 系列", "tk 模板"],
     nameKeywords: ["tiktok"],
     anchorDomain: "tiktok.com",
     appHints: ["tiktok", "livestudio", "capcut"],
@@ -225,8 +225,9 @@ export const SERIES_PRESETS: SeriesPreset[] = [
   },
   {
     key: "shopify",
-    label: "Shopify 系列",
-    name: "Shopify 系列",
+    label: "Shopify 模板",
+    name: "Shopify 模板",
+    nameAliases: ["shopify 系列"],
     nameKeywords: ["shopify"],
     anchorDomain: "shopify.com",
     appHints: ["shopify"],
@@ -411,7 +412,7 @@ export function suggestDomainsForApp(appName: string): { seriesName: string; dom
       return { seriesName: preset.name, domains: preset.domains };
     }
   }
-  return { seriesName: `${appName} 系列`, domains: [] };
+  return { seriesName: `${appName} 模板`, domains: [] };
 }
 
 export function parseDomainInput(text: string): string[] {

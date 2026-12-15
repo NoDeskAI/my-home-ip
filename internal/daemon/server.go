@@ -1988,7 +1988,7 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 		}
 		name := strings.TrimSpace(req.Name)
 		if name == "" || strings.TrimSpace(req.ProxyID) == "" {
-			writeErr(w, http.StatusBadRequest, errors.New("请填写系列名称并选择目标住宅 IP"))
+			writeErr(w, http.StatusBadRequest, errors.New("请填写模板名称并选择目标住宅 IP"))
 			return
 		}
 		seenApps := map[string]bool{}
@@ -2008,7 +2008,7 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 		}
 		domains := model.NormalizeDomainList(req.Domains)
 		if len(apps) == 0 && len(domains) == 0 {
-			writeErr(w, http.StatusBadRequest, errors.New("一个系列至少需要包含 1 个应用或 1 条有效域名规则"))
+			writeErr(w, http.StatusBadRequest, errors.New("一个模板至少需要包含 1 个应用或 1 条有效域名规则"))
 			return
 		}
 		enabled := true
@@ -2058,7 +2058,7 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		id := strings.TrimSpace(r.URL.Query().Get("id"))
 		if id == "" {
-			writeErr(w, http.StatusBadRequest, errors.New("缺少系列 id"))
+			writeErr(w, http.StatusBadRequest, errors.New("缺少模板 id"))
 			return
 		}
 		_, err := s.store.Update(func(cfg *model.AppConfig) error {

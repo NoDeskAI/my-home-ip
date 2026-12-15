@@ -1983,7 +1983,7 @@ export default function App() {
       (a) => a.app_path.toLowerCase() !== appPath.toLowerCase()
     );
     if (nextApps.length === 0 && (s.domains || []).length === 0) {
-      showMsg("该系列暂无域名规则，至少需保留 1 个关联应用", "warning");
+      showMsg("该模板暂无域名规则，至少需保留 1 个关联应用", "warning");
       return;
     }
     try {
@@ -2040,7 +2040,7 @@ export default function App() {
 
   const handleSaveSeries = async () => {
     if (!seriesName.trim()) {
-      showMsg("请填写系列名称", "destructive");
+      showMsg("请填写模板名称", "destructive");
       return;
     }
     if (!seriesProxyId) {
@@ -2164,7 +2164,7 @@ export default function App() {
       }
       await refreshStatus();
       showMsg(
-        `已为 ${outdatedSeriesEntries.length} 个系列共补齐 ${totalAdded} 个预设域名`,
+        `已为 ${outdatedSeriesEntries.length} 个模板共补齐 ${totalAdded} 个预设域名`,
         "success"
       );
     } catch (e) {
@@ -3093,7 +3093,7 @@ export default function App() {
           >
             <span className="flex items-center gap-2.5">
               <Layers className="h-4 w-4" />
-              家宽系列
+              家宽模板
             </span>
             <Badge variant={activeNav === "series" ? "secondary" : "outline"} className="px-1.5 py-0 text-[10px]">
               {seriesList.length}
@@ -3211,7 +3211,7 @@ export default function App() {
                           ? "流量未接管"
                           : hasClashError
                             ? "节点连接异常"
-                            : `${modeLabel(clashMode)} · ${clashSelectedNodeName}`
+                            : `${modeLabel(clashMode)} / ${clashSelectedNodeName}`
                       : clashNodes.length === 0
                         ? "未导入订阅"
                         : "已关闭"}
@@ -3257,7 +3257,7 @@ export default function App() {
                           ? "节点连接异常"
                           : hasSysProxyIssue
                             ? "流量未接管"
-                            : `${enabledSeriesCount} 个系列生效`
+                            : `${enabledSeriesCount} 个模板生效`
                       : "已关闭"}
                   </div>
                 </div>
@@ -3450,7 +3450,7 @@ export default function App() {
               </>
             )}
             {activeNav === "series" && (
-              <h1 className="text-sm font-semibold tracking-tight">家宽系列</h1>
+              <h1 className="text-sm font-semibold tracking-tight">家宽模板</h1>
             )}
             {activeNav === "nodes" && (
               <>
@@ -3593,7 +3593,7 @@ export default function App() {
             {activeNav === "series" && (
               <Button size="sm" onClick={() => openNewSeriesDialog()}>
                 <Plus className="h-3.5 w-3.5" />
-                新建系列
+                新建模板
               </Button>
             )}
             {activeNav === "nodes" && (
@@ -4296,7 +4296,7 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-1.5 rounded-xl border bg-muted/25 px-3.5 py-2.5">
                 <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground mr-1">
                   <Sparkles className="h-3.5 w-3.5" />
-                  模板:
+                  预设:
                 </span>
                 {SERIES_PRESETS.map((preset) => (
                   <Button
@@ -4327,7 +4327,7 @@ export default function App() {
                     ) : (
                       <RefreshCw className="h-3 w-3" />
                     )}
-                    一键补齐预设 ({outdatedSeriesEntries.length} 系列)
+                    一键补齐预设 ({outdatedSeriesEntries.length} 个模板)
                   </Button>
                 )}
               </div>
@@ -4336,7 +4336,7 @@ export default function App() {
                 <Card className="border-dashed">
                   <CardContent className="flex flex-col items-center justify-center py-14 text-center gap-2.5">
                     <Layers className="h-9 w-9 text-muted-foreground/45" />
-                    <div className="text-sm font-medium">暂无家宽系列</div>
+                    <div className="text-sm font-medium">暂无家宽模板</div>
                   </CardContent>
                 </Card>
               ) : (
@@ -4401,14 +4401,14 @@ export default function App() {
                               <Switch
                                 checked={s.enabled}
                                 onCheckedChange={(v) => handleToggleSeries(s, v)}
-                                aria-label={`启用系列 ${s.name}`}
+                                aria-label={`启用模板 ${s.name}`}
                               />
                               <Button
                                 size="icon"
                                 variant="ghost"
                                 className="h-7 w-7"
                                 onClick={() => openEditSeriesDialog(s)}
-                                data-tip="编辑系列规则"
+                                data-tip="编辑模板规则"
                               >
                                 <Pencil className="h-3.5 w-3.5" />
                               </Button>
@@ -4417,7 +4417,7 @@ export default function App() {
                                 variant="ghost"
                                 className="h-7 w-7 text-destructive hover:text-destructive"
                                 onClick={() => handleDeleteSeries(s.id)}
-                                data-tip="删除此系列"
+                                data-tip="删除此模板"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </Button>
@@ -4668,7 +4668,7 @@ export default function App() {
                                 </Badge>
                                 {boundSeriesCount > 0 && (
                                   <Badge variant="outline" className="shrink-0 text-[10.5px]">
-                                    {boundSeriesCount} 系列
+                                    {boundSeriesCount} 模板
                                   </Badge>
                                 )}
                               </div>
@@ -4998,7 +4998,7 @@ export default function App() {
                 <Card>
                   <CardContent className="p-3 space-y-2">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold">家宽系列用量与命中明细</span>
+                      <span className="text-xs font-semibold">家宽模板用量与命中明细</span>
                       <span className="font-mono text-[11px] text-muted-foreground">
                         总活跃 {monitorData?.active_residential || 0} 连接
                       </span>
@@ -5042,7 +5042,7 @@ export default function App() {
                                 </div>
                                 <span
                                   className="font-mono text-muted-foreground tabular-nums shrink-0 cursor-help"
-                                  data-tip={target?.last_error ? `连接异常：${target.last_error}` : "系列累计上下行明细"}
+                                  data-tip={target?.last_error ? `连接异常：${target.last_error}` : "模板累计上下行明细"}
                                   data-tip-desc={`下载 ${formatBytes(su?.download_bytes)} / 上传 ${formatBytes(su?.upload_bytes)}`}
                                 >
                                   <span className="font-semibold text-foreground">{formatBytes(sBytes)}</span>
@@ -5296,15 +5296,15 @@ export default function App() {
                                         </Badge>
                                       ) : c.match_type === "domain" ? (
                                         <Badge variant="success" className="shrink-0 px-1.5 py-0 text-[10px]">
-                                          家宽·域名
+                                          家宽/域名
                                         </Badge>
                                       ) : c.match_type === "tun" ? (
                                         <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
-                                          家宽·TUN
+                                          家宽/TUN
                                         </Badge>
                                       ) : (
                                         <Badge variant="success" className="shrink-0 px-1.5 py-0 text-[10px]">
-                                          家宽·应用
+                                          家宽/应用
                                         </Badge>
                                       )}
                                       <span
@@ -5450,15 +5450,15 @@ export default function App() {
                                       </Badge>
                                     ) : ev.match_type === "domain" ? (
                                       <Badge variant="success" className="px-1.5 py-0 text-[10px]">
-                                        家宽·域名
+                                        家宽/域名
                                       </Badge>
                                     ) : ev.match_type === "tun" ? (
                                       <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                                        家宽·TUN
+                                        家宽/TUN
                                       </Badge>
                                     ) : (
                                       <Badge variant="success" className="px-1.5 py-0 text-[10px]">
-                                        家宽·应用
+                                        家宽/应用
                                       </Badge>
                                     )}
                                   </td>
@@ -6205,12 +6205,12 @@ export default function App() {
       <Dialog open={seriesDialogOpen} onOpenChange={setSeriesDialogOpen}>
         <DialogContent className="max-w-xl">
           <DialogHeader>
-            <DialogTitle>{seriesEditId ? "编辑系列" : "新建系列"}</DialogTitle>
+            <DialogTitle>{seriesEditId ? "编辑模板" : "新建模板"}</DialogTitle>
           </DialogHeader>
 
           <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden pr-0.5 space-y-3">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] text-muted-foreground">模板:</span>
+              <span className="text-[11px] text-muted-foreground">预设:</span>
               {SERIES_PRESETS.map((preset) => (
                 <Button
                   key={preset.key}
@@ -6232,7 +6232,7 @@ export default function App() {
                   id="series-name"
                   value={seriesName}
                   onChange={(e) => setSeriesName(e.target.value)}
-                  placeholder="Google / Gemini 系列"
+                  placeholder="Google / Gemini 模板"
                 />
               </div>
               <div className="min-w-0 space-y-1.5">
@@ -7166,7 +7166,7 @@ export default function App() {
                         <>
                           <AppWindow className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                           <span className="max-w-[156px] truncate">
-                            直连进程 · {inspectedConnBypassTarget.app_name}
+                            直连进程: {inspectedConnBypassTarget.app_name}
                           </span>
                         </>
                       )}
@@ -7196,7 +7196,7 @@ export default function App() {
                         <>
                           <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                           <span className="max-w-[180px] truncate">
-                            {inspectedConnHostBypassTarget.kind === "ip" ? "直连 IP" : "直连域名"} ·{" "}
+                            {inspectedConnHostBypassTarget.kind === "ip" ? "直连 IP" : "直连域名"}:{" "}
                             <span className="font-mono">{inspectedConnHostBypassTarget.value}</span>
                           </span>
                         </>
