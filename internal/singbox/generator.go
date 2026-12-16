@@ -988,16 +988,83 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 	var pinnedRegexes []string
 	var pinnedRouteRules []map[string]any
 	addedBridgeOutbounds := map[string]bool{}
+	addedSeriesSelectors := map[string]bool{}
+
+	ensureSeriesTargetTags := func(seriesID, primaryID, backupID, failMode string) (outTag, dnsTag string, primaryProxy model.ResidentialProxy, hasAnyProxy bool) {
+		pPrimary, okPrimary := proxyByID[primaryID]
+		var pBackup model.ResidentialProxy
+		okBackup := false
+		if backupID != "" && backupID != primaryID {
+			pBackup, okBackup = proxyByID[backupID]
+		}
+		if !okPrimary && !okBackup {
+			return "", "", model.ResidentialProxy{}, false
+		}
+		effPrimary := pPrimary
+		if !okPrimary {
+			effPrimary = pBackup
+			okBackup = false
+		}
+		effFailMode := model.EffectiveSeriesFailMode(failMode)
+		needSelector := seriesID != "" && (okBackup || (effFailMode == model.SeriesFailModeFallbackProxy && hasClashNodes))
+		if !needSelector {
+			return "out-" + effPrimary.ID, "dns-" + effPrimary.ID, effPrimary, true
+		}
+
+		selOutTag := "out-ser-" + seriesID
+		selDNSTag := "dns-ser-" + seriesID
+		if !addedSeriesSelectors[seriesID] {
+			addedSeriesSelectors[seriesID] = true
+			opts := []string{"out-" + effPrimary.ID}
+			defaultTag := "out-" + effPrimary.ID
+			if okBackup && pBackup.ID != effPrimary.ID {
+				opts = append(opts, "out-"+pBackup.ID)
+				if effPrimary.LastError != "" && pBackup.LastError == "" {
+					defaultTag = "out-" + pBackup.ID
+				}
+			}
+			if effFailMode == model.SeriesFailModeFallbackProxy && hasClashNodes {
+				opts = append(opts, "clash-select")
+			}
+			outbounds = append(outbounds, map[string]any{
+				"type":                        "selector",
+				"tag":                         selOutTag,
+				"outbounds":                   opts,
+				"default":                     defaultTag,
+				"interrupt_exist_connections": true,
+			})
+			dnsServers = append(dnsServers, map[string]any{
+				"type":   "tcp",
+				"tag":    selDNSTag,
+				"server": "1.1.1.1",
+				"detour": selOutTag,
+			})
+		}
+		return selOutTag, selDNSTag, effPrimary, true
+	}
+
 	for _, r := range effApps {
-		p, ok := proxyByID[r.ProxyID]
-		if !ok {
+		outTag, dnsTag, effP, hasAny := ensureSeriesTargetTags(r.ID, r.ProxyID, r.BackupProxyID, r.FailMode)
+		regexStr := appPathRegex(r.AppPath)
+		if !hasAny {
+			if model.EffectiveSeriesFailMode(r.FailMode) == model.SeriesFailModeStrict {
+				pinnedRegexes = append(pinnedRegexes, regexStr)
+				dnsRules = append(dnsRules, map[string]any{
+					"process_path_regex": []string{regexStr},
+					"action":             "predefined",
+					"rcode":              "REFUSED",
+				})
+				pinnedRouteRules = append(pinnedRouteRules, map[string]any{
+					"process_path_regex": []string{regexStr},
+					"action":             "reject",
+				})
+			}
 			continue
 		}
-		regexStr := appPathRegex(r.AppPath)
 		pinnedRegexes = append(pinnedRegexes, regexStr)
 		dnsRules = append(dnsRules, map[string]any{
 			"process_path_regex": []string{regexStr},
-			"server":             "dns-" + p.ID,
+			"server":             dnsTag,
 		})
 		if sniBridgePort > 0 {
 			bridgeTag := "sni-bridge-" + r.ID
@@ -1010,7 +1077,7 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 					"server_port": sniBridgePort,
 					"version":     "5",
 					"username":    r.ID,
-					"password":    p.ID,
+					"password":    effP.ID,
 				})
 			}
 			pinnedRouteRules = append(pinnedRouteRules,
@@ -1021,13 +1088,13 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 				},
 				map[string]any{
 					"process_path_regex": []string{regexStr},
-					"outbound":           "out-" + p.ID,
+					"outbound":           outTag,
 				},
 			)
 		} else {
 			pinnedRouteRules = append(pinnedRouteRules, map[string]any{
 				"process_path_regex": []string{regexStr},
-				"outbound":           "out-" + p.ID,
+				"outbound":           outTag,
 			})
 		}
 	}
@@ -1288,11 +1355,25 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 	// Priority 1b: Series domain rules (evaluate AFTER pinned apps, BEFORE Clash rules!)
 	if len(domGroups) > 0 {
 		for _, grp := range domGroups {
-			p, ok := proxyByID[grp.ProxyID]
-			if !ok {
+			outTag, dnsTag, effP, hasAny := ensureSeriesTargetTags(grp.SeriesID, grp.ProxyID, grp.BackupProxyID, grp.FailMode)
+			if !hasAny {
+				if model.EffectiveSeriesFailMode(grp.FailMode) == model.SeriesFailModeStrict {
+					dnsReject := map[string]any{
+						"action": "predefined",
+						"rcode":  "REFUSED",
+					}
+					addDomainMatchers(dnsReject, grp)
+					dnsRules = append(dnsRules, dnsReject)
+
+					routeReject := map[string]any{
+						"action": "reject",
+					}
+					addDomainMatchers(routeReject, grp)
+					routeRules = append(routeRules, routeReject)
+				}
 				continue
 			}
-			dnsRule := map[string]any{"server": "dns-" + p.ID}
+			dnsRule := map[string]any{"server": dnsTag}
 			addDomainMatchers(dnsRule, grp)
 			dnsRules = append(dnsRules, dnsRule)
 
@@ -1315,7 +1396,7 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 						"server_port": sniBridgePort,
 						"version":     "5",
 						"username":    grp.SeriesID,
-						"password":    p.ID,
+						"password":    effP.ID,
 					})
 				}
 				tcpRule := map[string]any{
@@ -1324,12 +1405,12 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 				}
 				addDomainMatchers(tcpRule, grp)
 				otherRule := map[string]any{
-					"outbound": "out-" + p.ID,
+					"outbound": outTag,
 				}
 				addDomainMatchers(otherRule, grp)
 				routeRules = append(routeRules, tcpRule, otherRule)
 			} else {
-				domRule := map[string]any{"outbound": "out-" + p.ID}
+				domRule := map[string]any{"outbound": outTag}
 				addDomainMatchers(domRule, grp)
 				routeRules = append(routeRules, domRule)
 			}
@@ -2270,10 +2351,10 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 		return err
 	}
 	m.fixOwnerLocked(m.cfgPath)
-	checkCmd := exec.Command(m.binPath, "check", "-c", m.cfgPath)
+	checkCmd := exec.Command(m.binPath, "--disable-color", "check", "-c", m.cfgPath)
 	netenv.HideSubprocessWindow(checkCmd)
 	if out, err := checkCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("sing-box 配置校验失败: %s (%w)", strings.TrimSpace(string(out)), err)
+		return fmt.Errorf("sing-box 配置校验失败: %s (%w)", strings.TrimSpace(stripANSI(string(out))), err)
 	}
 
 	m.stopLocked()
@@ -2290,7 +2371,7 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 	m.logReadOffset = 0
 	m.logMu.Unlock()
 	m.fixOwnerLocked(m.logPath)
-	cmd := exec.Command(m.binPath, "run", "-c", m.cfgPath)
+	cmd := exec.Command(m.binPath, "--disable-color", "run", "-c", m.cfgPath)
 	netenv.HideSubprocessWindow(cmd)
 	configureSingBoxCmdPlatform(cmd)
 	cmd.Stdout = logFile
@@ -3435,6 +3516,76 @@ func (m *Manager) SyncResidentialTransits(proxies []model.ResidentialProxy, node
 	m.syncResidentialTransitsLocked(proxies, nodes)
 }
 
+// SyncSeriesFailovers hot-switches each residential template's `out-ser-<id>` selector between primary, backup,
+// and (only when FailMode == "fallback_proxy") clash-select based on live proxy health without restarting sing-box.
+func (m *Manager) SyncSeriesFailovers(series []model.Series, proxies []model.ResidentialProxy, unhealthy map[string]bool, hasClashNodes bool) {
+	m.mu.Lock()
+	apiPort := m.clashAPIPort
+	apiSec := m.clashAPISecret
+	running := m.cmd != nil && m.cmd.Process != nil
+	m.mu.Unlock()
+	if apiPort <= 0 || !running || len(series) == 0 {
+		return
+	}
+
+	proxyByID := make(map[string]model.ResidentialProxy, len(proxies))
+	for _, p := range proxies {
+		proxyByID[p.ID] = p
+	}
+	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 1200 * time.Millisecond}
+
+	for _, ser := range series {
+		if !ser.Enabled {
+			continue
+		}
+		pPrimary, okPrimary := proxyByID[ser.ProxyID]
+		var pBackup model.ResidentialProxy
+		okBackup := false
+		if ser.BackupProxyID != "" && ser.BackupProxyID != ser.ProxyID {
+			pBackup, okBackup = proxyByID[ser.BackupProxyID]
+		}
+		if !okPrimary && !okBackup {
+			continue
+		}
+		effFail := model.EffectiveSeriesFailMode(ser.FailMode)
+		if !okBackup && !(effFail == model.SeriesFailModeFallbackProxy && hasClashNodes) {
+			continue
+		}
+		primaryBad := !okPrimary || unhealthy[pPrimary.ID] || pPrimary.LastError != ""
+		backupBad := !okBackup || unhealthy[pBackup.ID] || pBackup.LastError != ""
+
+		var targetTag string
+		switch {
+		case okPrimary && !primaryBad:
+			targetTag = "out-" + pPrimary.ID
+		case okBackup && !backupBad:
+			targetTag = "out-" + pBackup.ID
+		case effFail == model.SeriesFailModeFallbackProxy && hasClashNodes:
+			targetTag = "clash-select"
+		case okPrimary:
+			targetTag = "out-" + pPrimary.ID
+		default:
+			targetTag = "out-" + pBackup.ID
+		}
+
+		body, _ := json.Marshal(map[string]string{"name": targetTag})
+		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("http://127.0.0.1:%d/proxies/out-ser-%s", apiPort, ser.ID), bytes.NewReader(body))
+		if err == nil {
+			if apiSec != "" {
+				req.Header.Set("Authorization", "Bearer "+apiSec)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			if resp, dErr := client.Do(req); dErr == nil {
+				_ = resp.Body.Close()
+			}
+		}
+		cancel()
+	}
+}
+
 func (m *Manager) syncResidentialTransitsLocked(proxies []model.ResidentialProxy, nodes []model.ClashNode) {
 	if m.clashAPIPort <= 0 || m.cmd == nil || m.cmd.Process == nil || len(nodes) == 0 {
 		return
@@ -3564,7 +3715,7 @@ func SelectTransitProbeCandidates(proxy model.ResidentialProxy, nodes []model.Cl
 		if clashNodeMatchesCountry(n.Name, proxy.LastCountry) {
 			s += 260
 		}
-		if strings.EqualFold(n.Protocol, "hysteria2") {
+		if strings.EqualFold(n.Protocol, "hysteria2") || strings.EqualFold(n.Protocol, "tuic") || strings.EqualFold(n.Protocol, "anytls") {
 			s += 60
 		}
 		if n.LatencyMs > 0 {

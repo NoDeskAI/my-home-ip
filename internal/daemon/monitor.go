@@ -381,7 +381,7 @@ func (s *Server) sampleMonitorTick() {
 	var recoveredProxyIDs []string
 
 	for _, ev := range logErrEvents {
-		if strings.HasPrefix(ev.OutboundTag, "out-") {
+		if strings.HasPrefix(ev.OutboundTag, "out-") && !strings.HasPrefix(ev.OutboundTag, "out-ser-") {
 			pid := strings.TrimPrefix(ev.OutboundTag, "out-")
 			h := m.resHealth[pid]
 			if h == nil {
@@ -394,10 +394,13 @@ func (s *Server) sampleMonitorTick() {
 			h.failStreak++
 			h.lastFailUnix = nowUnix
 			h.summary = ev.Summary
-			if h.failStreak >= 2 && nowUnix-h.lastHealUnix >= 25 {
-				if p, exists := proxyByID[pid]; exists && model.EffectiveTransitMode(p) == model.TransitModeAuto {
-					h.lastHealUnix = nowUnix
-					emergencyHealProxyIDs = append(emergencyHealProxyIDs, pid)
+			if h.failStreak >= 2 {
+				s.disp.MarkProxyUnhealthy(pid, 60*time.Second)
+				if nowUnix-h.lastHealUnix >= 25 {
+					if p, exists := proxyByID[pid]; exists && model.EffectiveTransitMode(p) == model.TransitModeAuto {
+						h.lastHealUnix = nowUnix
+						emergencyHealProxyIDs = append(emergencyHealProxyIDs, pid)
+					}
 				}
 			}
 		} else if strings.HasPrefix(ev.OutboundTag, "clash-") || strings.HasPrefix(ev.OutboundTag, "cnode-") {
@@ -828,6 +831,7 @@ func (s *Server) sampleMonitorTick() {
 		for pid, downBytes := range resDownByProxy {
 			if downBytes >= 2048 {
 				delete(m.resHealth, pid)
+				s.disp.ClearProxyUnhealthy(pid)
 				if pCfg, okP := proxyByID[pid]; okP && pCfg.LastError != "" {
 					recoveredProxyIDs = append(recoveredProxyIDs, pid)
 				}

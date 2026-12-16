@@ -133,22 +133,41 @@ func (b *SNIBridge) handleConn(client net.Conn) {
 	b.mu.RLock()
 	rule, hasRule := b.rules[ruleID]
 	ser, hasSeries := b.series[ruleID]
-	proxyCfg, hasProxy := b.proxies[proxyID]
-	if !hasProxy && hasSeries {
-		proxyCfg, hasProxy = b.proxies[ser.ProxyID]
-	}
-	if !hasProxy && hasRule {
-		proxyCfg, hasProxy = b.proxies[rule.ProxyID]
-	}
+	proxiesMap := b.proxies
 	clashPort := b.clashPort
 	disp := b.disp
 	onHit := b.onHit
 	b.mu.RUnlock()
 
 	isClashTUN := ruleID == "__clash__" && clashPort > 0
-	if !isClashTUN && (!hasProxy || proxyCfg.LocalPort <= 0) {
-		_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
+	var primaryID, backupID, failMode string
+	if !isClashTUN {
+		switch {
+		case hasSeries:
+			primaryID = ser.ProxyID
+			backupID = ser.BackupProxyID
+			failMode = model.EffectiveSeriesFailMode(ser.FailMode)
+		case hasRule:
+			primaryID = rule.ProxyID
+			backupID = rule.BackupProxyID
+			failMode = model.EffectiveSeriesFailMode(rule.FailMode)
+		default:
+			primaryID = proxyID
+			failMode = model.SeriesFailModeStrict
+		}
+	}
+
+	var candidates []model.ResidentialProxy
+	if !isClashTUN {
+		if disp != nil {
+			candidates = disp.ResolveResidentialCandidates(proxiesMap, primaryID, backupID)
+		} else if p, ok := proxiesMap[primaryID]; ok && p.LocalPort > 0 {
+			candidates = []model.ResidentialProxy{p}
+		}
+		if len(candidates) == 0 && !(failMode == model.SeriesFailModeFallbackProxy && clashPort > 0) {
+			_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
 	}
 
 	// Acknowledge local sing-box SOCKS5 CONNECT so the client starts sending ClientHello / HTTP request.
@@ -213,9 +232,6 @@ func (b *SNIBridge) handleConn(client net.Conn) {
 				metaIcon = ser.Apps[0].AppPath
 				metaExec = ser.Apps[0].AppPath
 			}
-			if onHit != nil {
-				onHit(ser.ID, ser.Name, metaApp, metaIcon, targetHost, proxyCfg.Name)
-			}
 		} else if hasRule {
 			bundle, dispName := procmap.ExtractOuterAppBundle(rule.AppPath)
 			metaSeriesID = rule.ID
@@ -223,58 +239,116 @@ func (b *SNIBridge) handleConn(client net.Conn) {
 			metaApp = dispName
 			metaIcon = bundle
 			metaExec = rule.AppPath
-			if onHit != nil {
-				onHit(rule.ID, rule.AppName, dispName, bundle, targetHost, proxyCfg.Name)
-			}
 		}
 	}
 
-	dialPort := proxyCfg.LocalPort
 	if isClashTUN {
-		dialPort = clashPort
-	}
-	upstream, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(dialPort), 5*time.Second)
-	if err != nil {
-		return
-	}
-	var upPort uint16
-	if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
-		upPort = uint16(la.Port)
-	}
-	if !isClashTUN && disp != nil && upPort > 0 {
-		disp.RegisterResidentialPort(upPort, ResidentialPortMeta{
-			MatchType:  "tun",
-			SeriesID:   metaSeriesID,
-			SeriesName: metaSeriesName,
-			Host:       targetHost,
-			ProxyID:    proxyCfg.ID,
-			ProxyName:  proxyCfg.Name,
-			Proc: procmap.ProcessInfo{
-				ProcessName:   metaApp,
-				AppBundlePath: metaIcon,
-				ExecPath:      metaExec,
-			},
-		})
-	}
-	defer func() {
-		_ = upstream.Close()
-		if !isClashTUN && disp != nil && upPort > 0 {
-			disp.FinishResidentialPort(upPort)
-		}
-	}()
-
-	_ = upstream.SetDeadline(time.Now().Add(8 * time.Second))
-	if err := dialSOCKS5ClientConnect(upstream, targetHost, dstPort); err != nil {
-		return
-	}
-	_ = upstream.SetDeadline(time.Time{})
-
-	if n > 0 {
-		if _, err := upstream.Write(buf[:n]); err != nil {
+		upstream, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(clashPort), 5*time.Second)
+		if err != nil {
 			return
 		}
+		defer upstream.Close()
+		_ = upstream.SetDeadline(time.Now().Add(8 * time.Second))
+		if err := dialSOCKS5ClientConnect(upstream, targetHost, dstPort); err != nil {
+			return
+		}
+		_ = upstream.SetDeadline(time.Time{})
+		if n > 0 {
+			if _, err := upstream.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+		pipeBidirectional(client, upstream, client)
+		return
 	}
-	pipeBidirectional(client, upstream, client)
+
+	for _, cand := range candidates {
+		upstream, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(cand.LocalPort), 5*time.Second)
+		if err != nil {
+			if disp != nil {
+				disp.MarkProxyUnhealthy(cand.ID, 60*time.Second)
+			}
+			continue
+		}
+		_ = upstream.SetDeadline(time.Now().Add(8 * time.Second))
+		if err := dialSOCKS5ClientConnect(upstream, targetHost, dstPort); err != nil {
+			_ = upstream.Close()
+			if disp != nil {
+				disp.MarkProxyUnhealthy(cand.ID, 60*time.Second)
+			}
+			continue
+		}
+		_ = upstream.SetDeadline(time.Time{})
+		if disp != nil {
+			disp.ClearProxyUnhealthy(cand.ID)
+		}
+		exitLabel := cand.Name
+		if primaryID != "" && cand.ID != primaryID {
+			exitLabel = cand.Name + " [备用容灾]"
+		}
+		if onHit != nil && metaSeriesID != "" {
+			onHit(metaSeriesID, metaSeriesName, metaApp, metaIcon, targetHost, exitLabel)
+		}
+		var upPort uint16
+		if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
+			upPort = uint16(la.Port)
+		}
+		if disp != nil && upPort > 0 {
+			disp.RegisterResidentialPort(upPort, ResidentialPortMeta{
+				MatchType:  "tun",
+				SeriesID:   metaSeriesID,
+				SeriesName: metaSeriesName,
+				Host:       targetHost,
+				ProxyID:    cand.ID,
+				ProxyName:  cand.Name,
+				Proc: procmap.ProcessInfo{
+					ProcessName:   metaApp,
+					AppBundlePath: metaIcon,
+					ExecPath:      metaExec,
+				},
+			})
+		}
+		defer func() {
+			_ = upstream.Close()
+			if disp != nil && upPort > 0 {
+				disp.FinishResidentialPort(upPort)
+			}
+		}()
+		if n > 0 {
+			if _, err := upstream.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+		pipeBidirectional(client, upstream, client)
+		return
+	}
+
+	// All residential candidates failed: either fail back to clashPort (only if explicitly permitted) or enforce Kill-Switch
+	if failMode == model.SeriesFailModeFallbackProxy && clashPort > 0 {
+		upstream, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(clashPort), 5*time.Second)
+		if err != nil {
+			return
+		}
+		defer upstream.Close()
+		_ = upstream.SetDeadline(time.Now().Add(8 * time.Second))
+		if err := dialSOCKS5ClientConnect(upstream, targetHost, dstPort); err != nil {
+			return
+		}
+		_ = upstream.SetDeadline(time.Time{})
+		if onHit != nil && metaSeriesID != "" {
+			onHit(metaSeriesID, metaSeriesName, metaApp, metaIcon, targetHost, "常规代理兜底")
+		}
+		if n > 0 {
+			if _, err := upstream.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+		pipeBidirectional(client, upstream, client)
+		return
+	}
+	if onHit != nil && metaSeriesID != "" {
+		onHit(metaSeriesID, metaSeriesName, metaApp, metaIcon, targetHost, "防泄漏熔断阻断")
+	}
 }
 
 func readSOCKS5ServerRequest(c net.Conn) (username, password, host string, port uint16, err error) {

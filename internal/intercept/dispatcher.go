@@ -82,8 +82,10 @@ type Dispatcher struct {
 	directConns         map[net.Conn]struct{}
 	ptPortMeta          map[uint16]*PassthroughPortMeta
 	resPortMeta         map[uint16]*ResidentialPortMeta
+	unhealthyUntil      map[string]int64
 	directHTTPTransport *http.Transport
 	onShortPassthrough  func(host string, proc procmap.ProcessInfo)
+	onHealthChanged     func()
 }
 
 func newForcedDirectHTTPTransport() *http.Transport {
@@ -114,8 +116,141 @@ func NewDispatcher() *Dispatcher {
 		directConns:         map[net.Conn]struct{}{},
 		ptPortMeta:          map[uint16]*PassthroughPortMeta{},
 		resPortMeta:         map[uint16]*ResidentialPortMeta{},
+		unhealthyUntil:      map[string]int64{},
 		directHTTPTransport: newForcedDirectHTTPTransport(),
 	}
+}
+
+func (d *Dispatcher) SetHealthChangeHandler(fn func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onHealthChanged = fn
+}
+
+func (d *Dispatcher) notifyHealthChanged() {
+	d.mu.RLock()
+	fn := d.onHealthChanged
+	d.mu.RUnlock()
+	if fn != nil {
+		go fn()
+	}
+}
+
+// MarkProxyUnhealthy flags a residential proxy as temporarily unhealthy so subsequent requests
+// immediately prefer any configured BackupProxyID.
+func (d *Dispatcher) MarkProxyUnhealthy(proxyID string, dur time.Duration) {
+	if proxyID == "" {
+		return
+	}
+	if dur <= 0 {
+		dur = 60 * time.Second
+	}
+	exp := time.Now().Add(dur).Unix()
+	changed := false
+	d.ptMu.Lock()
+	if d.unhealthyUntil == nil {
+		d.unhealthyUntil = map[string]int64{}
+	}
+	prev := d.unhealthyUntil[proxyID]
+	if prev < time.Now().Unix() {
+		changed = true
+	}
+	if exp > prev {
+		d.unhealthyUntil[proxyID] = exp
+	}
+	d.ptMu.Unlock()
+	if changed {
+		d.notifyHealthChanged()
+	}
+}
+
+// ClearProxyUnhealthy clears any temporary unhealthy flag for a recovered residential proxy.
+func (d *Dispatcher) ClearProxyUnhealthy(proxyID string) {
+	if proxyID == "" {
+		return
+	}
+	changed := false
+	d.ptMu.Lock()
+	if d.unhealthyUntil != nil {
+		if _, ok := d.unhealthyUntil[proxyID]; ok {
+			delete(d.unhealthyUntil, proxyID)
+			changed = true
+		}
+	}
+	d.ptMu.Unlock()
+	if changed {
+		d.notifyHealthChanged()
+	}
+}
+
+// IsProxyUnhealthy reports whether proxyID is currently flagged unhealthy.
+func (d *Dispatcher) IsProxyUnhealthy(proxyID string) bool {
+	if proxyID == "" {
+		return false
+	}
+	now := time.Now().Unix()
+	d.ptMu.Lock()
+	defer d.ptMu.Unlock()
+	exp, ok := d.unhealthyUntil[proxyID]
+	if !ok {
+		return false
+	}
+	if exp <= now {
+		delete(d.unhealthyUntil, proxyID)
+		return false
+	}
+	return true
+}
+
+// UnhealthyProxySet returns a snapshot of currently unhealthy residential proxy IDs.
+func (d *Dispatcher) UnhealthyProxySet() map[string]bool {
+	now := time.Now().Unix()
+	out := map[string]bool{}
+	d.ptMu.Lock()
+	for k, exp := range d.unhealthyUntil {
+		if exp > now {
+			out[k] = true
+		} else {
+			delete(d.unhealthyUntil, k)
+		}
+	}
+	d.ptMu.Unlock()
+	return out
+}
+
+// ResolveResidentialCandidates returns the ordered [primary, backup] residential proxy candidates,
+// promoting backup ahead of primary while primary is flagged unhealthy (with LastError fallback).
+func (d *Dispatcher) ResolveResidentialCandidates(
+	proxies map[string]model.ResidentialProxy,
+	primaryID, backupID string,
+) []model.ResidentialProxy {
+	pPrimary, hasPrimary := proxies[primaryID]
+	if hasPrimary && pPrimary.LocalPort <= 0 {
+		hasPrimary = false
+	}
+	var pBackup model.ResidentialProxy
+	hasBackup := false
+	if backupID != "" && backupID != primaryID {
+		if bp, ok := proxies[backupID]; ok && bp.LocalPort > 0 {
+			pBackup = bp
+			hasBackup = true
+		}
+	}
+	if !hasPrimary && !hasBackup {
+		return nil
+	}
+	if hasPrimary && !hasBackup {
+		return []model.ResidentialProxy{pPrimary}
+	}
+	if !hasPrimary && hasBackup {
+		return []model.ResidentialProxy{pBackup}
+	}
+	primaryBad := d.IsProxyUnhealthy(pPrimary.ID) || (pPrimary.LastError != "" && pBackup.LastError == "")
+	backupBad := d.IsProxyUnhealthy(pBackup.ID)
+	if primaryBad && !backupBad {
+		return []model.ResidentialProxy{pBackup, pPrimary}
+	}
+	return []model.ResidentialProxy{pPrimary, pBackup}
 }
 
 func (d *Dispatcher) SetShortPassthroughHandler(fn func(host string, proc procmap.ProcessInfo)) {
@@ -328,68 +463,62 @@ func (d *Dispatcher) handleConn(client net.Conn) {
 		targetPort = socksPort
 	}
 
-	// 1. Pinned App attribution first (with safe CN / private-IP bypass when an upstream Clash/direct port is available)
+	// 1. Pinned App attribution first (with safe CN / private-IP bypass, primary/backup failover, and strict Kill-Switch)
 	match := procmap.MatchClientPort(clientPort, rules)
 	if match.Matched {
-		if proxyCfg, exists := proxies[match.Rule.ProxyID]; exists && proxyCfg.LocalPort > 0 {
-			useRes := true
-			br := bufio.NewReaderSize(client, 8192)
-			_ = client.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
-			first, peekErr := br.Peek(1)
-			_ = client.SetReadDeadline(time.Time{})
-			clientReader = br
+		candidates := d.ResolveResidentialCandidates(proxies, match.Rule.ProxyID, match.Rule.BackupProxyID)
+		effFailMode := model.EffectiveSeriesFailMode(match.Rule.FailMode)
+		bundle, dispName := procmap.ExtractOuterAppBundle(match.ExecPath)
+		procInfo := procmap.ProcessInfo{
+			PID:           match.PID,
+			ProcessName:   dispName,
+			AppBundlePath: bundle,
+			ExecPath:      match.ExecPath,
+		}
 
-			if peekErr == nil && len(first) == 1 && first[0] != 0x05 && first[0] != 0x04 {
-				prefixBytes, host := peekHTTPProxyHost(br)
-				passthroughHost = host
-				clientReader = io.MultiReader(bytes.NewReader(prefixBytes), br)
-				if targetPort > 0 && isSafeCNOrPrivateHost(host, bypassDomains, domainGroups, customRules, cnDomains) {
-					useRes = false
-					bundle, dispName := procmap.ExtractOuterAppBundle(match.ExecPath)
-					cachedProc = &procmap.ProcessInfo{
-						PID:           match.PID,
-						ProcessName:   dispName,
-						AppBundlePath: bundle,
-						ExecPath:      match.ExecPath,
-					}
-				}
+		useRes := true
+		br := bufio.NewReaderSize(client, 8192)
+		_ = client.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+		first, peekErr := br.Peek(1)
+		_ = client.SetReadDeadline(time.Time{})
+		clientReader = br
+		var prefixBytes []byte
+		isSOCKS5 := peekErr == nil && len(first) == 1 && first[0] == 0x05
+
+		if peekErr == nil && len(first) == 1 && first[0] != 0x05 && first[0] != 0x04 {
+			prefixBytes, passthroughHost = peekHTTPProxyHost(br)
+			clientReader = io.MultiReader(bytes.NewReader(prefixBytes), br)
+			if targetPort > 0 && isSafeCNOrPrivateHost(passthroughHost, bypassDomains, domainGroups, customRules, cnDomains) {
+				useRes = false
+				cachedProc = &procInfo
 			}
-			if useRes {
-				bundle, dispName := procmap.ExtractOuterAppBundle(match.ExecPath)
-				targetLabel := passthroughHost
-				if targetLabel == "" {
-					targetLabel = filepath.Base(match.ExecPath)
-				}
-				d.RecordCustomHit("app", match.Rule.ID, match.Rule.AppName, dispName, bundle, targetLabel, proxyCfg.Name, match.PID)
-				targetAddr := "127.0.0.1:" + strconv.Itoa(proxyCfg.LocalPort)
-				upstream, err := net.DialTimeout("tcp4", targetAddr, 5*time.Second)
-				if err != nil {
+		}
+
+		if useRes {
+			targetLabel := passthroughHost
+			if targetLabel == "" {
+				targetLabel = filepath.Base(match.ExecPath)
+			}
+			if isSOCKS5 {
+				handled, nextReader := d.dispatchPinnedSOCKS5WithFailover(
+					client, br, candidates, match.Rule.ProxyID, effFailMode,
+					match.Rule.ID, match.Rule.AppName, targetLabel, procInfo,
+				)
+				if handled {
 					return
 				}
-				var upPort uint16
-				if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
-					upPort = uint16(la.Port)
+				clientReader = nextReader
+				cachedProc = &procInfo
+			} else {
+				handled := d.dispatchResidentialHTTPWithFailover(
+					client, br, prefixBytes, candidates, match.Rule.ProxyID, effFailMode,
+					"app", match.Rule.ID, match.Rule.AppName, passthroughHost, targetLabel, procInfo,
+				)
+				if handled {
+					return
 				}
-				d.RegisterResidentialPort(upPort, ResidentialPortMeta{
-					MatchType:  "app",
-					SeriesID:   match.Rule.ID,
-					SeriesName: match.Rule.AppName,
-					Host:       passthroughHost,
-					ProxyID:    proxyCfg.ID,
-					ProxyName:  proxyCfg.Name,
-					Proc: procmap.ProcessInfo{
-						PID:           match.PID,
-						ProcessName:   dispName,
-						AppBundlePath: bundle,
-						ExecPath:      match.ExecPath,
-					},
-				})
-				defer func() {
-					_ = upstream.Close()
-					d.FinishResidentialPort(upPort)
-				}()
-				pipeBidirectional(client, upstream, clientReader)
-				return
+				clientReader = io.MultiReader(bytes.NewReader(prefixBytes), br)
+				cachedProc = &procInfo
 			}
 		}
 	}
@@ -414,33 +543,17 @@ func (d *Dispatcher) handleConn(client net.Conn) {
 				clientReader = io.MultiReader(bytes.NewReader(prefixBytes), br)
 				if host != "" && !model.MatchDomainSuffixList(host, bypassDomains) {
 					if matched, grp := model.MatchDomain(host, domainGroups); matched {
-						if proxyCfg, exists := proxies[grp.ProxyID]; exists && proxyCfg.LocalPort > 0 {
-							pinfo := procmap.LookupClientProcess(clientPort)
-							d.RecordCustomHit("domain", grp.SeriesID, grp.SeriesName, pinfo.ProcessName, pinfo.AppBundlePath, host, proxyCfg.Name, pinfo.PID)
-							upstream, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(proxyCfg.LocalPort), 5*time.Second)
-							if err != nil {
-								return
-							}
-							var upPort uint16
-							if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
-								upPort = uint16(la.Port)
-							}
-							d.RegisterResidentialPort(upPort, ResidentialPortMeta{
-								MatchType:  "domain",
-								SeriesID:   grp.SeriesID,
-								SeriesName: grp.SeriesName,
-								Host:       host,
-								ProxyID:    proxyCfg.ID,
-								ProxyName:  proxyCfg.Name,
-								Proc:       pinfo,
-							})
-							defer func() {
-								_ = upstream.Close()
-								d.FinishResidentialPort(upPort)
-							}()
-							pipeBidirectional(client, upstream, clientReader)
+						pinfo := procmap.LookupClientProcess(clientPort)
+						candidates := d.ResolveResidentialCandidates(proxies, grp.ProxyID, grp.BackupProxyID)
+						effFailMode := model.EffectiveSeriesFailMode(grp.FailMode)
+						handled := d.dispatchResidentialHTTPWithFailover(
+							client, br, prefixBytes, candidates, grp.ProxyID, effFailMode,
+							"domain", grp.SeriesID, grp.SeriesName, host, host, pinfo,
+						)
+						if handled {
 							return
 						}
+						cachedProc = &pinfo
 					}
 				}
 			} else {
@@ -964,38 +1077,16 @@ func (d *Dispatcher) handleSOCKS5DomainDispatch(
 	rawReq.Write(pBytes[:])
 	_ = client.SetReadDeadline(time.Time{})
 
-	var upstream net.Conn
-	var err error
 	if reqHdr[1] == 0x01 && !model.MatchDomainSuffixList(host, bypassDomains) {
 		if matched, grp := model.MatchDomain(host, domainGroups); matched {
-			if proxyCfg, exists := proxies[grp.ProxyID]; exists && proxyCfg.LocalPort > 0 {
-				pinfo := procmap.LookupClientProcess(clientPort)
-				d.RecordCustomHit("domain", grp.SeriesID, grp.SeriesName, pinfo.ProcessName, pinfo.AppBundlePath, host, proxyCfg.Name, pinfo.PID)
-				upstream, err = net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(proxyCfg.LocalPort), 5*time.Second)
-				if err != nil {
-					return true
-				}
-				var upPort uint16
-				if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
-					upPort = uint16(la.Port)
-				}
-				d.RegisterResidentialPort(upPort, ResidentialPortMeta{
-					MatchType:  "domain",
-					SeriesID:   grp.SeriesID,
-					SeriesName: grp.SeriesName,
-					Host:       host,
-					ProxyID:    proxyCfg.ID,
-					ProxyName:  proxyCfg.Name,
-					Proc:       pinfo,
-				})
-				defer func() {
-					_ = upstream.Close()
-					d.FinishResidentialPort(upPort)
-				}()
-				if !forwardSOCKS5Request(upstream, rawReq.Bytes()) {
-					return true
-				}
-				pipeBidirectional(client, upstream, br)
+			pinfo := procmap.LookupClientProcess(clientPort)
+			candidates := d.ResolveResidentialCandidates(proxies, grp.ProxyID, grp.BackupProxyID)
+			effFailMode := model.EffectiveSeriesFailMode(grp.FailMode)
+			handled := d.dialResidentialSOCKS5Candidates(
+				client, br, rawReq.Bytes(), candidates, grp.ProxyID, effFailMode,
+				"domain", grp.SeriesID, grp.SeriesName, host, host, pinfo,
+			)
+			if handled {
 				return true
 			}
 		}
@@ -1014,7 +1105,7 @@ func (d *Dispatcher) handleSOCKS5DomainDispatch(
 	if useLo2 {
 		dialer.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 0}
 	}
-	upstream, err = dialer.Dial("tcp4", "127.0.0.1:"+strconv.Itoa(fbPort))
+	upstream, err := dialer.Dial("tcp4", "127.0.0.1:"+strconv.Itoa(fbPort))
 	if err != nil {
 		return true
 	}
@@ -1044,6 +1135,331 @@ func forwardSOCKS5Request(upstream net.Conn, rawReq []byte) bool {
 	}
 	_, err := upstream.Write(rawReq)
 	return err == nil
+}
+
+// forwardSOCKS5AndReadReply negotiates SOCKS5 No-Auth with upstream, sends rawReq, and reads back the full
+// SOCKS5 reply packet so callers can inspect REP==0x00 before forwarding the reply to the client.
+func forwardSOCKS5AndReadReply(upstream net.Conn, rawReq []byte) ([]byte, bool) {
+	_ = upstream.SetDeadline(time.Now().Add(8 * time.Second))
+	defer upstream.SetDeadline(time.Time{})
+
+	if _, err := upstream.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return nil, false
+	}
+	var resp [2]byte
+	if _, err := io.ReadFull(upstream, resp[:]); err != nil || resp[0] != 0x05 || resp[1] != 0x00 {
+		return nil, false
+	}
+	if _, err := upstream.Write(rawReq); err != nil {
+		return nil, false
+	}
+	var repHdr [4]byte
+	if _, err := io.ReadFull(upstream, repHdr[:]); err != nil || repHdr[0] != 0x05 {
+		return nil, false
+	}
+	var full bytes.Buffer
+	full.Write(repHdr[:])
+	switch repHdr[3] {
+	case 0x01:
+		var b [6]byte
+		if _, err := io.ReadFull(upstream, b[:]); err != nil {
+			return nil, false
+		}
+		full.Write(b[:])
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(upstream, l[:]); err != nil {
+			return nil, false
+		}
+		rest := make([]byte, int(l[0])+2)
+		if _, err := io.ReadFull(upstream, rest); err != nil {
+			return nil, false
+		}
+		full.WriteByte(l[0])
+		full.Write(rest)
+	case 0x04:
+		var b [18]byte
+		if _, err := io.ReadFull(upstream, b[:]); err != nil {
+			return nil, false
+		}
+		full.Write(b[:])
+	default:
+		return nil, false
+	}
+	return full.Bytes(), repHdr[1] == 0x00
+}
+
+func (d *Dispatcher) dispatchPinnedSOCKS5WithFailover(
+	client net.Conn,
+	br *bufio.Reader,
+	candidates []model.ResidentialProxy,
+	primaryID, failMode, seriesID, seriesName, fallbackLabel string,
+	pinfo procmap.ProcessInfo,
+) (bool, io.Reader) {
+	_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var hdr [2]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil || hdr[0] != 0x05 || hdr[1] == 0 {
+		_ = client.SetReadDeadline(time.Time{})
+		return true, br
+	}
+	methods := make([]byte, hdr[1])
+	if _, err := io.ReadFull(br, methods); err != nil {
+		_ = client.SetReadDeadline(time.Time{})
+		return true, br
+	}
+	supportsNoAuth := false
+	for _, m := range methods {
+		if m == 0x00 {
+			supportsNoAuth = true
+			break
+		}
+	}
+	if !supportsNoAuth {
+		_, _ = client.Write([]byte{0x05, 0xFF})
+		return true, br
+	}
+	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+		return true, br
+	}
+	var reqHdr [4]byte
+	if _, err := io.ReadFull(br, reqHdr[:]); err != nil {
+		return true, br
+	}
+	var rawReq bytes.Buffer
+	rawReq.Write(reqHdr[:])
+	var host string
+	switch reqHdr[3] {
+	case 0x01:
+		var ip4 [4]byte
+		if _, err := io.ReadFull(br, ip4[:]); err != nil {
+			return true, br
+		}
+		rawReq.Write(ip4[:])
+		host = net.IP(ip4[:]).String()
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(br, l[:]); err != nil {
+			return true, br
+		}
+		dom := make([]byte, l[0])
+		if _, err := io.ReadFull(br, dom); err != nil {
+			return true, br
+		}
+		rawReq.WriteByte(l[0])
+		rawReq.Write(dom)
+		host = string(dom)
+	case 0x04:
+		var ip6 [16]byte
+		if _, err := io.ReadFull(br, ip6[:]); err != nil {
+			return true, br
+		}
+		rawReq.Write(ip6[:])
+		host = net.IP(ip6[:]).String()
+	default:
+		return true, br
+	}
+	var pBytes [2]byte
+	if _, err := io.ReadFull(br, pBytes[:]); err != nil {
+		return true, br
+	}
+	rawReq.Write(pBytes[:])
+	_ = client.SetReadDeadline(time.Time{})
+
+	label := host
+	if label == "" {
+		label = fallbackLabel
+	}
+	if d.dialResidentialSOCKS5Candidates(client, br, rawReq.Bytes(), candidates, primaryID, failMode, "app", seriesID, seriesName, host, label, pinfo) {
+		return true, br
+	}
+	// FailMode == fallback_proxy and all residential nodes failed: reconstruct SOCKS5 handshake for in-clash
+	var replay bytes.Buffer
+	replay.Write([]byte{0x05, 0x01, 0x00})
+	replay.Write(rawReq.Bytes())
+	return false, io.MultiReader(&replay, br)
+}
+
+func (d *Dispatcher) dialResidentialSOCKS5Candidates(
+	client net.Conn,
+	br *bufio.Reader,
+	rawReq []byte,
+	candidates []model.ResidentialProxy,
+	primaryID, failMode, matchType, seriesID, seriesName, host, targetLabel string,
+	pinfo procmap.ProcessInfo,
+) bool {
+	for _, cand := range candidates {
+		upstream, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(cand.LocalPort), 5*time.Second)
+		if err != nil {
+			d.MarkProxyUnhealthy(cand.ID, 60*time.Second)
+			continue
+		}
+		replyBytes, ok := forwardSOCKS5AndReadReply(upstream, rawReq)
+		if !ok {
+			_ = upstream.Close()
+			d.MarkProxyUnhealthy(cand.ID, 60*time.Second)
+			continue
+		}
+		d.ClearProxyUnhealthy(cand.ID)
+		exitLabel := cand.Name
+		if primaryID != "" && cand.ID != primaryID {
+			exitLabel = cand.Name + " [备用容灾]"
+		}
+		d.RecordCustomHit(matchType, seriesID, seriesName, pinfo.ProcessName, pinfo.AppBundlePath, targetLabel, exitLabel, pinfo.PID)
+		var upPort uint16
+		if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
+			upPort = uint16(la.Port)
+		}
+		d.RegisterResidentialPort(upPort, ResidentialPortMeta{
+			MatchType:  matchType,
+			SeriesID:   seriesID,
+			SeriesName: seriesName,
+			Host:       host,
+			ProxyID:    cand.ID,
+			ProxyName:  cand.Name,
+			Proc:       pinfo,
+		})
+		defer func() {
+			_ = upstream.Close()
+			d.FinishResidentialPort(upPort)
+		}()
+		if _, err := client.Write(replyBytes); err != nil {
+			return true
+		}
+		pipeBidirectional(client, upstream, br)
+		return true
+	}
+
+	if failMode == model.SeriesFailModeFallbackProxy {
+		return false
+	}
+	d.RecordCustomHit(matchType, seriesID, seriesName, pinfo.ProcessName, pinfo.AppBundlePath, targetLabel, "防泄漏熔断阻断", pinfo.PID)
+	_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+	return true
+}
+
+func isHTTPConnectPrefix(prefixBytes []byte) bool {
+	trimmed := bytes.TrimLeft(prefixBytes, " \t\r\n")
+	return len(trimmed) >= 8 && strings.EqualFold(string(trimmed[:8]), "CONNECT ")
+}
+
+func (d *Dispatcher) dispatchResidentialHTTPWithFailover(
+	client net.Conn,
+	br *bufio.Reader,
+	prefixBytes []byte,
+	candidates []model.ResidentialProxy,
+	primaryID, failMode, matchType, seriesID, seriesName, host, targetLabel string,
+	pinfo procmap.ProcessInfo,
+) bool {
+	needVerify := len(candidates) > 1 || failMode == model.SeriesFailModeFallbackProxy
+	isConnect := isHTTPConnectPrefix(prefixBytes)
+
+	for _, cand := range candidates {
+		upstream, err := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(cand.LocalPort), 5*time.Second)
+		if err != nil {
+			d.MarkProxyUnhealthy(cand.ID, 60*time.Second)
+			continue
+		}
+
+		// Fast path when only 1 candidate in strict mode and no HTTP prefix was buffered
+		if !needVerify || len(prefixBytes) == 0 {
+			exitLabel := cand.Name
+			if primaryID != "" && cand.ID != primaryID {
+				exitLabel = cand.Name + " [备用容灾]"
+			}
+			d.RecordCustomHit(matchType, seriesID, seriesName, pinfo.ProcessName, pinfo.AppBundlePath, targetLabel, exitLabel, pinfo.PID)
+			var upPort uint16
+			if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
+				upPort = uint16(la.Port)
+			}
+			d.RegisterResidentialPort(upPort, ResidentialPortMeta{
+				MatchType:  matchType,
+				SeriesID:   seriesID,
+				SeriesName: seriesName,
+				Host:       host,
+				ProxyID:    cand.ID,
+				ProxyName:  cand.Name,
+				Proc:       pinfo,
+			})
+			defer func() {
+				_ = upstream.Close()
+				d.FinishResidentialPort(upPort)
+			}()
+			var reader io.Reader = br
+			if len(prefixBytes) > 0 {
+				reader = io.MultiReader(bytes.NewReader(prefixBytes), br)
+			}
+			pipeBidirectional(client, upstream, reader)
+			return true
+		}
+
+		// Verified path: send buffered HTTP CONNECT / HTTP request headers and check upstream gateway status
+		_ = upstream.SetDeadline(time.Now().Add(8 * time.Second))
+		if _, wErr := upstream.Write(prefixBytes); wErr != nil {
+			_ = upstream.Close()
+			d.MarkProxyUnhealthy(cand.ID, 60*time.Second)
+			continue
+		}
+		upBr := bufio.NewReaderSize(upstream, 8192)
+		statusLine, rErr := upBr.ReadBytes('\n')
+		_ = upstream.SetDeadline(time.Time{})
+		if rErr != nil || len(statusLine) == 0 {
+			_ = upstream.Close()
+			d.MarkProxyUnhealthy(cand.ID, 60*time.Second)
+			continue
+		}
+		if isConnect {
+			fields := strings.Fields(string(statusLine))
+			// sing-box mixed inbound returns 502/503/504 when residential SOCKS5/HTTP outbound dial fails
+			if len(fields) >= 2 && (fields[1] == "502" || fields[1] == "503" || fields[1] == "504" || fields[1] == "500") {
+				_ = upstream.Close()
+				d.MarkProxyUnhealthy(cand.ID, 60*time.Second)
+				continue
+			}
+		}
+
+		d.ClearProxyUnhealthy(cand.ID)
+		exitLabel := cand.Name
+		if primaryID != "" && cand.ID != primaryID {
+			exitLabel = cand.Name + " [备用容灾]"
+		}
+		d.RecordCustomHit(matchType, seriesID, seriesName, pinfo.ProcessName, pinfo.AppBundlePath, targetLabel, exitLabel, pinfo.PID)
+		var upPort uint16
+		if la, ok := upstream.LocalAddr().(*net.TCPAddr); ok {
+			upPort = uint16(la.Port)
+		}
+		d.RegisterResidentialPort(upPort, ResidentialPortMeta{
+			MatchType:  matchType,
+			SeriesID:   seriesID,
+			SeriesName: seriesName,
+			Host:       host,
+			ProxyID:    cand.ID,
+			ProxyName:  cand.Name,
+			Proc:       pinfo,
+		})
+		defer func() {
+			_ = upstream.Close()
+			d.FinishResidentialPort(upPort)
+		}()
+		if _, wErr := client.Write(statusLine); wErr != nil {
+			return true
+		}
+		if buffered := upBr.Buffered(); buffered > 0 {
+			peeked, _ := upBr.Peek(buffered)
+			if len(peeked) > 0 {
+				_, _ = client.Write(peeked)
+				_, _ = upBr.Discard(len(peeked))
+			}
+		}
+		pipeBidirectional(client, upstream, br)
+		return true
+	}
+
+	if failMode == model.SeriesFailModeFallbackProxy {
+		return false
+	}
+	d.RecordCustomHit(matchType, seriesID, seriesName, pinfo.ProcessName, pinfo.AppBundlePath, targetLabel, "防泄漏熔断阻断", pinfo.PID)
+	_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+	return true
 }
 
 func peekHTTPProxyHost(br *bufio.Reader) ([]byte, string) {

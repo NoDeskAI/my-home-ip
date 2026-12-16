@@ -239,6 +239,20 @@ func NormalizeClashConfig(c *ClashConfig) {
 		c.CNDomains = NormalizeCNDomainText(strings.Join(c.CNDomains, "\n"))
 	}
 
+	// Self-heal persisted nodes (e.g. legacy YAML "null" scalars saved in Reality short_id or VLESS flow).
+	for i := range c.Nodes {
+		if len(c.Nodes[i].Outbound) > 0 {
+			SanitizeSingBoxOutbound(c.Nodes[i].Outbound)
+		}
+	}
+	for i := range c.Subscriptions {
+		for j := range c.Subscriptions[i].Nodes {
+			if len(c.Subscriptions[i].Nodes[j].Outbound) > 0 {
+				SanitizeSingBoxOutbound(c.Subscriptions[i].Nodes[j].Outbound)
+			}
+		}
+	}
+
 	if len(c.Subscriptions) == 0 {
 		c.ActiveSubID = ""
 		c.SelectedNodeID = sanitizeSelectedNodeID(c.SelectedNodeID, c.Nodes)
@@ -532,11 +546,120 @@ func BuildClashNodeOutbound(n ClashNode, tag, physNIC string) (map[string]any, e
 	if ob == nil {
 		return nil, fmt.Errorf("节点 [%s] 出站为空", n.Name)
 	}
+	SanitizeSingBoxOutbound(ob)
 	ob["tag"] = tag
 	if physNIC != "" {
 		ob["bind_interface"] = physNIC
 	}
 	return ob, nil
+}
+
+// NormalizeRealityShortID validates and canonicalizes a VLESS Reality short_id hex string (0-16 hex chars, even length).
+// Unquoted YAML null tokens ("null", "~", "none", "nil") or non-hex values are normalized to "".
+func NormalizeRealityShortID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		s = s[2:]
+	}
+	if s == "" || s == "~" || strings.EqualFold(s, "null") || strings.EqualFold(s, "none") || strings.EqualFold(s, "nil") {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return ""
+		}
+	}
+	if len(s) > 16 {
+		return ""
+	}
+	if len(s)%2 == 1 {
+		s = "0" + s
+	}
+	return strings.ToLower(s)
+}
+
+// NormalizeVLESSFlow returns a sing-box-compatible VLESS flow ("xtls-rprx-vision" or "").
+func NormalizeVLESSFlow(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "xtls-rprx-vision" {
+		return "xtls-rprx-vision"
+	}
+	return ""
+}
+
+// NormalizeUTLSFingerprint returns a sing-box-compatible uTLS fingerprint name, or "" when unset/null.
+func NormalizeUTLSFingerprint(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "~" || s == "null" || s == "none" || s == "nil" {
+		return ""
+	}
+	switch s {
+	case "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized":
+		return s
+	default:
+		return "chrome"
+	}
+}
+
+// SanitizeSingBoxOutbound self-heals a sing-box outbound map in place so stale or malformed YAML null tokens
+// (such as short_id: "null" or flow: "null") never cause sing-box check to fail.
+func SanitizeSingBoxOutbound(ob map[string]any) {
+	if len(ob) == 0 {
+		return
+	}
+	typ, _ := ob["type"].(string)
+	srv, _ := ob["server"].(string)
+	if typ == "vless" {
+		if rawFlow, exists := ob["flow"]; exists {
+			flowStr, _ := rawFlow.(string)
+			if norm := NormalizeVLESSFlow(flowStr); norm != "" {
+				ob["flow"] = norm
+			} else {
+				delete(ob, "flow")
+			}
+		}
+	}
+	if obfsObj, ok := ob["obfs"].(map[string]any); ok {
+		pw, _ := obfsObj["password"].(string)
+		pw = strings.TrimSpace(pw)
+		if pw == "" || pw == "~" || strings.EqualFold(pw, "null") {
+			delete(ob, "obfs")
+		}
+	}
+	if tlsObj, ok := ob["tls"].(map[string]any); ok {
+		if sn, ok := tlsObj["server_name"].(string); ok {
+			snTrim := strings.TrimSpace(sn)
+			if snTrim == "" || snTrim == "~" || strings.EqualFold(snTrim, "null") {
+				if srv != "" {
+					tlsObj["server_name"] = srv
+				}
+			}
+		}
+		if utlsObj, ok := tlsObj["utls"].(map[string]any); ok {
+			fp, _ := utlsObj["fingerprint"].(string)
+			if normFP := NormalizeUTLSFingerprint(fp); normFP != "" {
+				utlsObj["fingerprint"] = normFP
+			} else {
+				delete(tlsObj, "utls")
+			}
+		}
+		if realObj, ok := tlsObj["reality"].(map[string]any); ok {
+			pbk, _ := realObj["public_key"].(string)
+			pbkTrim := strings.TrimSpace(pbk)
+			if pbkTrim == "" || pbkTrim == "~" || strings.EqualFold(pbkTrim, "null") {
+				delete(tlsObj, "reality")
+			} else {
+				sid, _ := realObj["short_id"].(string)
+				realObj["short_id"] = NormalizeRealityShortID(sid)
+				// sing-box requires uTLS on every Reality client outbound; default to chrome when omitted/null.
+				if _, hasUTLS := tlsObj["utls"]; !hasUTLS {
+					tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
+				}
+			}
+		}
+	}
 }
 
 // ParseClashSubscriptionContent parses Clash/Mihomo YAML, Base64 URI lists, or plain proxy URI lines.
@@ -567,7 +690,7 @@ func ParseClashSubscriptionFull(raw string, subID string) (nodes []ClashNode, ru
 	}
 
 	if len(nodes) == 0 {
-		return nil, nil, remainingText, expireText, errors.New("未解析到可用代理节点（支持 Clash YAML / Base64 / vless / hy2 / vmess / trojan / ss）")
+		return nil, nil, remainingText, expireText, errors.New("未解析到可用代理节点（支持 Clash YAML / Base64 / vless / hy2 / tuic / anytls / vmess / trojan / ss）")
 	}
 	return nodes, ruleChunks, remainingText, expireText, nil
 }
@@ -658,7 +781,7 @@ func parseClashYAMLRules(yamlText string) []ClashRuleChunk {
 
 func containsProxyScheme(s string) bool {
 	lower := strings.ToLower(s)
-	for _, sc := range []string{"vmess://", "vless://", "hy2://", "hysteria2://", "trojan://", "ss://", "socks5://", "socks://", "http://", "https://"} {
+	for _, sc := range []string{"vmess://", "vless://", "hy2://", "hysteria2://", "tuic://", "anytls://", "trojan://", "ss://", "socks5://", "socks://", "http://", "https://"} {
 		if strings.Contains(lower, sc) {
 			return true
 		}
@@ -864,6 +987,21 @@ func parseClashYAMLProxies(yamlText, subID string) (nodes []ClashNode, remText, 
 		}
 
 		if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
+			// Nested YAML sequence item inside a proxy mapping (e.g. alpn:\n  - h3)
+			if cur != nil && itemIndent >= 0 && indent > itemIndent && subSection != "" {
+				if indent > subSectionIndent {
+					elem := cleanYAMLValue(strings.TrimSpace(strings.TrimPrefix(trimmed, "-")))
+					if elem != "" {
+						sk := strings.ToLower(subSection)
+						if prev := cur[sk]; prev != "" {
+							cur[sk] = prev + "," + elem
+						} else {
+							cur[sk] = elem
+						}
+					}
+					continue
+				}
+			}
 			flush()
 			itemIndent = indent
 			subSection = ""
@@ -1075,12 +1213,33 @@ func stripInlineYAMLComment(s string) string {
 
 func cleanYAMLValue(v string) string {
 	s := strings.TrimSpace(stripInlineYAMLComment(v))
+	if s == "~" || strings.EqualFold(s, "null") {
+		return ""
+	}
 	if len(s) >= 2 {
 		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			s = s[1 : len(s)-1]
+			return strings.TrimSpace(s[1 : len(s)-1])
 		}
 	}
 	return strings.TrimSpace(s)
+}
+
+func parseYAMLStringList(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		item := cleanYAMLValue(part)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func clashMapToNode(cur map[string]string, subID string) (ClashNode, bool) {
@@ -1212,11 +1371,16 @@ func clashMapToNode(cur map[string]string, subID string) (ClashNode, bool) {
 			"server_port": port,
 			"uuid":        uuid,
 		}
-		if flow := get("flow"); flow != "" {
+		flow := NormalizeVLESSFlow(get("flow"))
+		if flow != "" {
 			ob["flow"] = flow
 		}
 		pbk := get("reality-opts.public-key", "public-key")
-		sid := get("reality-opts.short-id", "short-id")
+		sid := NormalizeRealityShortID(get("reality-opts.short-id", "short-id"))
+		fp := NormalizeUTLSFingerprint(get("client-fingerprint"))
+		if pbk != "" && fp == "" {
+			fp = "chrome"
+		}
 		isTLS := strings.EqualFold(get("tls"), "true") || pbk != ""
 		if isTLS {
 			if sni == "" {
@@ -1227,7 +1391,10 @@ func clashMapToNode(cur map[string]string, subID string) (ClashNode, bool) {
 				"server_name": sni,
 				"insecure":    skipCert,
 			}
-			if fp := get("client-fingerprint"); fp != "" {
+			if alpn := parseYAMLStringList(get("alpn")); len(alpn) > 0 {
+				tlsObj["alpn"] = alpn
+			}
+			if fp != "" {
 				tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 			}
 			if pbk != "" {
@@ -1255,10 +1422,13 @@ func clashMapToNode(cur map[string]string, subID string) (ClashNode, bool) {
 		if sni != "" {
 			q.Set("sni", sni)
 		}
-		if fp := get("client-fingerprint"); fp != "" {
+		if skipCert {
+			q.Set("allowInsecure", "1")
+		}
+		if fp != "" {
 			q.Set("fp", fp)
 		}
-		if flow := get("flow"); flow != "" {
+		if flow != "" {
 			q.Set("flow", flow)
 		}
 		uri := fmt.Sprintf("vless://%s@%s:%d?%s#%s", url.PathEscape(uuid), server, port, q.Encode(), url.PathEscape(name))
@@ -1267,6 +1437,136 @@ func clashMapToNode(cur map[string]string, subID string) (ClashNode, bool) {
 			SubID:    subID,
 			Name:     name,
 			Protocol: "vless",
+			Server:   server,
+			Port:     port,
+			URI:      uri,
+			Outbound: ob,
+		}, true
+
+	case "tuic":
+		uuid := get("uuid")
+		if uuid == "" {
+			return ClashNode{}, false
+		}
+		password := get("password")
+		if sni == "" {
+			sni = server
+		}
+		tlsObj := map[string]any{
+			"enabled":     true,
+			"server_name": sni,
+			"insecure":    skipCert,
+		}
+		if strings.EqualFold(get("disable-sni"), "true") {
+			tlsObj["disable_sni"] = true
+		}
+		alpn := parseYAMLStringList(get("alpn"))
+		if len(alpn) > 0 {
+			tlsObj["alpn"] = alpn
+		}
+		ob := map[string]any{
+			"type":        "tuic",
+			"server":      server,
+			"server_port": port,
+			"uuid":        uuid,
+			"password":    password,
+			"tls":         tlsObj,
+		}
+		cc := strings.ToLower(get("congestion-controller", "congestion_control"))
+		switch cc {
+		case "cubic", "new_reno", "bbr":
+			ob["congestion_control"] = cc
+		default:
+			if cc != "" {
+				cc = "bbr"
+				ob["congestion_control"] = cc
+			}
+		}
+		urm := strings.ToLower(get("udp-relay-mode", "udp_relay_mode"))
+		if urm == "native" || urm == "quic" {
+			ob["udp_relay_mode"] = urm
+		}
+		if strings.EqualFold(get("reduce-rtt", "zero-rtt-handshake"), "true") {
+			ob["zero_rtt_handshake"] = true
+		}
+		q := url.Values{}
+		if sni != "" {
+			q.Set("sni", sni)
+		}
+		if skipCert {
+			q.Set("allow_insecure", "1")
+		}
+		if len(alpn) > 0 {
+			q.Set("alpn", strings.Join(alpn, ","))
+		}
+		if cc != "" {
+			q.Set("congestion_control", cc)
+		}
+		if urm == "native" || urm == "quic" {
+			q.Set("udp_relay_mode", urm)
+		}
+		uri := fmt.Sprintf("tuic://%s:%s@%s:%d?%s#%s", url.PathEscape(uuid), url.PathEscape(password), server, port, q.Encode(), url.PathEscape(name))
+		return ClashNode{
+			ID:       NewID("cnode"),
+			SubID:    subID,
+			Name:     name,
+			Protocol: "tuic",
+			Server:   server,
+			Port:     port,
+			URI:      uri,
+			Outbound: ob,
+		}, true
+
+	case "anytls":
+		password := get("password")
+		if password == "" {
+			password = get("uuid")
+		}
+		if password == "" {
+			return ClashNode{}, false
+		}
+		if sni == "" {
+			sni = server
+		}
+		fp := NormalizeUTLSFingerprint(get("client-fingerprint"))
+		tlsObj := map[string]any{
+			"enabled":     true,
+			"server_name": sni,
+			"insecure":    skipCert,
+		}
+		alpn := parseYAMLStringList(get("alpn"))
+		if len(alpn) > 0 {
+			tlsObj["alpn"] = alpn
+		}
+		if fp != "" {
+			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+		}
+		ob := map[string]any{
+			"type":        "anytls",
+			"server":      server,
+			"server_port": port,
+			"password":    password,
+			"tls":         tlsObj,
+		}
+		q := url.Values{}
+		if sni != "" {
+			q.Set("sni", sni)
+		}
+		if skipCert {
+			q.Set("insecure", "1")
+		}
+		if len(alpn) > 0 {
+			q.Set("alpn", strings.Join(alpn, ","))
+		}
+		if fp != "" {
+			q.Set("fp", fp)
+		}
+		uri := fmt.Sprintf("anytls://%s@%s:%d?%s#%s", url.PathEscape(password), server, port, q.Encode(), url.PathEscape(name))
+		return ClashNode{
+			ID:       NewID("cnode"),
+			SubID:    subID,
+			Name:     name,
+			Protocol: "anytls",
 			Server:   server,
 			Port:     port,
 			URI:      uri,

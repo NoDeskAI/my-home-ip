@@ -5934,3 +5934,520 @@ proxies:
 		}
 	}
 }
+
+func TestResidentialPurityFailoverKillSwitchSimulateAndTrayState(t *testing.T) {
+	// 1A: Residential IP Purity Classification
+	if ipType, grade, _ := singbox.ClassifyASNAndOrg("AS7922", "Comcast Cable Communications", "Comcast Cable", "isp", false, false, false); ipType != "isp" || grade != "clean" {
+		t.Fatalf("expected Comcast -> isp/clean, got %s/%s", ipType, grade)
+	}
+	if ipType, grade, _ := singbox.ClassifyASNAndOrg("AS21928", "T-Mobile USA", "T-Mobile USA, Inc.", "", false, false, true); ipType != "cellular" || grade != "clean" {
+		t.Fatalf("expected T-Mobile -> cellular/clean, got %s/%s", ipType, grade)
+	}
+	if ipType, grade, _ := singbox.ClassifyASNAndOrg("AS14061", "DigitalOcean", "DigitalOcean, LLC", "hosting", true, false, false); ipType != "hosting" || grade != "risk" {
+		t.Fatalf("expected DigitalOcean -> hosting/risk, got %s/%s", ipType, grade)
+	}
+	if ipType, grade, _ := singbox.ClassifyASNAndOrg("AS20473", "The Constant Company", "Vultr Holdings, LLC", "", false, false, false); ipType != "hosting" || grade != "risk" {
+		t.Fatalf("expected Vultr heuristic -> hosting/risk, got %s/%s", ipType, grade)
+	}
+
+	// 1B: Primary-Sticky Failover + Strict Leak-Proof Kill Switch in Dispatcher (HTTP CONNECT & SOCKS5)
+	// Primary mock: returns HTTP 502 Bad Gateway on HTTP CONNECT, or SOCKS5 0x01 failure on SOCKS5 CONNECT
+	primaryLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primaryLn.Close()
+	go func() {
+		for {
+			c, err := primaryLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				b := make([]byte, 256)
+				n, rErr := conn.Read(b)
+				if rErr != nil || n == 0 {
+					return
+				}
+				if b[0] == 0x05 {
+					// SOCKS5 greeting -> no auth, then read CONNECT and reply 0x01 general failure
+					_, _ = conn.Write([]byte{0x05, 0x00})
+					_, _ = conn.Read(b)
+					_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+			}(c)
+		}
+	}()
+
+	var backupAlive atomic.Bool
+	backupAlive.Store(true)
+	backupLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backupLn.Close()
+	go func() {
+		for {
+			c, err := backupLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				b := make([]byte, 256)
+				n, rErr := conn.Read(b)
+				if rErr != nil || n == 0 {
+					return
+				}
+				if !backupAlive.Load() {
+					if b[0] == 0x05 {
+						_, _ = conn.Write([]byte{0x05, 0x00})
+						_, _ = conn.Read(b)
+						_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+						return
+					}
+					_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				if b[0] == 0x05 {
+					_, _ = conn.Write([]byte{0x05, 0x00})
+					_, _ = conn.Read(b)
+					_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50})
+					_, _ = io.WriteString(conn, "BACKUP_RESIDENTIAL_SOCKS5_OK")
+					return
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\nBACKUP_RESIDENTIAL_HTTP_OK")
+			}(c)
+		}
+	}()
+
+	var clashHits atomic.Int32
+	clashTrapLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clashTrapLn.Close()
+	go func() {
+		for {
+			c, err := clashTrapLn.Accept()
+			if err != nil {
+				return
+			}
+			clashHits.Add(1)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				b := make([]byte, 256)
+				_, _ = conn.Read(b)
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\nFALLBACK_CLASH_OK")
+			}(c)
+		}
+	}()
+
+	dispLn, _ := net.Listen("tcp4", "127.0.0.1:0")
+	dispPort := dispLn.Addr().(*net.TCPAddr).Port
+	_ = dispLn.Close()
+
+	disp := intercept.NewDispatcher()
+	if err := disp.Start(dispPort); err != nil {
+		t.Fatal(err)
+	}
+	defer disp.Stop()
+
+	primPort := primaryLn.Addr().(*net.TCPAddr).Port
+	backPort := backupLn.Addr().(*net.TCPAddr).Port
+	clashPort := clashTrapLn.Addr().(*net.TCPAddr).Port
+
+	proxies := []model.ResidentialProxy{
+		{ID: "res-primary", Name: "US Primary", LocalPort: primPort},
+		{ID: "res-backup", Name: "US Backup", LocalPort: backPort},
+	}
+	strictSeries := []model.Series{
+		{
+			ID:            "ser-claude",
+			Name:          "Claude 模板",
+			ProxyID:       "res-primary",
+			BackupProxyID: "res-backup",
+			FailMode:      model.SeriesFailModeStrict,
+			Enabled:       true,
+			Domains:       []string{"claude.ai"},
+		},
+	}
+	cfgSnap := model.DefaultConfig()
+	cfgSnap.Proxies = proxies
+	cfgSnap.Series = strictSeries
+	disp.UpdateRouting(nil, model.EffectiveDomainRules(cfgSnap), proxies, clashPort, clashPort, true)
+
+	// Test 1B-a: HTTP CONNECT fails over from Primary -> Backup transparently on the very first request
+	doHTTPConnect := func(host string) string {
+		c, dErr := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", dispPort), 3*time.Second)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = fmt.Fprintf(c, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", host, host)
+		out, _ := io.ReadAll(c)
+		return string(out)
+	}
+	gotHTTP := doHTTPConnect("claude.ai")
+	if !strings.Contains(gotHTTP, "BACKUP_RESIDENTIAL_HTTP_OK") {
+		t.Fatalf("expected transparent HTTP CONNECT failover to backup residential proxy, got %q", gotHTTP)
+	}
+	if !disp.IsProxyUnhealthy("res-primary") {
+		t.Fatal("expected res-primary marked unhealthy after 502 failure")
+	}
+
+	// Test 1B-b: Reset unhealthy state and verify SOCKS5 CONNECT also fails over Primary -> Backup transparently
+	disp.ClearProxyUnhealthy("res-primary")
+	doSOCKS5Connect := func(host string) (byte, string) {
+		c, dErr := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", dispPort), 3*time.Second)
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = c.Write([]byte{0x05, 0x01, 0x00})
+		greet := make([]byte, 2)
+		if _, rErr := io.ReadFull(c, greet); rErr != nil {
+			t.Fatal(rErr)
+		}
+		req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
+		req = append(req, []byte(host)...)
+		req = append(req, 0x01, 0xbb)
+		_, _ = c.Write(req)
+		hdr := make([]byte, 4)
+		if _, rErr := io.ReadFull(c, hdr); rErr != nil {
+			t.Fatal(rErr)
+		}
+		// Drain bound addr (IPv4 4 bytes + 2 port bytes)
+		drain := make([]byte, 6)
+		_, _ = io.ReadFull(c, drain)
+		rest, _ := io.ReadAll(c)
+		return hdr[1], string(rest)
+	}
+	repCode, gotS5 := doSOCKS5Connect("claude.ai")
+	if repCode != 0x00 || gotS5 != "BACKUP_RESIDENTIAL_SOCKS5_OK" {
+		t.Fatalf("expected SOCKS5 failover to backup (0x00), got code=0x%02x payload=%q", repCode, gotS5)
+	}
+
+	// Test 1B-c: Strict Kill Switch when BOTH Primary and Backup fail -> MUST block (502 / 0x05) and NEVER touch Clash trap!
+	backupAlive.Store(false)
+	gotBlocked := doHTTPConnect("claude.ai")
+	if !strings.Contains(gotBlocked, "502") || clashHits.Load() != 0 {
+		t.Fatalf("expected strict kill switch 502 with 0 clash hits, got resp=%q clashHits=%d", gotBlocked, clashHits.Load())
+	}
+	repBlocked, _ := doSOCKS5Connect("claude.ai")
+	if repBlocked == 0x00 || clashHits.Load() != 0 {
+		t.Fatalf("expected strict kill switch SOCKS5 rejection with 0 clash hits, got code=0x%02x clashHits=%d", repBlocked, clashHits.Load())
+	}
+	foundKillSwitchEvent := false
+	for _, ev := range disp.Stats().RecentEvents {
+		if strings.Contains(ev.ProxyName, "防泄漏熔断阻断") {
+			foundKillSwitchEvent = true
+			break
+		}
+	}
+	if !foundKillSwitchEvent {
+		t.Fatalf("expected 防泄漏熔断阻断 event recorded in Dispatcher RecentEvents, got %+v", disp.Stats().RecentEvents)
+	}
+
+	// Test 1B-d: Optional fallback_proxy policy falls back to Clash when residential nodes fail
+	cfgSnap.Series[0].FailMode = model.SeriesFailModeFallbackProxy
+	disp.UpdateRouting(nil, model.EffectiveDomainRules(cfgSnap), proxies, clashPort, clashPort, true)
+	gotFallback := doHTTPConnect("claude.ai")
+	if !strings.Contains(gotFallback, "FALLBACK_CLASH_OK") || clashHits.Load() == 0 {
+		t.Fatalf("expected fallback_proxy mode to route via Clash on residential failure, got resp=%q clashHits=%d", gotFallback, clashHits.Load())
+	}
+
+	// Test 1B-e: sing-box config generation with BackupProxyID selector + strict missing-proxy Kill Switch passes `sing-box check`
+	if sbBin := singbox.FindBinary(""); sbBin != "" {
+		workDir := t.TempDir()
+		sbCfgModel := model.DefaultConfig()
+		sbCfgModel.Enabled = true
+		sbCfgModel.TunEnabled = true
+		sbCfgModel.Proxies = []model.ResidentialProxy{
+			{ID: "res-p", Name: "US Primary", Protocol: "socks5", Server: "198.51.100.10", Port: 10800, LocalPort: 24911},
+			{ID: "res-b", Name: "US Backup", Protocol: "socks5", Server: "198.51.100.11", Port: 10800, LocalPort: 24912},
+		}
+		sbCfgModel.Series = []model.Series{
+			{
+				ID:            "ser-ha",
+				Name:          "HA Template",
+				ProxyID:       "res-p",
+				BackupProxyID: "res-b",
+				FailMode:      model.SeriesFailModeStrict,
+				Enabled:       true,
+				Domains:       []string{"claude.ai"},
+			},
+			{
+				ID:       "ser-dead-strict",
+				Name:     "Broken Strict Template",
+				ProxyID:  "res-deleted",
+				FailMode: model.SeriesFailModeStrict,
+				Enabled:  true,
+				Domains:  []string{"strict-locked.example.org"},
+			},
+		}
+		env := netenv.EnvironmentSnapshot{
+			PhysicalInterface: "en0",
+			LocalSubnets:      []string{"127.0.0.0/8", "192.168.0.0/16"},
+		}
+		sbMap, bErr := singbox.BuildConfigWithWorkDir(sbCfgModel, env, true, 24901, 24903, "sec-ha", "", workDir)
+		if bErr != nil {
+			t.Fatalf("BuildConfigWithWorkDir(HA + KillSwitch) failed: %v", bErr)
+		}
+		rawSB, _ := json.MarshalIndent(sbMap, "", "  ")
+		if !strings.Contains(string(rawSB), `"out-ser-ser-ha"`) || !strings.Contains(string(rawSB), `"dns-ser-ser-ha"`) {
+			t.Fatalf("expected out-ser-ser-ha selector and dns-ser-ser-ha DNS server in config:\n%s", string(rawSB))
+		}
+		chkFile := filepath.Join(workDir, "sb-ha-killswitch.json")
+		if wErr := os.WriteFile(chkFile, rawSB, 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		if out, cErr := exec.Command(sbBin, "check", "-c", chkFile).CombinedOutput(); cErr != nil {
+			t.Fatalf("sing-box check failed for HA + KillSwitch config: %s (%v)", string(out), cErr)
+		}
+	}
+
+	// 3A & 3B: /api/simulate Full-Chain Route Simulator + /api/tray-state Fast Status Endpoint
+	tmpDir := t.TempDir()
+	store, err := model.NewStore(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dLn2, _ := net.Listen("tcp4", "127.0.0.1:0")
+	dPort2 := dLn2.Addr().(*net.TCPAddr).Port
+	_ = dLn2.Close()
+
+	simNodes, _, _, err := model.ParseClashSubscriptionContent("vless://00000000-0000-4000-8000-000000000001@203.0.113.88:443?security=tls#HK-BGP-01", "sub-sim")
+	if err != nil || len(simNodes) == 0 {
+		t.Fatalf("ParseClashSubscriptionContent failed: %v", err)
+	}
+
+	_, err = store.Update(func(c *model.AppConfig) error {
+		c.Enabled = true
+		c.DispatcherPort = dPort2
+		c.BypassApps = []model.SeriesApp{
+			{AppName: "WeChat", AppPath: "/Applications/WeChat.app"},
+		}
+		c.Clash.Enabled = true
+		c.Clash.Mode = "rule"
+		c.Clash.SelectedNodeID = simNodes[0].ID
+		c.Clash.Nodes = simNodes
+		c.Proxies = []model.ResidentialProxy{
+			{ID: "res-us1", Name: "US ATT Home", Protocol: "socks5", Server: "198.51.100.21", Port: 10800, LocalPort: 24921, TransitMode: model.TransitModeClash},
+			{ID: "res-us2", Name: "US Verizon Backup", Protocol: "socks5", Server: "198.51.100.22", Port: 10800, LocalPort: 24922},
+		}
+		c.Series = []model.Series{
+			{
+				ID:            "ser-ai",
+				Name:          "Anthropic 模板",
+				ProxyID:       "res-us1",
+				BackupProxyID: "res-us2",
+				FailMode:      model.SeriesFailModeStrict,
+				Enabled:       true,
+				Domains:       []string{"claude.ai", "anthropic.com"},
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sbBin := singbox.FindBinary("")
+	if sbBin == "" {
+		sbBin = "/nonexistent-singbox"
+	}
+	srv := daemon.NewServer(store, sbBin, tmpDir)
+	defer srv.Shutdown()
+	handler := srv.Handler()
+
+	callAPI := func(method, path string, payload any) (int, map[string]any, time.Duration) {
+		var bodyReader io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			bodyReader = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, bodyReader)
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		rec := httptest.NewRecorder()
+		t0 := time.Now()
+		handler.ServeHTTP(rec, req)
+		elapsed := time.Since(t0)
+		var res map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		return rec.Code, res, elapsed
+	}
+
+	// 3B: /api/tray-state sub-millisecond snapshot
+	code, trayRes, trayElapsed := callAPI(http.MethodGet, "/api/tray-state", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/tray-state failed (%d): %+v", code, trayRes)
+	}
+	if trayElapsed > 50*time.Millisecond {
+		t.Fatalf("expected /api/tray-state < 50ms, took %v", trayElapsed)
+	}
+	if trayRes["res_enabled"] != true || trayRes["clash_enabled"] != true || trayRes["clash_mode"] != "rule" || int(trayRes["enabled_series_count"].(float64)) != 1 {
+		t.Fatalf("unexpected /api/tray-state snapshot: %+v", trayRes)
+	}
+
+	// 3A-1: Priority 0b Forced-Direct App bypasses even residential template domains
+	code, simBypass, _ := callAPI(http.MethodPost, "/api/simulate", map[string]any{
+		"target":   "https://claude.ai/chats",
+		"app_path": "/Applications/WeChat.app",
+	})
+	if code != http.StatusOK || simBypass["category"] != "direct" {
+		t.Fatalf("expected WeChat forced-direct category=direct, got (%d) %+v", code, simBypass)
+	}
+
+	// 3A-2: Priority 1b Residential Template domain -> residential with transit + backup + strict kill-switch hops
+	code, simRes, _ := callAPI(http.MethodPost, "/api/simulate", map[string]any{
+		"target": "https://api.claude.ai/v1/messages",
+	})
+	if code != http.StatusOK || simRes["category"] != "residential" || !strings.Contains(fmt.Sprint(simRes["matched_rule"]), "Anthropic 模板") {
+		t.Fatalf("expected api.claude.ai -> residential (Anthropic 模板), got (%d) %+v", code, simRes)
+	}
+	if !strings.Contains(fmt.Sprint(simRes["fail_policy"]), "US Verizon Backup") || !strings.Contains(fmt.Sprint(simRes["fail_policy"]), "防泄漏熔断") {
+		t.Fatalf("expected fail_policy to mention US Verizon Backup and 防泄漏熔断, got %+v", simRes)
+	}
+
+	// 3A-3: Domestic domain -> direct
+	code, simCN, _ := callAPI(http.MethodPost, "/api/simulate", map[string]any{
+		"target": "www.douyin.com",
+	})
+	if code != http.StatusOK || simCN["category"] != "direct" {
+		t.Fatalf("expected www.douyin.com -> direct, got (%d) %+v", code, simCN)
+	}
+
+	// 3A-4: Overseas domain -> general proxy
+	code, simOverseas, _ := callAPI(http.MethodPost, "/api/simulate", map[string]any{
+		"target": "en.wikipedia.org",
+	})
+	if code != http.StatusOK || simOverseas["category"] != "proxy" {
+		t.Fatalf("expected en.wikipedia.org -> proxy, got (%d) %+v", code, simOverseas)
+	}
+}
+
+func TestClashYAMLNullShortIDSelfHealAndTuicAnyTLSSingBoxCheck(t *testing.T) {
+	// 1. Inline flow-map + multi-line YAML with YAML null scalars (flow: null, short-id: null, short-id: ~, odd-length hex),
+	// plus tuic (alpn inline & multiline) and anytls protocols.
+	subYAML := `
+proxies:
+  - { name: JP-VLESS-NullShortID, type: vless, server: 198.51.100.13, port: 11133, uuid: 00000000-0000-4000-8000-000000000001, alterId: 0, cipher: auto, udp: true, flow: null, encryption: none, tls: true, skip-cert-verify: true, servername: ocsp2.apple.com, reality-opts: { public-key: m1f5L7K4jR9x2Q8vN3pW6tY0zA1bC4dE7fG8hI9jK0A, short-id: null }, client-fingerprint: edge, network: tcp }
+  - { name: JP-VLESS-OddShortID, type: vless, server: 198.51.100.14, port: 11134, uuid: 00000000-0000-4000-8000-000000000002, flow: ~, tls: true, servername: example.com, reality-opts: { public-key: m1f5L7K4jR9x2Q8vN3pW6tY0zA1bC4dE7fG8hI9jK0A, short-id: a }, client-fingerprint: chrome, network: tcp }
+  - { name: JP-TUIC-Inline, type: tuic, server: 198.51.100.15, port: 11131, udp: true, uuid: 00000000-0000-4000-8000-000000000003, password: 00000000-0000-4000-8000-000000000003, skip-cert-verify: true, sni: swdist.apple.com, alpn: [h3, h2, http/1.1], congestion-controller: bbr, udp-relay-mode: native }
+  - name: US-TUIC-Multiline
+    type: tuic
+    server: 198.51.100.16
+    port: 443
+    alpn:
+      - h3
+      - h2
+    uuid: 00000000-0000-4000-8000-000000000004
+    password: tuic-secret
+    sni: example.com
+    congestion-controller: bbr_meta_v2
+    udp-relay-mode: quic
+  - { name: HK-AnyTLS-01, type: anytls, server: 198.51.100.17, port: 21121, password: 00000000-0000-4000-8000-000000000005, udp: true, sni: gw.example.com }
+  - { name: JP-HY2-NullUpDown, server: 198.51.100.18, port: 20858, sni: hy2.example.com, up: null, down: null, skip-cert-verify: false, ports: 20000-22000, hop-interval: 60, type: hysteria2, password: 00000000-0000-4000-8000-000000000006, obfs: salamander, obfs-password: null }
+`
+	nodes, _, _, _, err := model.ParseClashSubscriptionFull(subYAML, "sub-null-fix")
+	if err != nil {
+		t.Fatalf("ParseClashSubscriptionFull failed: %v", err)
+	}
+	if len(nodes) != 6 {
+		t.Fatalf("expected all 6 nodes (vless x2, tuic x2, anytls x1, hysteria2 x1), got %d: %+v", len(nodes), nodes)
+	}
+
+	// Verify URI round-trip for every node including tuic:// and anytls://
+	carriers := daemon.ExtractCarriersFromClashYAML(subYAML)
+	if len(carriers) != 6 {
+		t.Fatalf("expected 6 transit carriers extracted, got %d", len(carriers))
+	}
+	for i, c := range carriers {
+		ob, bErr := model.BuildTransitOutbound(c.URI, fmt.Sprintf("tr-%d", i), "en0")
+		if bErr != nil || ob == nil {
+			t.Fatalf("BuildTransitOutbound(%q) failed: %v", c.URI, bErr)
+		}
+	}
+
+	// 2. Simulate an already-persisted legacy dirty node on disk ("flow": "null", "short_id": "null", "fingerprint": "null")
+	dirtyNode := model.ClashNode{
+		ID:       "cnode-legacy-dirty",
+		SubID:    "sub-null-fix",
+		Name:     "Legacy-Dirty-VLESS",
+		Protocol: "vless",
+		Server:   "198.51.100.99",
+		Port:     443,
+		Outbound: map[string]any{
+			"type":        "vless",
+			"server":      "198.51.100.99",
+			"server_port": 443,
+			"uuid":        "00000000-0000-4000-8000-000000000099",
+			"flow":        "null",
+			"tls": map[string]any{
+				"enabled":     true,
+				"server_name": "null",
+				"utls":        map[string]any{"enabled": true, "fingerprint": "null"},
+				"reality": map[string]any{
+					"enabled":    true,
+					"public_key": "m1f5L7K4jR9x2Q8vN3pW6tY0zA1bC4dE7fG8hI9jK0A",
+					"short_id":   "null",
+				},
+			},
+		},
+	}
+
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.Clash.Enabled = true
+	cfg.Clash.Mode = "rule"
+	cfg.Clash.ActiveSubID = "sub-null-fix"
+	allNodes := append(append([]model.ClashNode(nil), nodes...), dirtyNode)
+	cfg.Clash.Nodes = allNodes
+	cfg.Clash.Subscriptions = []model.ClashSubscription{
+		{ID: "sub-null-fix", Name: "TestSub", Nodes: allNodes, NodeCount: len(allNodes)},
+	}
+	model.NormalizeClashConfig(&cfg.Clash)
+
+	// Verify dirty node was self-healed in place
+	healed := cfg.Clash.Nodes[len(cfg.Clash.Nodes)-1].Outbound
+	if _, hasFlow := healed["flow"]; hasFlow {
+		t.Fatalf("expected dirty flow=\"null\" removed, got %+v", healed)
+	}
+	healedTLS := healed["tls"].(map[string]any)
+	if healedTLS["server_name"] != "198.51.100.99" {
+		t.Fatalf("expected dirty server_name=\"null\" replaced with server host, got %v", healedTLS["server_name"])
+	}
+	if utlsMap, ok := healedTLS["utls"].(map[string]any); !ok || utlsMap["fingerprint"] != "chrome" {
+		t.Fatalf("expected dirty Reality utls fingerprint=\"null\" healed to \"chrome\", got %+v", healedTLS)
+	}
+	if sid := healedTLS["reality"].(map[string]any)["short_id"]; sid != "" {
+		t.Fatalf("expected dirty reality short_id=\"null\" normalized to empty string, got %q", sid)
+	}
+
+	if sbBin := singbox.FindBinary(""); sbBin != "" {
+		workDir := t.TempDir()
+		env := netenv.EnvironmentSnapshot{
+			PhysicalInterface: "en0",
+			LocalSubnets:      []string{"127.0.0.0/8", "192.168.0.0/16"},
+		}
+		sbMap, bErr := singbox.BuildConfigWithWorkDir(cfg, env, true, 24951, 24953, "sec-null", "", workDir)
+		if bErr != nil {
+			t.Fatalf("BuildConfigWithWorkDir failed: %v", bErr)
+		}
+		rawJSON, _ := json.MarshalIndent(sbMap, "", "  ")
+		chkPath := filepath.Join(workDir, "sb-null-tuic-anytls.json")
+		if wErr := os.WriteFile(chkPath, rawJSON, 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		if out, cErr := exec.Command(sbBin, "--disable-color", "check", "-c", chkPath).CombinedOutput(); cErr != nil {
+			t.Fatalf("sing-box check failed: %s (%v)", string(out), cErr)
+		}
+	}
+}

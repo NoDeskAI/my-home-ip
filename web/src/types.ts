@@ -22,6 +22,33 @@ export interface ResidentialProxy {
   last_latency_ms?: number;
   last_error?: string;
   last_checked_at?: string;
+  last_asn?: string;
+  last_isp?: string;
+  last_ip_type?: "isp" | "cellular" | "business" | "hosting" | "unknown" | string;
+  last_purity_grade?: "clean" | "normal" | "risk" | string;
+  last_dns_country?: string;
+  last_dns_consistent?: boolean;
+  last_purity_summary?: string;
+  last_audited_at?: string;
+}
+
+export type SeriesFailMode = "strict" | "fallback_proxy";
+
+export interface RouteSimulateResponse {
+  ok: boolean;
+  target_input: string;
+  parsed_host: string;
+  parsed_port: number;
+  app_label: string;
+  category: "direct" | "residential" | "proxy" | "reject" | "vpn" | string;
+  matched_stage: string;
+  matched_rule: string;
+  dns_path: string;
+  transit_hop?: string;
+  exit_hop: string;
+  fail_policy?: string;
+  resolved_ips?: string[];
+  chain: string[];
 }
 
 export interface SeriesApp {
@@ -33,6 +60,8 @@ export interface Series {
   id: string;
   name: string;
   proxy_id: string;
+  backup_proxy_id?: string;
+  fail_mode?: SeriesFailMode | string;
   enabled: boolean;
   apps: SeriesApp[];
   domains: string[];

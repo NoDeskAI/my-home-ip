@@ -82,8 +82,10 @@ import type {
   InstalledApp,
   MonitorResponse,
   ResidentialProxy,
+  RouteSimulateResponse,
   Series,
   SeriesApp,
+  SeriesFailMode,
   SpeedPoint,
   StatusResponse,
   TransitMode,
@@ -820,12 +822,20 @@ export default function App() {
   const [cnDomainsDraft, setCnDomainsDraft] = useState("");
   const [savingCNDomains, setSavingCNDomains] = useState(false);
 
+  // Route Simulator State
+  const [simTargetInput, setSimTargetInput] = useState("");
+  const [simAppPath, setSimAppPath] = useState("__any__");
+  const [simRunning, setSimRunning] = useState(false);
+  const [simResult, setSimResult] = useState<RouteSimulateResponse | null>(null);
+
   // Series View State
   const [expandedSeries, setExpandedSeries] = useState<Record<string, boolean>>({});
   const [seriesDialogOpen, setSeriesDialogOpen] = useState(false);
   const [seriesEditId, setSeriesEditId] = useState<string | null>(null);
   const [seriesName, setSeriesName] = useState("");
   const [seriesProxyId, setSeriesProxyId] = useState("");
+  const [seriesBackupProxyId, setSeriesBackupProxyId] = useState("__none__");
+  const [seriesFailMode, setSeriesFailMode] = useState<SeriesFailMode>("strict");
   const [seriesApps, setSeriesApps] = useState<SeriesApp[]>([]);
   const [seriesAppPicker, setSeriesAppPicker] = useState("");
   const [seriesDomainsText, setSeriesDomainsText] = useState("");
@@ -850,6 +860,7 @@ export default function App() {
   const [proxyName, setProxyName] = useState("");
   const [savingProxy, setSavingProxy] = useState(false);
   const [testingProxyId, setTestingProxyId] = useState<string | null>(null);
+  const [auditingProxyId, setAuditingProxyId] = useState<string | null>(null);
 
   // Monitor View State
   const [monitorData, setMonitorData] = useState<MonitorResponse | null>(null);
@@ -1143,6 +1154,8 @@ export default function App() {
               id: s.id,
               name: s.name,
               proxy_id: s.proxy_id,
+              backup_proxy_id: s.backup_proxy_id || "",
+              fail_mode: s.fail_mode || "strict",
               enabled: s.enabled,
               apps: nextApps,
               domains: s.domains || [],
@@ -1892,6 +1905,8 @@ export default function App() {
     }
     setSeriesEditId(null);
     setSeriesProxyId(proxies[0].id);
+    setSeriesBackupProxyId("__none__");
+    setSeriesFailMode("strict");
     setManualPathOpen(false);
     setManualAppPath("");
     setManualAppName("");
@@ -1911,6 +1926,10 @@ export default function App() {
     setSeriesEditId(s.id);
     setSeriesName(s.name);
     setSeriesProxyId(s.proxy_id);
+    setSeriesBackupProxyId(
+      s.backup_proxy_id && s.backup_proxy_id !== s.proxy_id ? s.backup_proxy_id : "__none__"
+    );
+    setSeriesFailMode(s.fail_mode === "fallback_proxy" ? "fallback_proxy" : "strict");
     setSeriesApps(s.apps || []);
     setSeriesDomainsText((s.domains || []).join("\n"));
     setManualPathOpen(false);
@@ -1967,6 +1986,8 @@ export default function App() {
         id: s.id,
         name: s.name,
         proxy_id: s.proxy_id,
+        backup_proxy_id: s.backup_proxy_id || "",
+        fail_mode: s.fail_mode || "strict",
         enabled: s.enabled,
         apps: [...(s.apps || []), appItem],
         domains: s.domains || [],
@@ -1991,6 +2012,8 @@ export default function App() {
         id: s.id,
         name: s.name,
         proxy_id: s.proxy_id,
+        backup_proxy_id: s.backup_proxy_id || "",
+        fail_mode: s.fail_mode || "strict",
         enabled: s.enabled,
         apps: nextApps,
         domains: s.domains || [],
@@ -2054,10 +2077,16 @@ export default function App() {
     setSavingSeries(true);
     try {
       const existing = seriesEditId ? seriesList.find((x) => x.id === seriesEditId) : undefined;
+      const cleanBackup =
+        seriesBackupProxyId && seriesBackupProxyId !== "__none__" && seriesBackupProxyId !== seriesProxyId
+          ? seriesBackupProxyId
+          : "";
       await api("/api/series", "POST", {
         id: seriesEditId || "",
         name: seriesName.trim(),
         proxy_id: seriesProxyId,
+        backup_proxy_id: cleanBackup,
+        fail_mode: seriesFailMode,
         enabled: existing ? existing.enabled : true,
         apps: seriesApps,
         domains: parsedSeriesDomains,
@@ -2078,6 +2107,8 @@ export default function App() {
         id: s.id,
         name: s.name,
         proxy_id: s.proxy_id,
+        backup_proxy_id: s.backup_proxy_id || "",
+        fail_mode: s.fail_mode || "strict",
         enabled,
         apps: s.apps || [],
         domains: s.domains || [],
@@ -2090,10 +2121,14 @@ export default function App() {
 
   const handleChangeSeriesProxy = async (s: Series, nextProxyId: string) => {
     try {
+      const nextBackup =
+        s.backup_proxy_id && s.backup_proxy_id !== nextProxyId ? s.backup_proxy_id : "";
       await api("/api/series", "POST", {
         id: s.id,
         name: s.name,
         proxy_id: nextProxyId,
+        backup_proxy_id: nextBackup,
+        fail_mode: s.fail_mode || "strict",
         enabled: s.enabled,
         apps: s.apps || [],
         domains: s.domains || [],
@@ -2133,6 +2168,8 @@ export default function App() {
         id: s.id,
         name: s.name,
         proxy_id: s.proxy_id,
+        backup_proxy_id: s.backup_proxy_id || "",
+        fail_mode: s.fail_mode || "strict",
         enabled: s.enabled,
         apps: s.apps || [],
         domains: mergedDomains,
@@ -2157,6 +2194,8 @@ export default function App() {
           id: item.series.id,
           name: item.series.name,
           proxy_id: item.series.proxy_id,
+          backup_proxy_id: item.series.backup_proxy_id || "",
+          fail_mode: item.series.fail_mode || "strict",
           enabled: item.series.enabled,
           apps: item.series.apps || [],
           domains: [...(item.series.domains || []), ...item.missing],
@@ -2175,6 +2214,56 @@ export default function App() {
   };
 
   // --- Residential Node Actions ---
+  const handleAuditProxy = async (id: string) => {
+    setAuditingProxyId(id);
+    try {
+      const r = await api<{
+        success: boolean;
+        exit_ip?: string;
+        country?: string;
+        asn?: string;
+        isp?: string;
+        purity_grade?: string;
+        summary?: string;
+        error?: string;
+      }>("/api/proxies/audit", "POST", { id });
+      await refreshStatus();
+      if (r.success) {
+        const ispPart = [r.asn, r.isp].filter(Boolean).join(" ");
+        showMsg(
+          `${r.summary || "体检完成"}${ispPart ? ` (${ispPart})` : ""}`,
+          r.purity_grade === "risk" ? "warning" : "success"
+        );
+      } else {
+        showMsg(`体检失败：${r.error || "目标节点不可达"}`, "destructive");
+      }
+    } catch (e) {
+      showMsg(e instanceof Error ? e.message : "纯净度体检失败", "destructive");
+    } finally {
+      setAuditingProxyId(null);
+    }
+  };
+
+  const handleRunRouteSimulate = async () => {
+    const raw = simTargetInput.trim();
+    if (!raw) {
+      showMsg("请输入要测试的域名、URL 或 IP 地址", "warning");
+      return;
+    }
+    setSimRunning(true);
+    try {
+      const res = await api<RouteSimulateResponse>("/api/simulate", "POST", {
+        target: raw,
+        app_path: simAppPath === "__any__" ? "" : simAppPath,
+      });
+      setSimResult(res);
+    } catch (e) {
+      showMsg(e instanceof Error ? e.message : "分流测试失败", "destructive");
+    } finally {
+      setSimRunning(false);
+    }
+  };
+
   const handleTestProxy = async (id: string) => {
     setTestingProxyId(id);
     try {
@@ -2301,7 +2390,7 @@ export default function App() {
     }
   };
 
-  const currentUpdateVer = updateInfo?.current_version || status?.version || "2.3.1";
+  const currentUpdateVer = updateInfo?.current_version || status?.version || "2.3.11";
   const availableReleases = updateInfo?.releases || [];
   const hasCurrentInReleases = useMemo(
     () => availableReleases.some((r) => r.version === currentUpdateVer),
@@ -3026,7 +3115,7 @@ export default function App() {
                 data-tip-desc="点击查看更新说明并一键完成升级"
                 className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 hover:bg-emerald-500/25 dark:text-emerald-400 transition-colors cursor-pointer"
               >
-                <span>v{status?.version || "2.3.1"}</span>
+                <span>v{status?.version || "2.3.11"}</span>
                 <ArrowUp className="h-2.5 w-2.5 stroke-[2.5]" />
               </button>
             ) : (
@@ -3038,7 +3127,7 @@ export default function App() {
                 data-tip-desc="点击检查 GitHub Release 新版本"
                 className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:bg-muted/80 hover:text-foreground transition-colors cursor-pointer"
               >
-                v{status?.version || "2.3.1"}
+                v{status?.version || "2.3.11"}
               </button>
             )}
           </div>
@@ -4119,6 +4208,127 @@ export default function App() {
                 </Alert>
               )}
 
+              {/* Route & DNS Hit Simulator */}
+              <Card>
+                <CardContent className="p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold shrink-0">分流命中测试</span>
+                    <div className="min-w-[200px] flex-1">
+                      <Input
+                        value={simTargetInput}
+                        onChange={(e) => setSimTargetInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleRunRouteSimulate();
+                          }
+                        }}
+                        placeholder="输入域名、URL 或 IP 查看完整分流链路（如 claude.ai、douyin.com、8.8.8.8）"
+                        className="h-8 font-mono text-xs"
+                      />
+                    </div>
+                    <Select value={simAppPath} onValueChange={setSimAppPath}>
+                      <SelectTrigger className="h-8 w-[176px] text-xs shrink-0">
+                        <SelectValue placeholder="客户端范围" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__any__" className="text-xs">
+                          任意客户端 / 浏览器
+                        </SelectItem>
+                        {bypassApps.map((ba) => (
+                          <SelectItem key={`bp:${ba.app_path}`} value={ba.app_path} className="text-xs">
+                            {ba.app_name} (强制直连)
+                          </SelectItem>
+                        ))}
+                        {installedApps
+                          .filter((a) => !bypassAppKeySet.has(normalizeBypassAppKey(a.path)))
+                          .map((a) => (
+                            <SelectItem key={a.path} value={a.path} className="text-xs">
+                              {a.name}
+                            </SelectItem>
+                          ))}
+                      </SelectContent>
+                    </Select>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={simRunning || !simTargetInput.trim()}
+                      onClick={() => void handleRunRouteSimulate()}
+                      className="h-8 shrink-0"
+                    >
+                      {simRunning ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Compass className="h-3.5 w-3.5" />
+                      )}
+                      测试走向
+                    </Button>
+                  </div>
+
+                  {simResult && (
+                    <div className="rounded-lg border bg-muted/25 px-3 py-2 text-[11px] space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <Badge
+                            variant={
+                              simResult.category === "residential"
+                                ? "success"
+                                : simResult.category === "reject"
+                                  ? "destructive"
+                                  : simResult.category === "proxy"
+                                    ? "default"
+                                    : "secondary"
+                            }
+                            className="px-1.5 py-0 text-[10px]"
+                          >
+                            {simResult.category === "residential"
+                              ? "家宽出口"
+                              : simResult.category === "direct"
+                                ? "物理直连"
+                                : simResult.category === "vpn"
+                                  ? "企业 VPN"
+                                  : simResult.category === "reject"
+                                    ? "防泄漏阻断"
+                                    : "常规代理"}
+                          </Badge>
+                          <span className="font-medium text-foreground">{simResult.matched_stage}</span>
+                          <code className="rounded bg-background px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground border">
+                            {simResult.matched_rule}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSimResult(null)}
+                          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer shrink-0"
+                          aria-label="关闭测试结果"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1 font-mono text-[10.5px] text-foreground">
+                        {simResult.chain.map((hop, idx) => (
+                          <span key={`${hop}-${idx}`} className="inline-flex items-center gap-1">
+                            {idx > 0 && <ArrowRight className="h-3 w-3 text-muted-foreground" />}
+                            <span className="rounded border bg-background px-1.5 py-0.5">{hop}</span>
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-muted-foreground">
+                        <span>DNS 路径：{simResult.dns_path}</span>
+                        {simResult.resolved_ips && simResult.resolved_ips.length > 0 && (
+                          <span className="font-mono">
+                            解析 IP：{simResult.resolved_ips.slice(0, 3).join(", ")}
+                          </span>
+                        )}
+                        {simResult.fail_policy && <span>容灾保护：{simResult.fail_policy}</span>}
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+
               {/* Toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="relative min-w-[220px] flex-1 max-w-sm">
@@ -4429,9 +4639,9 @@ export default function App() {
                               <span className="w-14 shrink-0 text-[11px] font-medium text-muted-foreground">
                                 出口节点
                               </span>
-                              <div className="min-w-0 flex-1">
+                              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
                                 <Select value={s.proxy_id} onValueChange={(v) => handleChangeSeriesProxy(s, v)}>
-                                  <SelectTrigger className="h-7 w-full max-w-[300px] text-[11px]">
+                                  <SelectTrigger className="h-7 w-full max-w-[260px] text-[11px]">
                                     <SelectValue placeholder="选择住宅出口" />
                                   </SelectTrigger>
                                   <SelectContent>
@@ -4442,6 +4652,29 @@ export default function App() {
                                     ))}
                                   </SelectContent>
                                 </Select>
+                                {s.backup_proxy_id && s.backup_proxy_id !== s.proxy_id && (() => {
+                                  const bp = proxies.find((x) => x.id === s.backup_proxy_id);
+                                  return bp ? (
+                                    <Badge
+                                      variant="outline"
+                                      className="h-6 px-1.5 text-[10px] font-normal text-muted-foreground"
+                                      data-tip={`主节点不可达时自动切至备用家宽：${bp.name}`}
+                                    >
+                                      备: {bp.name}
+                                    </Badge>
+                                  ) : null;
+                                })()}
+                                <Badge
+                                  variant="secondary"
+                                  className="h-6 px-1.5 text-[10px] font-normal text-muted-foreground"
+                                  data-tip={
+                                    s.fail_mode === "fallback_proxy"
+                                      ? "家宽节点全部不可达时允许回退常规代理"
+                                      : "严格防泄漏熔断：家宽不可达时直接阻断，绝不退回公用代理或本地直连"
+                                  }
+                                >
+                                  {s.fail_mode === "fallback_proxy" ? "故障回退常规" : "防泄漏熔断"}
+                                </Badge>
                               </div>
                             </div>
 
@@ -4635,13 +4868,33 @@ export default function App() {
               ) : (
                 proxies.map((p) => {
                   const isTesting = testingProxyId === p.id;
-                  const boundSeriesCount = seriesList.filter((s) => s.proxy_id === p.id).length;
+                  const isAuditing = auditingProxyId === p.id;
+                  const boundSeriesCount = seriesList.filter(
+                    (s) => s.proxy_id === p.id || s.backup_proxy_id === p.id
+                  ).length;
                   const hostPort = `${p.server}:${p.port}`;
                   const countryFlag = countryCodeToFlag(p.last_country);
                   const countryZh = countryCodeToZhName(p.last_country);
                   const rawColo = (p.last_colo || "").trim().toUpperCase();
                   const coloCity = coloCodeToZhCity(rawColo);
                   const fullRegionTooltip = formatCountryAndColoText(p.last_country, p.last_colo);
+                  const purityLabel =
+                    p.last_purity_grade === "clean"
+                      ? p.last_ip_type === "cellular"
+                        ? "原生蜂窝"
+                        : "原生家宽"
+                      : p.last_purity_grade === "risk"
+                        ? "机房风险"
+                        : p.last_purity_grade === "normal"
+                          ? "常规商宽"
+                          : "";
+                  const purityTipDesc = [
+                    p.last_purity_summary,
+                    [p.last_asn, p.last_isp].filter(Boolean).join(" "),
+                    p.last_audited_at ? `体检时间 ${p.last_audited_at}` : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" / ");
 
                   return (
                     <Card key={p.id}>
@@ -4669,6 +4922,22 @@ export default function App() {
                                 {boundSeriesCount > 0 && (
                                   <Badge variant="outline" className="shrink-0 text-[10.5px]">
                                     {boundSeriesCount} 模板
+                                  </Badge>
+                                )}
+                                {purityLabel && (
+                                  <Badge
+                                    variant={
+                                      p.last_purity_grade === "clean"
+                                        ? "success"
+                                        : p.last_purity_grade === "risk"
+                                          ? "destructive"
+                                          : "outline"
+                                    }
+                                    className="shrink-0 text-[10.5px] cursor-help"
+                                    data-tip="IP 纯净度与原生属性体检"
+                                    data-tip-desc={purityTipDesc || undefined}
+                                  >
+                                    {purityLabel}
                                   </Badge>
                                 )}
                               </div>
@@ -4699,11 +4968,25 @@ export default function App() {
                             <Button
                               size="sm"
                               variant="outline"
-                              disabled={isTesting}
+                              disabled={isTesting || isAuditing}
                               onClick={() => handleTestProxy(p.id)}
                             >
                               {isTesting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Gauge className="h-3 w-3" />}
                               {isTesting ? "测速中..." : "测速"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={isAuditing || isTesting}
+                              data-tip="检测 ASN 运营商类型（真住宅 ISP / 机房托管）与远端 DNS 出口一致性"
+                              onClick={() => void handleAuditProxy(p.id)}
+                            >
+                              {isAuditing ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <ShieldCheck className="h-3 w-3" />
+                              )}
+                              {isAuditing ? "体检中..." : "体检"}
                             </Button>
                             <Button
                               size="sm"
@@ -4791,6 +5074,17 @@ export default function App() {
                             <div className="mt-0.5 truncate font-mono font-medium">127.0.0.1:{p.local_port}</div>
                           </div>
                         </div>
+
+                        {(p.last_asn || p.last_isp || p.last_purity_summary) && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background/60 px-2.5 py-1.5 text-[10.5px] text-muted-foreground">
+                            <span className="truncate font-mono">
+                              {[p.last_asn, p.last_isp].filter(Boolean).join(" / ") || "已完成出口体检"}
+                            </span>
+                            {p.last_purity_summary && (
+                              <span className="truncate">{p.last_purity_summary}</span>
+                            )}
+                          </div>
+                        )}
 
                         {p.last_error && (
                           <div className="text-xs text-rose-600 dark:text-rose-400 leading-relaxed">{p.last_error}</div>
@@ -6098,7 +6392,7 @@ export default function App() {
                       <div className="flex items-center justify-between gap-2 px-3 py-2">
                         <div className="flex items-center gap-2">
                           <span className="text-muted-foreground">当前版本</span>
-                          <code className="font-mono font-semibold">v{status?.version || "2.3.1"}</code>
+                          <code className="font-mono font-semibold">v{status?.version || "2.3.11"}</code>
                           {updateInfo?.has_update && updateInfo.latest_version && (
                             <Badge variant="success" className="px-1.5 py-0 font-mono text-[10px]">
                               可升级 v{updateInfo.latest_version}
@@ -6236,8 +6530,16 @@ export default function App() {
                 />
               </div>
               <div className="min-w-0 space-y-1.5">
-                <Label>家宽出口</Label>
-                <Select value={seriesProxyId} onValueChange={setSeriesProxyId}>
+                <Label>主家宽出口</Label>
+                <Select
+                  value={seriesProxyId}
+                  onValueChange={(val) => {
+                    setSeriesProxyId(val);
+                    if (seriesBackupProxyId === val) {
+                      setSeriesBackupProxyId("__none__");
+                    }
+                  }}
+                >
                   <SelectTrigger className="min-w-0">
                     <SelectValue placeholder="选择家宽节点" />
                   </SelectTrigger>
@@ -6247,6 +6549,44 @@ export default function App() {
                         {proxyOptionLabel(p)}
                       </SelectItem>
                     ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="min-w-0 space-y-1.5">
+                <Label>备用家宽出口（故障自动切备）</Label>
+                <Select value={seriesBackupProxyId} onValueChange={setSeriesBackupProxyId}>
+                  <SelectTrigger className="min-w-0">
+                    <SelectValue placeholder="不设主备（仅单节点）" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">不设备用节点</SelectItem>
+                    {proxies
+                      .filter((p) => p.id !== seriesProxyId)
+                      .map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {proxyOptionLabel(p)}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="min-w-0 space-y-1.5">
+                <Label>故障防泄漏策略</Label>
+                <Select
+                  value={seriesFailMode}
+                  onValueChange={(val) =>
+                    setSeriesFailMode(val === "fallback_proxy" ? "fallback_proxy" : "strict")
+                  }
+                >
+                  <SelectTrigger className="min-w-0">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="strict">严格防泄漏熔断（不可达时阻断）</SelectItem>
+                    <SelectItem value="fallback_proxy">主备均故障时回退常规代理</SelectItem>
                   </SelectContent>
                 </Select>
               </div>

@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +29,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "2.3.10"
+const DaemonVersion = "2.3.11"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -96,7 +95,14 @@ func NewServer(store *model.Store, singboxBin, userHome string) *Server {
 	}
 	s.updater = newUpdater(s)
 	disp.SetShortPassthroughHandler(s.handleShortPassthrough)
+	disp.SetHealthChangeHandler(s.syncSeriesFailoverState)
 	return s
+}
+
+func (s *Server) syncSeriesFailoverState() {
+	cfg := s.store.Snapshot()
+	hasClash := cfg.Clash.Enabled && len(cfg.Clash.Nodes) > 0
+	s.sb.SyncSeriesFailovers(cfg.Series, cfg.Proxies, s.disp.UnhealthyProxySet(), hasClash)
 }
 
 func (s *Server) Updater() *Updater {
@@ -381,6 +387,7 @@ func (s *Server) optimizeAutoTransitAll(ctx context.Context, targetProxyID strin
 			continue
 		}
 		s.monitor.ClearProxyRuntimeError(p.ID)
+		s.disp.ClearProxyUnhealthy(p.ID)
 		switched := p.AutoTransitNodeID != dec.WinnerNode.ID
 		updated, uErr := s.store.Update(func(c *model.AppConfig) error {
 			for i := range c.Proxies {
@@ -685,6 +692,7 @@ func (s *Server) Reconcile() error {
 	s.disp.SetBypassApps(cfg.BypassApps)
 	s.disp.SetPhysicalInterface(env.PhysicalInterface)
 	s.disp.UpdateRouting(effApps, domGroups, cfg.Proxies, upHTTP, upSOCKS, wantPF && s.pf.Active())
+	s.sb.SyncSeriesFailovers(cfg.Series, cfg.Proxies, s.disp.UnhealthyProxySet(), clashActive)
 	s.setLastError("")
 	if tunStartErr != nil {
 		return fmt.Errorf("TUN 模式开启失败：%w", tunStartErr.Err)
@@ -696,6 +704,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleUI)
 	mux.HandleFunc("/api/ping", s.handlePing)
+	mux.HandleFunc("/api/tray-state", s.auth(s.handleTrayState))
 	mux.HandleFunc("/api/status", s.auth(s.handleStatus))
 	mux.HandleFunc("/api/monitor", s.auth(s.handleMonitor))
 	mux.HandleFunc("/api/monitor/connections", s.auth(s.handleMonitorCloseConn))
@@ -703,9 +712,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/toggle", s.auth(s.handleToggle))
 	mux.HandleFunc("/api/proxies", s.auth(s.handleProxies))
 	mux.HandleFunc("/api/proxies/test", s.auth(s.handleTestProxy))
+	mux.HandleFunc("/api/proxies/audit", s.auth(s.handleAuditProxy))
 	mux.HandleFunc("/api/proxies/transit", s.auth(s.handleProxiesTransit))
 	mux.HandleFunc("/api/proxies/auto-transit", s.auth(s.handleAutoTransit))
 	mux.HandleFunc("/api/proxies/optimize-transit", s.auth(s.handleOptimizeTransit))
+	mux.HandleFunc("/api/simulate", s.auth(s.handleSimulateRoute))
 	mux.HandleFunc("/api/rules", s.auth(s.handleRules))
 	mux.HandleFunc("/api/series", s.auth(s.handleSeries))
 	mux.HandleFunc("/api/apps", s.auth(s.handleApps))
@@ -796,6 +807,53 @@ func (s *Server) handlePing(w http.ResponseWriter, _ *http.Request) {
 		"privileged": s.privileged,
 		"pid":        os.Getpid(),
 		"version":    DaemonVersion,
+	})
+}
+
+func (s *Server) handleTrayState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cfg := s.store.Snapshot()
+	model.NormalizeClashConfig(&cfg.Clash)
+	enabledSeries := 0
+	for _, ser := range cfg.Series {
+		if ser.Enabled {
+			enabledSeries++
+		}
+	}
+	clashActive := cfg.Clash.Enabled && len(cfg.Clash.Nodes) > 0
+	tunActive := s.privileged && s.sb.TUNRunning() &&
+		((cfg.Enabled && cfg.TunEnabled && hasEnabledRule(cfg)) || (clashActive && cfg.TunEnabled))
+	activeNode := s.sb.ResolveActiveClashName(cfg.Clash.Nodes)
+	if activeNode == "" && len(cfg.Clash.Nodes) > 0 && cfg.Clash.SelectedNodeID != "" && cfg.Clash.SelectedNodeID != "__auto__" {
+		for _, n := range cfg.Clash.Nodes {
+			if n.ID == cfg.Clash.SelectedNodeID {
+				activeNode = n.Name
+				break
+			}
+		}
+	}
+	dispPort := cfg.DispatcherPort
+	if dispPort <= 0 {
+		dispPort = 21900
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"version":              DaemonVersion,
+		"privileged":           s.privileged,
+		"auto_start":           s.isAutoStartEnabled(),
+		"dispatcher_port":      dispPort,
+		"res_enabled":          cfg.Enabled,
+		"enabled_series_count": enabledSeries,
+		"tun_enabled":          cfg.TunEnabled,
+		"tun_active":           tunActive,
+		"clash_enabled":        cfg.Clash.Enabled,
+		"clash_mode":           cfg.Clash.Mode,
+		"clash_node_count":     len(cfg.Clash.Nodes),
+		"clash_active_node":    activeNode,
+		"set_system_proxy":     cfg.Clash.SetSystemProxy,
 	})
 }
 
@@ -1546,10 +1604,30 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 			if req.ID != "" {
 				for i := range cfg.Proxies {
 					if cfg.Proxies[i].ID == req.ID {
+						prev := cfg.Proxies[i]
 						item.ID = req.ID
-						item.LocalPort = cfg.Proxies[i].LocalPort
+						item.LocalPort = prev.LocalPort
 						if item.Password == "••••••••" || item.Password == "" {
-							item.Password = cfg.Proxies[i].Password
+							item.Password = prev.Password
+						}
+						if strings.EqualFold(item.Server, prev.Server) && item.Port == prev.Port {
+							if item.LastExitIP == "" {
+								item.LastExitIP = prev.LastExitIP
+								item.LastCountry = prev.LastCountry
+								item.LastColo = prev.LastColo
+								item.LastLatencyMs = prev.LastLatencyMs
+								item.LastCheckedAt = prev.LastCheckedAt
+							}
+							if item.LastAuditedAt == "" {
+								item.LastASN = prev.LastASN
+								item.LastISP = prev.LastISP
+								item.LastIPType = prev.LastIPType
+								item.LastPurityGrade = prev.LastPurityGrade
+								item.LastDNSCountry = prev.LastDNSCountry
+								item.LastDNSConsistent = prev.LastDNSConsistent
+								item.LastPuritySummary = prev.LastPuritySummary
+								item.LastAuditedAt = prev.LastAuditedAt
+							}
 						}
 						cfg.Proxies[i] = item
 						savedID = item.ID
@@ -1599,9 +1677,19 @@ func (s *Server) handleProxies(w http.ResponseWriter, r *http.Request) {
 			cfg.Rules = nextRules
 			nextSeries := cfg.Series[:0]
 			for _, ser := range cfg.Series {
-				if ser.ProxyID != id {
-					nextSeries = append(nextSeries, ser)
+				if ser.BackupProxyID == id {
+					ser.BackupProxyID = ""
 				}
+				if ser.ProxyID == id {
+					if ser.BackupProxyID != "" {
+						// Promote healthy backup residential node instead of deleting the user's template
+						ser.ProxyID = ser.BackupProxyID
+						ser.BackupProxyID = ""
+						nextSeries = append(nextSeries, ser)
+					}
+					continue
+				}
+				nextSeries = append(nextSeries, ser)
 			}
 			cfg.Series = nextSeries
 			return nil
@@ -1651,6 +1739,9 @@ func (s *Server) handleTestProxy(w http.ResponseWriter, r *http.Request) {
 	res := singbox.ProbeLocalPort(r.Context(), target.LocalPort, hasTransit)
 	if res.Success {
 		s.monitor.ClearProxyRuntimeError(req.ID)
+		s.disp.ClearProxyUnhealthy(req.ID)
+	} else {
+		s.disp.MarkProxyUnhealthy(req.ID, 60*time.Second)
 	}
 	now := time.Now().Format("15:04:05")
 	_, _ = s.store.Update(func(c *model.AppConfig) error {
@@ -1675,6 +1766,77 @@ func (s *Server) handleTestProxy(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAuditProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ID) == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("缺少代理 ID"))
+		return
+	}
+	if err := s.Reconcile(); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	cfg := s.store.Snapshot()
+	var target *model.ResidentialProxy
+	for i := range cfg.Proxies {
+		if cfg.Proxies[i].ID == req.ID {
+			target = &cfg.Proxies[i]
+			break
+		}
+	}
+	if target == nil {
+		writeErr(w, http.StatusNotFound, errors.New("未找到该住宅代理"))
+		return
+	}
+	effMode := model.EffectiveTransitMode(*target)
+	hasTransit := effMode == model.TransitModeCustom || ((effMode == model.TransitModeClash || effMode == model.TransitModeAuto) && len(cfg.Clash.Nodes) > 0)
+
+	auditRes := singbox.AuditResidentialPurity(r.Context(), target.LocalPort, hasTransit)
+	if auditRes.Success {
+		s.monitor.ClearProxyRuntimeError(req.ID)
+		s.disp.ClearProxyUnhealthy(req.ID)
+	} else {
+		s.disp.MarkProxyUnhealthy(req.ID, 60*time.Second)
+	}
+	now := time.Now().Format("15:04:05")
+	_, _ = s.store.Update(func(c *model.AppConfig) error {
+		for i := range c.Proxies {
+			if c.Proxies[i].ID == req.ID {
+				c.Proxies[i].LastCheckedAt = now
+				c.Proxies[i].LastLatencyMs = auditRes.LatencyMs
+				if auditRes.Success {
+					c.Proxies[i].LastExitIP = auditRes.ExitIP
+					if auditRes.Country != "" {
+						c.Proxies[i].LastCountry = auditRes.Country
+					}
+					if auditRes.Colo != "" {
+						c.Proxies[i].LastColo = auditRes.Colo
+					}
+					c.Proxies[i].LastError = ""
+					c.Proxies[i].LastASN = auditRes.ASN
+					c.Proxies[i].LastISP = auditRes.ISP
+					c.Proxies[i].LastIPType = auditRes.IPType
+					c.Proxies[i].LastPurityGrade = auditRes.PurityGrade
+					c.Proxies[i].LastDNSCountry = auditRes.DNSCountry
+					c.Proxies[i].LastDNSConsistent = auditRes.DNSConsistent
+					c.Proxies[i].LastPuritySummary = auditRes.Summary
+					c.Proxies[i].LastAuditedAt = now
+				} else if auditRes.Error != "" {
+					c.Proxies[i].LastError = auditRes.Error
+				}
+			}
+		}
+		return nil
+	})
+	writeJSON(w, http.StatusOK, auditRes)
 }
 
 func (s *Server) handleProxiesTransit(w http.ResponseWriter, r *http.Request) {
@@ -1975,12 +2137,14 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		var req struct {
-			ID      string            `json:"id"`
-			Name    string            `json:"name"`
-			ProxyID string            `json:"proxy_id"`
-			Enabled *bool             `json:"enabled"`
-			Apps    []model.SeriesApp `json:"apps"`
-			Domains []string          `json:"domains"`
+			ID            string            `json:"id"`
+			Name          string            `json:"name"`
+			ProxyID       string            `json:"proxy_id"`
+			BackupProxyID string            `json:"backup_proxy_id"`
+			FailMode      string            `json:"fail_mode"`
+			Enabled       *bool             `json:"enabled"`
+			Apps          []model.SeriesApp `json:"apps"`
+			Domains       []string          `json:"domains"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
@@ -2015,6 +2179,11 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 		if req.Enabled != nil {
 			enabled = *req.Enabled
 		}
+		backupProxyID := strings.TrimSpace(req.BackupProxyID)
+		if backupProxyID == strings.TrimSpace(req.ProxyID) {
+			backupProxyID = ""
+		}
+		failMode := model.EffectiveSeriesFailMode(req.FailMode)
 
 		var savedID string
 		_, err := s.store.Update(func(cfg *model.AppConfig) error {
@@ -2023,6 +2192,8 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 					if cfg.Series[i].ID == req.ID {
 						cfg.Series[i].Name = name
 						cfg.Series[i].ProxyID = req.ProxyID
+						cfg.Series[i].BackupProxyID = backupProxyID
+						cfg.Series[i].FailMode = failMode
 						cfg.Series[i].Enabled = enabled
 						cfg.Series[i].Apps = apps
 						cfg.Series[i].Domains = domains
@@ -2033,12 +2204,14 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 			}
 			savedID = model.NewID("ser")
 			cfg.Series = append(cfg.Series, model.Series{
-				ID:      savedID,
-				Name:    name,
-				ProxyID: req.ProxyID,
-				Enabled: enabled,
-				Apps:    apps,
-				Domains: domains,
+				ID:            savedID,
+				Name:          name,
+				ProxyID:       req.ProxyID,
+				BackupProxyID: backupProxyID,
+				FailMode:      failMode,
+				Enabled:       enabled,
+				Apps:          apps,
+				Domains:       domains,
 			})
 			return nil
 		})
@@ -3110,172 +3283,24 @@ func isInfoPlaceholderNode(name string) bool {
 	return false
 }
 
-// ExtractCarriersFromClashYAML extracts standalone encrypted proxy URIs (VLESS Reality/TLS/WS/gRPC, Hysteria2, Trojan, Shadowsocks)
-// from Clash YAML and ranks direct overseas nodes ahead of port-restricted BGP/CDN relay nodes.
+// ExtractCarriersFromClashYAML extracts standalone encrypted proxy URIs (VLESS Reality/TLS/WS/gRPC, Hysteria2, TUIC, AnyTLS, Trojan, Shadowsocks)
+// from Clash YAML (both multi-line and inline flow-map syntax) and ranks direct overseas nodes ahead of port-restricted BGP/CDN relay nodes.
 func ExtractCarriersFromClashYAML(yamlText string) []singbox.TransitCandidate {
-	var out []singbox.TransitCandidate
-	lines := strings.Split(yamlText, "\n")
-	inProxies := false
-	var cur map[string]string
-
-	clean := func(v string) string {
-		return strings.Trim(strings.TrimSpace(v), `"'`)
+	nodes, _, _, err := model.ParseClashSubscriptionContent(yamlText, "carrier")
+	if err != nil || len(nodes) == 0 {
+		return nil
 	}
-
-	flush := func() {
-		if len(cur) == 0 {
-			return
-		}
-		typ := strings.ToLower(clean(cur["type"]))
-		name := clean(cur["name"])
-		server := clean(cur["server"])
-		port := clean(cur["port"])
-		if name == "" || server == "" || isInfoPlaceholderNode(name) {
-			return
-		}
-		if port == "" {
-			port = "443"
-		}
-		direct := isDirectOverseasCarrier(name, server)
-
-		switch typ {
-		case "hysteria2":
-			password := clean(cur["password"])
-			if password == "" {
-				return
-			}
-			sni := clean(cur["sni"])
-			if sni == "" {
-				sni = clean(cur["servername"])
-			}
-			ports := clean(cur["ports"])
-			if ports == "" {
-				ports = clean(cur["mport"])
-			}
-			q := url.Values{}
-			if sni != "" {
-				q.Set("sni", sni)
-			}
-			if ports != "" {
-				q.Set("mport", ports)
-			}
-			if clean(cur["skip-cert-verify"]) == "true" {
-				q.Set("insecure", "1")
-			}
-			u := fmt.Sprintf("hy2://%s@%s:%s?%s#%s", url.PathEscape(password), server, port, q.Encode(), url.PathEscape(name))
-			out = append(out, singbox.TransitCandidate{Name: name, URI: u, Direct: direct})
-
-		case "vless":
-			uuid := clean(cur["uuid"])
-			if uuid == "" {
-				return
-			}
-			sni := clean(cur["servername"])
-			if sni == "" {
-				sni = clean(cur["sni"])
-			}
-			netType := strings.ToLower(clean(cur["network"]))
-			if netType == "" {
-				netType = "tcp"
-			}
-			q := url.Values{}
-			q.Set("type", netType)
-			pbk := clean(cur["public-key"])
-			if pbk != "" {
-				q.Set("security", "reality")
-				q.Set("pbk", pbk)
-				if sid := clean(cur["short-id"]); sid != "" {
-					q.Set("sid", sid)
-				}
-			} else if clean(cur["tls"]) == "true" {
-				q.Set("security", "tls")
-			}
-			if sni != "" {
-				q.Set("sni", sni)
-			}
-			if fp := clean(cur["client-fingerprint"]); fp != "" {
-				q.Set("fp", fp)
-			}
-			if flow := clean(cur["flow"]); flow != "" {
-				q.Set("flow", flow)
-			}
-			switch netType {
-			case "ws":
-				if p := clean(cur["path"]); p != "" {
-					q.Set("path", p)
-				}
-				if h := clean(cur["Host"]); h != "" {
-					q.Set("host", h)
-				}
-			case "grpc":
-				if sn := clean(cur["grpc-service-name"]); sn != "" {
-					q.Set("serviceName", sn)
-				}
-			}
-			u := fmt.Sprintf("vless://%s@%s:%s?%s#%s", url.PathEscape(uuid), server, port, q.Encode(), url.PathEscape(name))
-			out = append(out, singbox.TransitCandidate{Name: name, URI: u, Direct: direct})
-
-		case "trojan":
-			password := clean(cur["password"])
-			if password == "" {
-				return
-			}
-			sni := clean(cur["sni"])
-			if sni == "" {
-				sni = clean(cur["servername"])
-			}
-			q := url.Values{}
-			if sni != "" {
-				q.Set("sni", sni)
-			}
-			if clean(cur["skip-cert-verify"]) == "true" {
-				q.Set("allowInsecure", "1")
-			}
-			u := fmt.Sprintf("trojan://%s@%s:%s?%s#%s", url.PathEscape(password), server, port, q.Encode(), url.PathEscape(name))
-			out = append(out, singbox.TransitCandidate{Name: name, URI: u, Direct: direct})
-
-		case "ss":
-			cipher := clean(cur["cipher"])
-			password := clean(cur["password"])
-			if cipher == "" || password == "" {
-				return
-			}
-			userinfo := base64.RawURLEncoding.EncodeToString([]byte(cipher + ":" + password))
-			u := fmt.Sprintf("ss://%s@%s:%s#%s", userinfo, server, port, url.PathEscape(name))
-			out = append(out, singbox.TransitCandidate{Name: name, URI: u, Direct: direct})
-		}
-	}
-
-	kvRe := regexp.MustCompile(`^\s*([a-zA-Z0-9_-]+)\s*:\s*(.+?)\s*$`)
-	for _, rawLine := range lines {
-		if strings.HasPrefix(rawLine, "proxies:") {
-			inProxies = true
+	out := make([]singbox.TransitCandidate, 0, len(nodes))
+	for _, n := range nodes {
+		if strings.TrimSpace(n.URI) == "" || isInfoPlaceholderNode(n.Name) {
 			continue
 		}
-		if inProxies && len(rawLine) > 0 && rawLine[0] != ' ' && rawLine[0] != '-' && rawLine[0] != '#' {
-			flush()
-			break
-		}
-		if !inProxies {
-			continue
-		}
-		trimmed := strings.TrimSpace(rawLine)
-		if strings.HasPrefix(trimmed, "- ") {
-			flush()
-			cur = map[string]string{}
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-			if m := kvRe.FindStringSubmatch(rest); len(m) == 3 {
-				cur[m[1]] = m[2]
-			}
-			continue
-		}
-		if cur != nil {
-			if m := kvRe.FindStringSubmatch(trimmed); len(m) == 3 {
-				cur[m[1]] = m[2]
-			}
-		}
+		out = append(out, singbox.TransitCandidate{
+			Name:   n.Name,
+			URI:    n.URI,
+			Direct: isDirectOverseasCarrier(n.Name, n.Server),
+		})
 	}
-	flush()
 
 	// Rank direct overseas nodes ahead of domestic BGP / CDN relay nodes that commonly block non-standard ports.
 	sort.SliceStable(out, func(i, j int) bool {

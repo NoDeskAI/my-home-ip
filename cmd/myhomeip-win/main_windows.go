@@ -25,7 +25,7 @@ import (
 	"my-home-ip/internal/procmap"
 )
 
-var appVersion = "2.3.10"
+var appVersion = "2.3.11"
 
 const (
 	wmDestroy        = 0x0002
@@ -83,16 +83,26 @@ const (
 	nifTip     = 0x00000004
 
 	mfString    = 0x00000000
+	mfGrayed    = 0x00000003
 	mfChecked   = 0x00000008
+	mfPopup     = 0x00000010
 	mfSeparator = 0x00000800
 
 	tpmRightButton = 0x0002
 	tpmBottomAlign = 0x0020
 
-	cmdOpenPanel  = 1001
-	cmdTogglePriv = 1002
-	cmdAutoStart  = 1003
-	cmdQuitApp    = 1004
+	cmdOpenPanel      = 1001
+	cmdTogglePriv     = 1002
+	cmdAutoStart      = 1003
+	cmdQuitApp        = 1004
+	cmdToggleSysProxy = 1005
+	cmdToggleTUN      = 1006
+	cmdToggleClash    = 1007
+	cmdModeRule       = 1008
+	cmdModeGlobal     = 1009
+	cmdModeDirect     = 1010
+	cmdToggleRes      = 1011
+	cmdCopyProxyCmd   = 1012
 
 	seeMaskNoCloseProcess = 0x00000040
 	winErrorAccessDenied  = 5
@@ -153,6 +163,13 @@ var (
 	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
 	procAppendMenuW         = user32.NewProc("AppendMenuW")
 	procDestroyMenu         = user32.NewProc("DestroyMenu")
+	procOpenClipboard       = user32.NewProc("OpenClipboard")
+	procEmptyClipboard      = user32.NewProc("EmptyClipboard")
+	procSetClipboardData    = user32.NewProc("SetClipboardData")
+	procCloseClipboard      = user32.NewProc("CloseClipboard")
+	procGlobalAlloc         = kernel32.NewProc("GlobalAlloc")
+	procGlobalLock          = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock        = kernel32.NewProc("GlobalUnlock")
 	procGetCursorPos        = user32.NewProc("GetCursorPos")
 	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
 	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
@@ -1407,43 +1424,223 @@ func (st *trayAppState) removeTrayIcon() {
 	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 }
 
+type trayLiveState struct {
+	OK                 bool   `json:"ok"`
+	Privileged         bool   `json:"privileged"`
+	DispatcherPort     int    `json:"dispatcher_port"`
+	ResEnabled         bool   `json:"res_enabled"`
+	EnabledSeriesCount int    `json:"enabled_series_count"`
+	TunEnabled         bool   `json:"tun_enabled"`
+	TunActive          bool   `json:"tun_active"`
+	ClashEnabled       bool   `json:"clash_enabled"`
+	ClashMode          string `json:"clash_mode"`
+	ClashActiveNode    string `json:"clash_active_node"`
+	SetSystemProxy     bool   `json:"set_system_proxy"`
+}
+
+func (st *trayAppState) fetchTrayStateFast() (trayLiveState, bool) {
+	tok, addr := readTokenAndAddr(st.configDir)
+	if tok == "" || addr == "" {
+		return trayLiveState{DispatcherPort: 21900, ClashMode: "rule", SetSystemProxy: true}, false
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/api/tray-state", nil)
+	if err != nil {
+		return trayLiveState{DispatcherPort: 21900, ClashMode: "rule", SetSystemProxy: true}, false
+	}
+	req.Header.Set("X-MyHomeIP-Token", tok)
+	cl := &http.Client{Timeout: 350 * time.Millisecond}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return trayLiveState{DispatcherPort: 21900, ClashMode: "rule", SetSystemProxy: true}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return trayLiveState{DispatcherPort: 21900, ClashMode: "rule", SetSystemProxy: true}, false
+	}
+	var out trayLiveState
+	if json.NewDecoder(resp.Body).Decode(&out) != nil || !out.OK {
+		return trayLiveState{DispatcherPort: 21900, ClashMode: "rule", SetSystemProxy: true}, false
+	}
+	if out.DispatcherPort <= 0 {
+		out.DispatcherPort = 21900
+	}
+	if out.ClashMode == "" {
+		out.ClashMode = "rule"
+	}
+	st.daemonPrivileged.Store(out.Privileged)
+	return out, true
+}
+
+func (st *trayAppState) postDaemonActionAsync(apiPath string, payload map[string]any) {
+	go func() {
+		tok, addr := readTokenAndAddr(st.configDir)
+		if tok == "" || addr == "" {
+			return
+		}
+		body, _ := json.Marshal(payload)
+		req, err := http.NewRequest(http.MethodPost, "http://"+addr+apiPath, bytes.NewReader(body))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-MyHomeIP-Token", tok)
+			cl := &http.Client{Timeout: 4 * time.Second}
+			if resp, dErr := cl.Do(req); dErr == nil {
+				_ = resp.Body.Close()
+			}
+		}
+		if st.hwnd != 0 && st.webviewReady && st.chromium != nil {
+			st.chromium.Eval("window.dispatchEvent(new Event('focus'));")
+		}
+	}()
+}
+
+func copyWinClipboardText(hwnd uintptr, text string) {
+	u16, err := syscall.UTF16FromString(text)
+	if err != nil || len(u16) == 0 {
+		return
+	}
+	r, _, _ := procOpenClipboard.Call(hwnd)
+	if r == 0 {
+		return
+	}
+	defer procCloseClipboard.Call()
+	procEmptyClipboard.Call()
+
+	const gmemMoveable = 0x0002
+	const cfUnicodeText = 13
+	byteLen := uintptr(len(u16) * 2)
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable, byteLen)
+	if hMem == 0 {
+		return
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		return
+	}
+	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(u16))
+	copy(dst, u16)
+	procGlobalUnlock.Call(hMem)
+	procSetClipboardData.Call(cfUnicodeText, hMem)
+}
+
 func (st *trayAppState) showContextMenu() {
 	owner := st.notifyOwnerHwnd()
 	if owner == 0 {
 		return
 	}
+	live, hasLive := st.fetchTrayStateFast()
+
 	hMenu, _, _ := procCreatePopupMenu.Call()
 	if hMenu == 0 {
 		return
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	appendItem := func(flags uint32, id uintptr, label string) {
+	appendTo := func(menu uintptr, flags uint32, id uintptr, label string) {
 		var ptr uintptr
 		if label != "" {
 			u16, _ := syscall.UTF16PtrFromString(label)
 			ptr = uintptr(unsafe.Pointer(u16))
 		}
-		procAppendMenuW.Call(hMenu, uintptr(flags), id, ptr)
+		procAppendMenuW.Call(menu, uintptr(flags), id, ptr)
 	}
 
-	appendItem(mfString, cmdOpenPanel, "打开 MyHomeIP 控制面板")
-	appendItem(mfSeparator, 0, "")
+	appendTo(hMenu, mfString, cmdOpenPanel, "打开 MyHomeIP 控制面板")
+	if hasLive {
+		modeZh := "规则"
+		if live.ClashMode == "global" {
+			modeZh = "全局"
+		} else if live.ClashMode == "direct" {
+			modeZh = "直连"
+		}
+		clashLine := "常规代理: 已关闭"
+		if live.ClashEnabled {
+			if live.ClashActiveNode != "" {
+				clashLine = fmt.Sprintf("常规代理: %s / %s", modeZh, live.ClashActiveNode)
+			} else {
+				clashLine = fmt.Sprintf("常规代理: %s", modeZh)
+			}
+		}
+		resLine := "家宽模板: 已关闭"
+		if live.ResEnabled {
+			resLine = fmt.Sprintf("家宽模板: 已开启 (%d 个生效)", live.EnabledSeriesCount)
+		}
+		appendTo(hMenu, mfString|mfGrayed, 0, clashLine)
+		appendTo(hMenu, mfString|mfGrayed, 0, resLine)
+	}
+	appendTo(hMenu, mfSeparator, 0, "")
+
+	baseFlag := uint32(mfString)
+	if !hasLive {
+		baseFlag |= mfGrayed
+	}
+
+	sysFlags := baseFlag
+	if live.SetSystemProxy {
+		sysFlags |= mfChecked
+	}
+	appendTo(hMenu, sysFlags, cmdToggleSysProxy, "系统代理接管")
+
+	tunFlags := baseFlag
+	tunLabel := "TUN 虚拟网卡"
+	if !st.daemonPrivileged.Load() {
+		tunLabel = "TUN 虚拟网卡 (需管理员权限)"
+	} else if live.TunActive || live.TunEnabled {
+		tunFlags |= mfChecked
+	}
+	appendTo(hMenu, tunFlags, cmdToggleTUN, tunLabel)
+
+	appendTo(hMenu, mfSeparator, 0, "")
+
+	clashFlags := baseFlag
+	if live.ClashEnabled {
+		clashFlags |= mfChecked
+	}
+	appendTo(hMenu, clashFlags, cmdToggleClash, "常规代理总开关")
+
+	hModeSub, _, _ := procCreatePopupMenu.Call()
+	if hModeSub != 0 {
+		for _, item := range []struct {
+			key   string
+			id    uintptr
+			label string
+		}{
+			{"rule", cmdModeRule, "规则模式"},
+			{"global", cmdModeGlobal, "全局模式"},
+			{"direct", cmdModeDirect, "直连模式"},
+		} {
+			f := baseFlag
+			if live.ClashMode == item.key {
+				f |= mfChecked
+			}
+			appendTo(hModeSub, f, item.id, item.label)
+		}
+		appendTo(hMenu, mfString|mfPopup, hModeSub, "常规分流模式")
+	}
+
+	resFlags := baseFlag
+	if live.ResEnabled {
+		resFlags |= mfChecked
+	}
+	appendTo(hMenu, resFlags, cmdToggleRes, "家宽模板锁定")
+
+	appendTo(hMenu, mfSeparator, 0, "")
+
+	appendTo(hMenu, mfString, cmdCopyProxyCmd, "复制终端代理命令 (PowerShell)")
 
 	privFlags := uint32(mfString)
 	if st.daemonPrivileged.Load() {
 		privFlags |= mfChecked
 	}
-	appendItem(privFlags, cmdTogglePriv, "管理员权限 (TUN 模式)")
+	appendTo(hMenu, privFlags, cmdTogglePriv, "管理员权限")
 
 	autoFlags := uint32(mfString)
 	if isAutoStartEnabled() {
 		autoFlags |= mfChecked
 	}
-	appendItem(autoFlags, cmdAutoStart, "开机自动启动")
+	appendTo(hMenu, autoFlags, cmdAutoStart, "开机自动启动")
 
-	appendItem(mfSeparator, 0, "")
-	appendItem(mfString, cmdQuitApp, "退出 MyHomeIP")
+	appendTo(hMenu, mfSeparator, 0, "")
+	appendTo(hMenu, mfString, cmdQuitApp, "退出 MyHomeIP")
 
 	var pt winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -1668,28 +1865,41 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			app.showNativeWindowOnUIThread()
 		case cmdTogglePriv:
 			app.toggleDaemonPrivilege()
+		case cmdToggleSysProxy:
+			if live, ok := app.fetchTrayStateFast(); ok {
+				app.postDaemonActionAsync("/api/settings", map[string]any{"set_system_proxy": !live.SetSystemProxy})
+			}
+		case cmdToggleTUN:
+			if !app.daemonPrivileged.Load() {
+				app.setDaemonPrivilege(true, true)
+			} else if live, ok := app.fetchTrayStateFast(); ok {
+				app.postDaemonActionAsync("/api/toggle", map[string]any{"tun_enabled": !live.TunEnabled})
+			}
+		case cmdToggleClash:
+			if live, ok := app.fetchTrayStateFast(); ok {
+				app.postDaemonActionAsync("/api/clash/toggle", map[string]any{"enabled": !live.ClashEnabled})
+			}
+		case cmdModeRule:
+			app.postDaemonActionAsync("/api/clash/toggle", map[string]any{"mode": "rule"})
+		case cmdModeGlobal:
+			app.postDaemonActionAsync("/api/clash/toggle", map[string]any{"mode": "global"})
+		case cmdModeDirect:
+			app.postDaemonActionAsync("/api/clash/toggle", map[string]any{"mode": "direct"})
+		case cmdToggleRes:
+			if live, ok := app.fetchTrayStateFast(); ok {
+				app.postDaemonActionAsync("/api/toggle", map[string]any{"enabled": !live.ResEnabled})
+			}
+		case cmdCopyProxyCmd:
+			port := 21900
+			if live, ok := app.fetchTrayStateFast(); ok && live.DispatcherPort > 0 {
+				port = live.DispatcherPort
+			}
+			psCmd := fmt.Sprintf(`$env:HTTPS_PROXY="http://127.0.0.1:%d"; $env:HTTP_PROXY="http://127.0.0.1:%d"; $env:ALL_PROXY="socks5://127.0.0.1:%d"`, port, port, port)
+			copyWinClipboardText(app.notifyOwnerHwnd(), psCmd)
 		case cmdAutoStart:
 			nextAuto := !isAutoStartEnabled()
 			setAutoStartEnabled(nextAuto, app.exePath)
-			go func(val bool) {
-				tok, addr := readTokenAndAddr(app.configDir)
-				if tok == "" {
-					return
-				}
-				body, _ := json.Marshal(map[string]any{"auto_start": val})
-				req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/settings", bytes.NewReader(body))
-				if err == nil {
-					req.Header.Set("Content-Type", "application/json")
-					req.Header.Set("X-MyHomeIP-Token", tok)
-					cl := &http.Client{Timeout: 2 * time.Second}
-					if resp, dErr := cl.Do(req); dErr == nil {
-						_ = resp.Body.Close()
-					}
-				}
-				if app.hwnd != 0 && app.webviewReady && app.chromium != nil {
-					app.chromium.Eval("window.dispatchEvent(new Event('focus'));")
-				}
-			}(nextAuto)
+			app.postDaemonActionAsync("/api/settings", map[string]any{"auto_start": nextAuto})
 		case cmdQuitApp:
 			app.quitAll()
 		}

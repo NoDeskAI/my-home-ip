@@ -30,7 +30,18 @@ const (
 	DirectDNSModeAuto   = "auto"   // Default: encrypted DoH (223.5.5.5:443) with automatic fallback to physical NIC DHCP/system DNS
 	DirectDNSModeDoH    = "doh"    // Force encrypted DoH (https://223.5.5.5/dns-query)
 	DirectDNSModeSystem = "system" // Force physical NIC DHCP/system DNS (udp://<nic_dns>:53, fallback 223.5.5.5:53)
+
+	SeriesFailModeStrict        = "strict"         // Default: block traffic if primary & backup residential nodes both fail (never leak IP)
+	SeriesFailModeFallbackProxy = "fallback_proxy" // Optional: fall back to general Clash proxy if primary & backup residential nodes both fail
 )
+
+// EffectiveSeriesFailMode returns the normalized failure policy for a residential template ("strict" by default).
+func EffectiveSeriesFailMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), SeriesFailModeFallbackProxy) {
+		return SeriesFailModeFallbackProxy
+	}
+	return SeriesFailModeStrict
+}
 
 // ResidentialProxy represents a user-configured residential proxy endpoint.
 type ResidentialProxy struct {
@@ -54,6 +65,14 @@ type ResidentialProxy struct {
 	LastLatencyMs        int64  `json:"last_latency_ms,omitempty"`
 	LastError            string `json:"last_error,omitempty"`
 	LastCheckedAt        string `json:"last_checked_at,omitempty"`
+	LastASN              string `json:"last_asn,omitempty"`
+	LastISP              string `json:"last_isp,omitempty"`
+	LastIPType           string `json:"last_ip_type,omitempty"`      // "isp", "cellular", "business", "hosting", "unknown"
+	LastPurityGrade      string `json:"last_purity_grade,omitempty"` // "clean", "normal", "risk"
+	LastDNSCountry       string `json:"last_dns_country,omitempty"`
+	LastDNSConsistent    *bool  `json:"last_dns_consistent,omitempty"`
+	LastPuritySummary    string `json:"last_purity_summary,omitempty"`
+	LastAuditedAt        string `json:"last_audited_at,omitempty"`
 }
 
 // EffectiveTransitMode resolves the active transit mode for a residential proxy.
@@ -94,11 +113,13 @@ func NormalizeProxyTransit(p *ResidentialProxy) {
 
 // AppRule pins a macOS .app bundle (and all helper/child executables inside it) to a ResidentialProxy.
 type AppRule struct {
-	ID       string `json:"id"`
-	AppName  string `json:"app_name"`
-	AppPath  string `json:"app_path"` // e.g. "/Applications/Antigravity.app"
-	ProxyID  string `json:"proxy_id"`
-	Enabled  bool   `json:"enabled"`
+	ID            string `json:"id"`
+	AppName       string `json:"app_name"`
+	AppPath       string `json:"app_path"` // e.g. "/Applications/Antigravity.app"
+	ProxyID       string `json:"proxy_id"`
+	BackupProxyID string `json:"backup_proxy_id,omitempty"`
+	FailMode      string `json:"fail_mode,omitempty"`
+	Enabled       bool   `json:"enabled"`
 }
 
 // SeriesApp represents an application bundled inside a Series.
@@ -107,24 +128,28 @@ type SeriesApp struct {
 	AppPath string `json:"app_path"`
 }
 
-// Series groups a set of domain rules and/or applications onto a single ResidentialProxy.
+// Series groups a set of domain rules and/or applications onto a primary (and optional backup) ResidentialProxy.
 type Series struct {
-	ID      string      `json:"id"`
-	Name    string      `json:"name"`
-	ProxyID string      `json:"proxy_id"`
-	Enabled bool        `json:"enabled"`
-	Apps    []SeriesApp `json:"apps"`
-	Domains []string    `json:"domains"`
+	ID            string      `json:"id"`
+	Name          string      `json:"name"`
+	ProxyID       string      `json:"proxy_id"`
+	BackupProxyID string      `json:"backup_proxy_id,omitempty"`
+	FailMode      string      `json:"fail_mode,omitempty"` // "strict" (default) or "fallback_proxy"
+	Enabled       bool        `json:"enabled"`
+	Apps          []SeriesApp `json:"apps"`
+	Domains       []string    `json:"domains"`
 }
 
 // DomainRuleGroup is the compiled domain matcher for an enabled Series.
 type DomainRuleGroup struct {
-	SeriesID   string
-	SeriesName string
-	ProxyID    string
-	Full       []string
-	Suffix     []string
-	Keyword    []string
+	SeriesID      string
+	SeriesName    string
+	ProxyID       string
+	BackupProxyID string
+	FailMode      string
+	Full          []string
+	Suffix        []string
+	Keyword       []string
 }
 
 const DefaultUpdateRepo = "NoDeskAI/my-home-ip"
@@ -1070,7 +1095,7 @@ func BuildTransitOutbound(uriStr, tag, physNIC string) (map[string]any, error) {
 		base["server"] = u.Hostname()
 		base["server_port"] = port
 		base["uuid"] = u.User.Username()
-		if flow := q.Get("flow"); flow != "" {
+		if flow := NormalizeVLESSFlow(q.Get("flow")); flow != "" {
 			base["flow"] = flow
 		}
 		sec := strings.ToLower(q.Get("security"))
@@ -1082,15 +1107,25 @@ func BuildTransitOutbound(uriStr, tag, physNIC string) (map[string]any, error) {
 			tlsObj := map[string]any{
 				"enabled":     true,
 				"server_name": sni,
+				"insecure":    q.Get("allowInsecure") == "1" || q.Get("insecure") == "1",
 			}
-			if fp := q.Get("fp"); fp != "" {
+			if alpn := parseYAMLStringList(q.Get("alpn")); len(alpn) > 0 {
+				tlsObj["alpn"] = alpn
+			}
+			fp := NormalizeUTLSFingerprint(q.Get("fp"))
+			if sec == "reality" && fp == "" {
+				fp = "chrome"
+			}
+			if fp != "" {
 				tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 			}
 			if sec == "reality" {
-				tlsObj["reality"] = map[string]any{
-					"enabled":    true,
-					"public_key": q.Get("pbk"),
-					"short_id":   q.Get("sid"),
+				if pbk := strings.TrimSpace(q.Get("pbk")); pbk != "" && !strings.EqualFold(pbk, "null") {
+					tlsObj["reality"] = map[string]any{
+						"enabled":    true,
+						"public_key": pbk,
+						"short_id":   NormalizeRealityShortID(q.Get("sid")),
+					}
 				}
 			}
 			base["tls"] = tlsObj
@@ -1142,12 +1177,96 @@ func BuildTransitOutbound(uriStr, tag, physNIC string) (map[string]any, error) {
 		base["tls"] = map[string]any{
 			"enabled":     true,
 			"server_name": sni,
-			"insecure":    q.Get("insecure") == "1",
+			"insecure":    q.Get("insecure") == "1" || q.Get("allowInsecure") == "1",
 		}
+		return base, nil
+
+	case "tuic":
+		port, _ := strconv.Atoi(u.Port())
+		if port == 0 {
+			port = 443
+		}
+		if u.Hostname() == "" || u.User == nil || u.User.Username() == "" {
+			return nil, errors.New("tuic 链接缺少 UUID 或主机")
+		}
+		pw, _ := u.User.Password()
+		q := u.Query()
+		if pw == "" {
+			pw = q.Get("password")
+		}
+		sni := q.Get("sni")
+		if sni == "" {
+			sni = u.Hostname()
+		}
+		tlsObj := map[string]any{
+			"enabled":     true,
+			"server_name": sni,
+			"insecure":    q.Get("allow_insecure") == "1" || q.Get("allowInsecure") == "1" || q.Get("insecure") == "1",
+		}
+		if alpn := parseYAMLStringList(q.Get("alpn")); len(alpn) > 0 {
+			tlsObj["alpn"] = alpn
+		}
+		base["type"] = "tuic"
+		base["server"] = u.Hostname()
+		base["server_port"] = port
+		base["uuid"] = u.User.Username()
+		base["password"] = pw
+		base["tls"] = tlsObj
+		cc := strings.ToLower(strings.TrimSpace(q.Get("congestion_control")))
+		switch cc {
+		case "cubic", "new_reno", "bbr":
+			base["congestion_control"] = cc
+		default:
+			if cc != "" {
+				base["congestion_control"] = "bbr"
+			}
+		}
+		urm := strings.ToLower(strings.TrimSpace(q.Get("udp_relay_mode")))
+		if urm == "native" || urm == "quic" {
+			base["udp_relay_mode"] = urm
+		}
+		return base, nil
+
+	case "anytls":
+		port, _ := strconv.Atoi(u.Port())
+		if port == 0 {
+			port = 443
+		}
+		if u.Hostname() == "" || u.User == nil || u.User.Username() == "" {
+			return nil, errors.New("anytls 链接缺少认证密码或主机")
+		}
+		pw := u.User.Username()
+		if p2, ok := u.User.Password(); ok && p2 != "" {
+			pw = pw + ":" + p2
+		}
+		q := u.Query()
+		sni := q.Get("sni")
+		if sni == "" {
+			sni = q.Get("peer")
+		}
+		if sni == "" {
+			sni = u.Hostname()
+		}
+		tlsObj := map[string]any{
+			"enabled":     true,
+			"server_name": sni,
+			"insecure":    q.Get("insecure") == "1" || q.Get("allowInsecure") == "1",
+		}
+		if alpn := parseYAMLStringList(q.Get("alpn")); len(alpn) > 0 {
+			tlsObj["alpn"] = alpn
+		}
+		if fp := NormalizeUTLSFingerprint(q.Get("fp")); fp != "" {
+			tlsObj["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+		}
+		base["type"] = "anytls"
+		base["server"] = u.Hostname()
+		base["server_port"] = port
+		base["password"] = pw
+		base["tls"] = tlsObj
 		return base, nil
 	}
 
-	return nil, fmt.Errorf("不支持的前置节点协议: %s（支持 ss/trojan/vless/hy2/socks5/http）", scheme)
+	return nil, fmt.Errorf("不支持的前置节点协议: %s（支持 ss/trojan/vless/hy2/tuic/anytls/socks5/http）", scheme)
 }
 
 func parseSSOutbound(raw string, base map[string]any) (map[string]any, error) {
@@ -1342,12 +1461,18 @@ func EffectiveAppRules(cfg AppConfig) []AppRule {
 			if name == "" {
 				name = CrossPlatformAppName(clean)
 			}
+			backupID := strings.TrimSpace(s.BackupProxyID)
+			if backupID == s.ProxyID {
+				backupID = ""
+			}
 			out = append(out, AppRule{
-				ID:      s.ID,
-				AppName: s.Name,
-				AppPath: clean,
-				ProxyID: s.ProxyID,
-				Enabled: true,
+				ID:            s.ID,
+				AppName:       s.Name,
+				AppPath:       clean,
+				ProxyID:       s.ProxyID,
+				BackupProxyID: backupID,
+				FailMode:      EffectiveSeriesFailMode(s.FailMode),
+				Enabled:       true,
 			})
 		}
 	}
@@ -1375,10 +1500,16 @@ func EffectiveDomainRules(cfg AppConfig) []DomainRuleGroup {
 		if !s.Enabled || s.ProxyID == "" {
 			continue
 		}
+		backupID := strings.TrimSpace(s.BackupProxyID)
+		if backupID == s.ProxyID {
+			backupID = ""
+		}
 		grp := DomainRuleGroup{
-			SeriesID:   s.ID,
-			SeriesName: s.Name,
-			ProxyID:    s.ProxyID,
+			SeriesID:      s.ID,
+			SeriesName:    s.Name,
+			ProxyID:       s.ProxyID,
+			BackupProxyID: backupID,
+			FailMode:      EffectiveSeriesFailMode(s.FailMode),
 		}
 		for _, raw := range s.Domains {
 			norm := NormalizeDomainRule(raw)

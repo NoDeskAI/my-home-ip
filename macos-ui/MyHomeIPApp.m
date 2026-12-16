@@ -276,19 +276,18 @@
     return [[NSFileManager defaultManager] fileExistsAtPath:plist];
 }
 
-- (void)toggleAutoStart {
-    BOOL next = ![self isAutoStartEnabled];
+- (void)postDaemonJSON:(NSString *)apiPath bodyObj:(NSDictionary *)bodyObj {
     NSString *tok = [self readAPIToken];
     if (tok.length == 0) return;
-    NSURL *url = [NSURL URLWithString:@"http://127.0.0.1:21899/api/settings"];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+    NSString *urlStr = [@"http://127.0.0.1:21899" stringByAppendingString:apiPath];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:2.0];
+                                                   timeoutInterval:4.0];
     req.HTTPMethod = @"POST";
     [req setValue:tok forHTTPHeaderField:@"X-MyHomeIP-Token"];
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    NSString *body = [NSString stringWithFormat:@"{\"auto_start\":%@}", next ? @"true" : @"false"];
-    req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:bodyObj options:0 error:nil];
+    req.HTTPBody = jsonData;
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.webView evaluateJavaScript:@"window.dispatchEvent(new Event('focus'));" completionHandler:nil];
@@ -296,17 +295,181 @@
     }] resume];
 }
 
+- (NSDictionary *)fetchTrayStateSync {
+    NSString *tok = [self readAPIToken];
+    if (tok.length == 0) return nil;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://127.0.0.1:21899/api/tray-state"]
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:0.35];
+    [req setValue:tok forHTTPHeaderField:@"X-MyHomeIP-Token"];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSDictionary *result = nil;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (!err && data && [(NSHTTPURLResponse *)resp statusCode] == 200) {
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([obj isKindOfClass:[NSDictionary class]]) {
+                result = (NSDictionary *)obj;
+            }
+        }
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)));
+    return result;
+}
+
+- (void)toggleAutoStart {
+    BOOL next = ![self isAutoStartEnabled];
+    [self postDaemonJSON:@"/api/settings" bodyObj:@{@"auto_start": @(next)}];
+}
+
+- (void)trayToggleSystemProxy:(NSMenuItem *)sender {
+    BOOL next = (sender.state != NSControlStateValueOn);
+    [self postDaemonJSON:@"/api/settings" bodyObj:@{@"set_system_proxy": @(next)}];
+}
+
+- (void)trayToggleTUN:(NSMenuItem *)sender {
+    BOOL isPriv = [sender.representedObject[@"privileged"] boolValue];
+    BOOL curTun = [sender.representedObject[@"tun_enabled"] boolValue];
+    if (!isPriv) {
+        [self showWindow];
+        [self performPrivilegeChange:YES];
+        return;
+    }
+    [self postDaemonJSON:@"/api/toggle" bodyObj:@{@"tun_enabled": @(!curTun)}];
+}
+
+- (void)trayToggleClashEnabled:(NSMenuItem *)sender {
+    BOOL next = (sender.state != NSControlStateValueOn);
+    [self postDaemonJSON:@"/api/clash/toggle" bodyObj:@{@"enabled": @(next)}];
+}
+
+- (void)traySelectClashMode:(NSMenuItem *)sender {
+    NSString *mode = [sender.representedObject isKindOfClass:[NSString class]] ? sender.representedObject : @"rule";
+    [self postDaemonJSON:@"/api/clash/toggle" bodyObj:@{@"mode": mode}];
+}
+
+- (void)trayToggleResidential:(NSMenuItem *)sender {
+    BOOL next = (sender.state != NSControlStateValueOn);
+    [self postDaemonJSON:@"/api/toggle" bodyObj:@{@"enabled": @(next)}];
+}
+
+- (void)trayCopyShellProxyCmd:(NSMenuItem *)sender {
+    NSInteger port = [sender.representedObject respondsToSelector:@selector(integerValue)] ? [sender.representedObject integerValue] : 21900;
+    if (port <= 0) port = 21900;
+    NSString *cmd = [NSString stringWithFormat:@"export https_proxy=http://127.0.0.1:%ld http_proxy=http://127.0.0.1:%ld all_proxy=socks5://127.0.0.1:%ld", (long)port, (long)port, (long)port];
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:cmd forType:NSPasteboardTypeString];
+}
+
 - (void)handleStatusBarClick:(id)sender {
     NSEvent *ev = [NSApp currentEvent];
-    if (ev.type == NSEventTypeRightMouseUp) {
+    BOOL isContextClick = (ev.type == NSEventTypeRightMouseUp) ||
+                          ((ev.modifierFlags & NSEventModifierFlagControl) != 0);
+    if (isContextClick) {
+        NSDictionary *st = [self fetchTrayStateSync];
+        BOOL hasState = (st != nil);
+        BOOL priv = [st[@"privileged"] boolValue];
+        BOOL sysProxy = hasState ? [st[@"set_system_proxy"] boolValue] : YES;
+        BOOL tunEnabled = [st[@"tun_enabled"] boolValue];
+        BOOL tunActive = [st[@"tun_active"] boolValue];
+        BOOL clashEnabled = [st[@"clash_enabled"] boolValue];
+        NSString *clashMode = [st[@"clash_mode"] isKindOfClass:[NSString class]] ? st[@"clash_mode"] : @"rule";
+        NSString *activeNode = [st[@"clash_active_node"] isKindOfClass:[NSString class]] ? st[@"clash_active_node"] : @"";
+        BOOL resEnabled = [st[@"res_enabled"] boolValue];
+        NSInteger seriesCount = [st[@"enabled_series_count"] respondsToSelector:@selector(integerValue)] ? [st[@"enabled_series_count"] integerValue] : 0;
+        NSInteger dispPort = [st[@"dispatcher_port"] respondsToSelector:@selector(integerValue)] ? [st[@"dispatcher_port"] integerValue] : 21900;
+
         NSMenu *menu = [[NSMenu alloc] init];
-        [menu addItemWithTitle:@"打开控制面板" action:@selector(showWindow) keyEquivalent:@""];
+        menu.autoenablesItems = NO;
+
+        NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"打开控制面板" action:@selector(showWindow) keyEquivalent:@""];
+        openItem.target = self;
+        [menu addItem:openItem];
+
+        if (hasState) {
+            NSString *modeZh = [clashMode isEqualToString:@"global"] ? @"全局" : ([clashMode isEqualToString:@"direct"] ? @"直连" : @"规则");
+            NSString *clashSummary = clashEnabled
+                ? (activeNode.length > 0 ? [NSString stringWithFormat:@"常规代理: %@ / %@", modeZh, activeNode] : [NSString stringWithFormat:@"常规代理: %@", modeZh])
+                : @"常规代理: 已关闭";
+            NSMenuItem *sum1 = [[NSMenuItem alloc] initWithTitle:clashSummary action:nil keyEquivalent:@""];
+            sum1.enabled = NO;
+            [menu addItem:sum1];
+
+            NSString *resSummary = resEnabled
+                ? [NSString stringWithFormat:@"家宽模板: 已开启 (%ld 个生效)", (long)seriesCount]
+                : @"家宽模板: 已关闭";
+            NSMenuItem *sum2 = [[NSMenuItem alloc] initWithTitle:resSummary action:nil keyEquivalent:@""];
+            sum2.enabled = NO;
+            [menu addItem:sum2];
+        }
+
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *sysItem = [[NSMenuItem alloc] initWithTitle:@"系统代理接管" action:@selector(trayToggleSystemProxy:) keyEquivalent:@""];
+        sysItem.target = self;
+        sysItem.enabled = hasState;
+        sysItem.state = sysProxy ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:sysItem];
+
+        NSString *tunTitle = priv ? @"TUN 虚拟网卡" : @"TUN 虚拟网卡 (需授权)";
+        NSMenuItem *tunItem = [[NSMenuItem alloc] initWithTitle:tunTitle action:@selector(trayToggleTUN:) keyEquivalent:@""];
+        tunItem.target = self;
+        tunItem.enabled = hasState;
+        tunItem.representedObject = @{@"privileged": @(priv), @"tun_enabled": @(tunEnabled)};
+        tunItem.state = (priv && (tunActive || tunEnabled)) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:tunItem];
+
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *clashItem = [[NSMenuItem alloc] initWithTitle:@"常规代理总开关" action:@selector(trayToggleClashEnabled:) keyEquivalent:@""];
+        clashItem.target = self;
+        clashItem.enabled = hasState;
+        clashItem.state = clashEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:clashItem];
+
+        NSMenuItem *modeRoot = [[NSMenuItem alloc] initWithTitle:@"常规分流模式" action:nil keyEquivalent:@""];
+        NSMenu *modeSub = [[NSMenu alloc] init];
+        modeSub.autoenablesItems = NO;
+        NSArray<NSArray<NSString *> *> *modes = @[
+            @[@"rule", @"规则模式"],
+            @[@"global", @"全局模式"],
+            @[@"direct", @"直连模式"]
+        ];
+        for (NSArray<NSString *> *pair in modes) {
+            NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:pair[1] action:@selector(traySelectClashMode:) keyEquivalent:@""];
+            mi.target = self;
+            mi.enabled = hasState;
+            mi.representedObject = pair[0];
+            mi.state = [clashMode isEqualToString:pair[0]] ? NSControlStateValueOn : NSControlStateValueOff;
+            [modeSub addItem:mi];
+        }
+        modeRoot.submenu = modeSub;
+        [menu addItem:modeRoot];
+
+        NSMenuItem *resItem = [[NSMenuItem alloc] initWithTitle:@"家宽模板锁定" action:@selector(trayToggleResidential:) keyEquivalent:@""];
+        resItem.target = self;
+        resItem.enabled = hasState;
+        resItem.state = resEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:resItem];
+
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *copyItem = [[NSMenuItem alloc] initWithTitle:@"复制终端代理命令" action:@selector(trayCopyShellProxyCmd:) keyEquivalent:@""];
+        copyItem.target = self;
+        copyItem.representedObject = @(dispPort);
+        [menu addItem:copyItem];
+
         NSMenuItem *autoItem = [[NSMenuItem alloc] initWithTitle:@"开机自动启动" action:@selector(toggleAutoStart) keyEquivalent:@""];
         autoItem.target = self;
         autoItem.state = [self isAutoStartEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
         [menu addItem:autoItem];
+
         [menu addItem:[NSMenuItem separatorItem]];
-        [menu addItemWithTitle:@"退出 MyHomeIP" action:@selector(quitApp) keyEquivalent:@"q"];
+        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 MyHomeIP" action:@selector(quitApp) keyEquivalent:@"q"];
+        quitItem.target = self;
+        [menu addItem:quitItem];
+
         self.statusItem.menu = menu;
         [self.statusItem.button performClick:nil];
         self.statusItem.menu = nil;
