@@ -183,6 +183,8 @@ func (s *Server) handleSimulateRoute(w http.ResponseWriter, r *http.Request) {
 					break
 				}
 			}
+		} else if cfg.Clash.AutoNodeName != "" {
+			activeClashName = cfg.Clash.AutoNodeName
 		}
 		if activeClashName == "" {
 			activeClashName = cfg.Clash.Nodes[0].Name

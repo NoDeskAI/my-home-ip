@@ -1330,6 +1330,18 @@ export default function App() {
     return min;
   }, [clashNodes]);
 
+  const activeAutoLatencyMs = useMemo(() => {
+    const autoLat = status?.config.clash.auto_latency_ms || 0;
+    if (autoLat > 0) return autoLat;
+    if (status?.clash_active_node) {
+      const matched = clashNodes.find((n) => n.name === status.clash_active_node);
+      if (matched?.latency_ms && matched.latency_ms > 0) return matched.latency_ms;
+    }
+    return bestLatencyMs;
+  }, [status?.config.clash.auto_latency_ms, status?.clash_active_node, clashNodes, bestLatencyMs]);
+
+  const [optimizingClash, setOptimizingClash] = useState(false);
+
   const testedClashCount = useMemo(
     () => clashNodes.filter((n) => (n.latency_ms || 0) !== 0).length,
     [clashNodes]
@@ -1538,10 +1550,49 @@ export default function App() {
     }
   };
 
+  const handleOptimizeAutoClash = async (silentSwitchMsg?: boolean) => {
+    if (optimizingClash) return;
+    setOptimizingClash(true);
+    try {
+      const res = await api<{
+        ok: boolean;
+        result?: {
+          node_id: string;
+          node_name: string;
+          latency_ms: number;
+          switched: boolean;
+          tested_count: number;
+        };
+      }>("/api/clash/optimize", "POST", {});
+      await refreshStatus();
+      const r = res.result;
+      if (r && !silentSwitchMsg) {
+        showMsg(
+          r.switched
+            ? `智能优选已切换至 ${r.node_name} (${r.latency_ms}ms)`
+            : `当前已是最佳可用节点 ${r.node_name} (${r.latency_ms}ms)`
+        );
+      }
+    } catch (e) {
+      if (!silentSwitchMsg) {
+        showMsg(e instanceof Error ? e.message : "智能优选节点失败", "destructive");
+      }
+    } finally {
+      setOptimizingClash(false);
+    }
+  };
+
   const handleSelectClashNode = async (nodeId: string) => {
+    if (nodeId === "__auto__" && clashSelectedId === "__auto__") {
+      void handleOptimizeAutoClash();
+      return;
+    }
     try {
       await api("/api/clash/toggle", "POST", { selected_node_id: nodeId });
       await refreshStatus();
+      if (nodeId === "__auto__") {
+        void handleOptimizeAutoClash(true);
+      }
     } catch (e) {
       showMsg(e instanceof Error ? e.message : "切换节点失败", "destructive");
     }
@@ -3026,6 +3077,10 @@ export default function App() {
         return savingSettings ? "切换中..." : "切换智能优选";
       case "optimize_transit":
         return optimizingTransit ? "优选检测中..." : "重新优选前置";
+      case "switch_auto_clash":
+        return optimizingClash ? "优选检测中..." : "切换自动优选";
+      case "optimize_clash":
+        return optimizingClash ? "优选检测中..." : "重新智能优选";
       case "test_proxy":
         return w.proxy_id && testingProxyId === w.proxy_id ? "测速中..." : "重新检测";
       case "open_clash":
@@ -3056,6 +3111,10 @@ export default function App() {
         break;
       case "optimize_transit":
         void handleOptimizeAutoTransit();
+        break;
+      case "switch_auto_clash":
+      case "optimize_clash":
+        void handleOptimizeAutoClash();
         break;
       case "test_proxy":
         if (w.proxy_id) {
@@ -4076,7 +4135,13 @@ export default function App() {
                   {!clashQuery.trim() && activeClashRegion === "all" && (
                     <button
                       type="button"
-                      onClick={() => handleSelectClashNode("__auto__")}
+                      onClick={() => void handleSelectClashNode("__auto__")}
+                      disabled={optimizingClash}
+                      data-tip={
+                        clashSelectedId === "__auto__"
+                          ? "点击立即重新执行双栈 HTTPS 探活优选"
+                          : "切换为双栈 HTTPS 真实探活 + 故障自动切换"
+                      }
                       className={`group flex flex-col justify-between rounded-xl border p-3 text-left transition-all cursor-pointer ${
                         clashSelectedId === "__auto__"
                           ? "border-emerald-500 bg-emerald-500/5 ring-1 ring-emerald-500/30"
@@ -4085,26 +4150,38 @@ export default function App() {
                     >
                       <div className="flex items-center justify-between gap-2 w-full">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <Zap
-                            className={`h-3.5 w-3.5 shrink-0 ${
-                              clashSelectedId === "__auto__" ? "text-emerald-500" : "text-muted-foreground"
-                            }`}
-                          />
+                          {optimizingClash ? (
+                            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-500" />
+                          ) : (
+                            <Zap
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                clashSelectedId === "__auto__" ? "text-emerald-500" : "text-muted-foreground"
+                              }`}
+                            />
+                          )}
                           <span className="text-xs font-semibold truncate">
-                            {status?.clash_active_node ? `自动 / ${status.clash_active_node}` : "自动选择"}
+                            {optimizingClash
+                              ? "自动 / 优选探活中..."
+                              : status?.clash_active_node
+                                ? `自动 / ${status.clash_active_node}`
+                                : "自动选择"}
                           </span>
                         </div>
-                        {bestLatencyMs > 0 && (
+                        {activeAutoLatencyMs > 0 && (
                           <span className="font-mono text-[11px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
-                            {bestLatencyMs} ms
+                            {activeAutoLatencyMs} ms
                           </span>
                         )}
                       </div>
                       <div className="mt-2.5 flex items-center justify-between gap-1.5 text-[10.5px] text-muted-foreground">
                         <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                          URLTEST
+                          智能探活
                         </Badge>
-                        <span className="truncate">{clashNodes.length} 节点</span>
+                        <span className="truncate">
+                          {status?.clash_quarantined_count
+                            ? `已隔离 ${status.clash_quarantined_count} 异常 · ${clashNodes.length} 节点`
+                            : `${clashNodes.length} 节点`}
+                        </span>
                       </div>
                     </button>
                   )}
