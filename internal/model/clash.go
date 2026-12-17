@@ -59,6 +59,34 @@ type ClashNode struct {
 	LastCheckedAt string         `json:"last_checked_at,omitempty"`
 }
 
+// IsClashAutoSelected reports whether Clash is configured to use automatic node selection ("__auto__").
+func IsClashAutoSelected(c ClashConfig) bool {
+	return c.SelectedNodeID == "" || c.SelectedNodeID == ClashAutoNodeID
+}
+
+// ClashNodeEndpointKey returns a normalized "protocol|server|port" key for deduplicating or quarantining shared gateways.
+func ClashNodeEndpointKey(n ClashNode) string {
+	return fmt.Sprintf("%s|%s|%d",
+		strings.ToLower(strings.TrimSpace(n.Protocol)),
+		strings.ToLower(strings.TrimSpace(n.Server)),
+		n.Port,
+	)
+}
+
+// IsClashInfoBannerNode reports whether a subscription entry is a non-proxy account/traffic notice banner.
+func IsClashInfoBannerNode(name string) bool {
+	ln := strings.ToLower(strings.TrimSpace(name))
+	if ln == "" {
+		return false
+	}
+	for _, kw := range []string{"剩余流量", "套餐到期", "距离下次", "官网", "最新网址", "发布页", "过期时间", "流量重置"} {
+		if strings.Contains(ln, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // ClashSubscription stores an independent Clash profile (metadata, nodes, rules, and last selected node).
 type ClashSubscription struct {
 	ID             string           `json:"id"`
@@ -72,6 +100,10 @@ type ClashSubscription struct {
 	ExpireText     string           `json:"expire_text,omitempty"`
 	NodeCount      int              `json:"node_count"`
 	SelectedNodeID string           `json:"selected_node_id,omitempty"`
+	AutoNodeID     string           `json:"auto_node_id,omitempty"`
+	AutoNodeName   string           `json:"auto_node_name,omitempty"`
+	AutoLatencyMs  int64            `json:"auto_latency_ms,omitempty"`
+	AutoCheckedAt  string           `json:"auto_checked_at,omitempty"`
 	Nodes          []ClashNode      `json:"nodes,omitempty"`
 	RuleChunks     []ClashRuleChunk `json:"rule_chunks,omitempty"`
 }
@@ -84,6 +116,10 @@ type ClashConfig struct {
 	SetSystemProxy      bool                `json:"set_system_proxy"`
 	ActiveSubID         string              `json:"active_sub_id,omitempty"`
 	SelectedNodeID      string              `json:"selected_node_id"`
+	AutoNodeID          string              `json:"auto_node_id,omitempty"`
+	AutoNodeName        string              `json:"auto_node_name,omitempty"`
+	AutoLatencyMs       int64               `json:"auto_latency_ms,omitempty"`
+	AutoCheckedAt       string              `json:"auto_checked_at,omitempty"`
 	Subscriptions       []ClashSubscription `json:"subscriptions"`
 	Nodes               []ClashNode         `json:"nodes"`
 	CustomRules         []ClashCustomRule   `json:"custom_rules"`
@@ -144,6 +180,25 @@ func sanitizeSelectedNodeID(sel string, nodes []ClashNode) string {
 	return ClashAutoNodeID
 }
 
+func sanitizeAutoNodeFields(autoID, autoName string, autoLat int64, autoChecked string, nodes []ClashNode) (string, string, int64, string) {
+	if autoID == "" || len(nodes) == 0 {
+		return "", "", 0, ""
+	}
+	for _, n := range nodes {
+		if n.ID == autoID {
+			return n.ID, n.Name, autoLat, autoChecked
+		}
+	}
+	if autoName != "" {
+		for _, n := range nodes {
+			if n.Name == autoName && !IsClashInfoBannerNode(n.Name) {
+				return n.ID, n.Name, autoLat, autoChecked
+			}
+		}
+	}
+	return "", "", 0, ""
+}
+
 // SyncActiveClashProfile writes the currently active `c.Nodes`, `c.RuleChunks`, and `c.SelectedNodeID`
 // back into the active ClashSubscription entry so latencies and node selection persist across profile switches.
 func SyncActiveClashProfile(c *ClashConfig) {
@@ -168,9 +223,16 @@ func SyncActiveClashProfile(c *ClashConfig) {
 		}
 	}
 	if allMatch {
+		c.AutoNodeID, c.AutoNodeName, c.AutoLatencyMs, c.AutoCheckedAt = sanitizeAutoNodeFields(
+			c.AutoNodeID, c.AutoNodeName, c.AutoLatencyMs, c.AutoCheckedAt, c.Nodes,
+		)
 		c.Subscriptions[idx].Nodes = cloneClashNodes(c.Nodes)
 		c.Subscriptions[idx].NodeCount = len(c.Nodes)
 		c.Subscriptions[idx].SelectedNodeID = sanitizeSelectedNodeID(c.SelectedNodeID, c.Nodes)
+		c.Subscriptions[idx].AutoNodeID = c.AutoNodeID
+		c.Subscriptions[idx].AutoNodeName = c.AutoNodeName
+		c.Subscriptions[idx].AutoLatencyMs = c.AutoLatencyMs
+		c.Subscriptions[idx].AutoCheckedAt = c.AutoCheckedAt
 		c.Subscriptions[idx].RuleChunks = cloneRuleChunks(c.RuleChunks)
 	}
 }
@@ -199,6 +261,13 @@ func ActivateClashSubscription(c *ClashConfig, subID string) bool {
 	sel := sanitizeSelectedNodeID(target.SelectedNodeID, c.Nodes)
 	c.SelectedNodeID = sel
 	target.SelectedNodeID = sel
+	c.AutoNodeID, c.AutoNodeName, c.AutoLatencyMs, c.AutoCheckedAt = sanitizeAutoNodeFields(
+		target.AutoNodeID, target.AutoNodeName, target.AutoLatencyMs, target.AutoCheckedAt, c.Nodes,
+	)
+	target.AutoNodeID = c.AutoNodeID
+	target.AutoNodeName = c.AutoNodeName
+	target.AutoLatencyMs = c.AutoLatencyMs
+	target.AutoCheckedAt = c.AutoCheckedAt
 	target.NodeCount = len(target.Nodes)
 	return true
 }
@@ -256,6 +325,9 @@ func NormalizeClashConfig(c *ClashConfig) {
 	if len(c.Subscriptions) == 0 {
 		c.ActiveSubID = ""
 		c.SelectedNodeID = sanitizeSelectedNodeID(c.SelectedNodeID, c.Nodes)
+		c.AutoNodeID, c.AutoNodeName, c.AutoLatencyMs, c.AutoCheckedAt = sanitizeAutoNodeFields(
+			c.AutoNodeID, c.AutoNodeName, c.AutoLatencyMs, c.AutoCheckedAt, c.Nodes,
+		)
 		return
 	}
 
@@ -310,9 +382,22 @@ func NormalizeClashConfig(c *ClashConfig) {
 	}
 	if cMatchesActive {
 		c.SelectedNodeID = sanitizeSelectedNodeID(c.SelectedNodeID, c.Nodes)
+		if c.AutoNodeID == "" && activeSub.AutoNodeID != "" {
+			c.AutoNodeID = activeSub.AutoNodeID
+			c.AutoNodeName = activeSub.AutoNodeName
+			c.AutoLatencyMs = activeSub.AutoLatencyMs
+			c.AutoCheckedAt = activeSub.AutoCheckedAt
+		}
+		c.AutoNodeID, c.AutoNodeName, c.AutoLatencyMs, c.AutoCheckedAt = sanitizeAutoNodeFields(
+			c.AutoNodeID, c.AutoNodeName, c.AutoLatencyMs, c.AutoCheckedAt, c.Nodes,
+		)
 		activeSub.Nodes = cloneClashNodes(c.Nodes)
 		activeSub.NodeCount = len(c.Nodes)
 		activeSub.SelectedNodeID = c.SelectedNodeID
+		activeSub.AutoNodeID = c.AutoNodeID
+		activeSub.AutoNodeName = c.AutoNodeName
+		activeSub.AutoLatencyMs = c.AutoLatencyMs
+		activeSub.AutoCheckedAt = c.AutoCheckedAt
 		if len(c.RuleChunks) > 0 {
 			activeSub.RuleChunks = cloneRuleChunks(c.RuleChunks)
 		} else if len(activeSub.RuleChunks) > 0 {
@@ -327,6 +412,13 @@ func NormalizeClashConfig(c *ClashConfig) {
 		}
 		c.SelectedNodeID = sanitizeSelectedNodeID(sel, c.Nodes)
 		activeSub.SelectedNodeID = c.SelectedNodeID
+		c.AutoNodeID, c.AutoNodeName, c.AutoLatencyMs, c.AutoCheckedAt = sanitizeAutoNodeFields(
+			activeSub.AutoNodeID, activeSub.AutoNodeName, activeSub.AutoLatencyMs, activeSub.AutoCheckedAt, c.Nodes,
+		)
+		activeSub.AutoNodeID = c.AutoNodeID
+		activeSub.AutoNodeName = c.AutoNodeName
+		activeSub.AutoLatencyMs = c.AutoLatencyMs
+		activeSub.AutoCheckedAt = c.AutoCheckedAt
 	}
 }
 

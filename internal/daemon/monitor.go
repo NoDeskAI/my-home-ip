@@ -154,7 +154,9 @@ func (m *MonitorTracker) ClearProxyRuntimeError(proxyID string) {
 func (m *MonitorTracker) ClearClashRuntimeError() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.clashHealth = runtimeOutboundHealth{}
+	m.clashHealth.failStreak = 0
+	m.clashHealth.lastFailUnix = 0
+	m.clashHealth.summary = ""
 }
 
 func (m *MonitorTracker) ClearAllRuntimeErrors() {
@@ -314,14 +316,22 @@ func (s *Server) sampleMonitorTick() {
 	}
 	domGroups := model.EffectiveDomainRules(cfg)
 	nodeNameByTag := make(map[string]string, len(cfg.Clash.Nodes))
+	nodeIDByTag := make(map[string]string, len(cfg.Clash.Nodes))
 	for _, n := range cfg.Clash.Nodes {
-		if strings.HasPrefix(n.ID, "cnode-") {
-			nodeNameByTag[n.ID] = n.Name
-		} else {
-			nodeNameByTag["cnode-"+n.ID] = n.Name
+		tag := n.ID
+		if !strings.HasPrefix(tag, "cnode-") {
+			tag = "cnode-" + tag
+		}
+		nodeNameByTag[tag] = n.Name
+		nodeIDByTag[tag] = n.ID
+	}
+	activeClashID, genActiveNode := s.sb.ResolveActiveClashNode(cfg.Clash.Nodes)
+	if activeClashID == "" && model.IsClashAutoSelected(cfg.Clash) && cfg.Clash.AutoNodeID != "" {
+		activeClashID = cfg.Clash.AutoNodeID
+		if genActiveNode == "" {
+			genActiveNode = cfg.Clash.AutoNodeName
 		}
 	}
-	genActiveNode := s.sb.ResolveActiveClashName(cfg.Clash.Nodes)
 
 	// Pass 1: Index TUN -> SNIBridge inner process paths so downstream in-res / in-clash hops inherit real app icons & binaries
 	type bridgeHint struct {
@@ -379,6 +389,10 @@ func (s *Server) sampleMonitorTick() {
 	}
 	var emergencyHealProxyIDs []string
 	var recoveredProxyIDs []string
+	var emergencyHealClash bool
+	var emergencyHealClashNodeID string
+	var emergencyHealClashReason string
+	stalledClashHandshakes := 0
 
 	for _, ev := range logErrEvents {
 		if strings.HasPrefix(ev.OutboundTag, "out-") && !strings.HasPrefix(ev.OutboundTag, "out-ser-") {
@@ -404,12 +418,33 @@ func (s *Server) sampleMonitorTick() {
 				}
 			}
 		} else if strings.HasPrefix(ev.OutboundTag, "clash-") || strings.HasPrefix(ev.OutboundTag, "cnode-") {
+			evNodeID := ""
+			if strings.HasPrefix(ev.OutboundTag, "cnode-") {
+				evNodeID = nodeIDByTag[ev.OutboundTag]
+				if activeClashID != "" && evNodeID != "" && evNodeID != activeClashID {
+					// Ignore probe/transit errors belonging to a non-active Clash node
+					continue
+				}
+			}
 			if nowUnix-m.clashHealth.lastFailUnix > 30 {
 				m.clashHealth.failStreak = 0
 			}
 			m.clashHealth.failStreak++
 			m.clashHealth.lastFailUnix = nowUnix
 			m.clashHealth.summary = ev.Summary
+			if cfg.Clash.Enabled && cfg.Clash.Mode != "direct" && model.IsClashAutoSelected(cfg.Clash) {
+				if m.clashHealth.failStreak >= 2 && nowUnix-m.clashHealth.lastHealUnix >= 8 {
+					m.clashHealth.lastHealUnix = nowUnix
+					m.clashHealth.failStreak = 0
+					healTarget := activeClashID
+					if evNodeID != "" {
+						healTarget = evNodeID
+					}
+					emergencyHealClash = true
+					emergencyHealClashNodeID = healTarget
+					emergencyHealClashReason = ev.Summary
+				}
+			}
 		}
 	}
 	resDownByProxy := map[string]int64{}
@@ -781,6 +816,11 @@ func (s *Server) sampleMonitorTick() {
 		activeProxy++
 		proxyUpDelta += dUp
 		proxyDownDelta += dDown
+		if c.Download == 0 && (dstPort == "443" || dstPort == "80") && durSec >= 5 && durSec <= 20 {
+			if activeClashID == "" || nodeIDByTag[leaf] == activeClashID {
+				stalledClashHandshakes++
+			}
+		}
 
 		exitName := nodeNameByTag[leaf]
 		if exitName == "" {
@@ -838,14 +878,25 @@ func (s *Server) sampleMonitorTick() {
 			}
 		}
 		if proxyDownDelta >= 2048 {
-			m.clashHealth = runtimeOutboundHealth{}
+			m.clashHealth.failStreak = 0
+			m.clashHealth.lastFailUnix = 0
+			m.clashHealth.summary = ""
 		}
+	}
+	if !isFirstSeed && !isResetSeed && !emergencyHealClash &&
+		cfg.Clash.Enabled && cfg.Clash.Mode != "direct" && model.IsClashAutoSelected(cfg.Clash) &&
+		stalledClashHandshakes >= 2 && proxyDownDelta == 0 && nowUnix-m.clashHealth.lastHealUnix >= 15 {
+		m.clashHealth.lastHealUnix = nowUnix
+		go s.triggerAutoClashAsync(false)
 	}
 	if len(recoveredProxyIDs) > 0 {
 		go s.clearPersistedProxyErrors(recoveredProxyIDs)
 	}
 	if len(emergencyHealProxyIDs) > 0 {
 		go s.triggerAutoTransitAsync()
+	}
+	if emergencyHealClash {
+		go s.healAutoClashOnFailure(emergencyHealClashNodeID, emergencyHealClashReason)
 	}
 
 	var resUpBps, resDownBps, proxyUpBps, proxyDownBps, directUpBps, directDownBps int64

@@ -38,6 +38,12 @@ func defaultPhysNICFallback() string {
 	return "en0"
 }
 
+type clashQuarantineEntry struct {
+	untilUnix      int64
+	strikes        int
+	lastStrikeUnix int64
+}
+
 type Server struct {
 	store      *model.Store
 	sb         *singbox.Manager
@@ -53,6 +59,12 @@ type Server struct {
 	autoTransitMu       sync.Mutex
 	autoTransitWakeCh   chan struct{}
 	lastAutoTransitUnix atomic.Int64
+	autoClashMu         sync.Mutex
+	autoClashWakeCh     chan struct{}
+	lastAutoClashUnix   atomic.Int64
+	clashQuarantineMu   sync.Mutex
+	clashQuarantine     map[string]clashQuarantineEntry
+	clashWarmBackups    []string
 	directDNSWakeCh     chan struct{}
 	dohUnreachable      atomic.Bool
 	dohNetworkChanged   atomic.Bool
@@ -90,6 +102,8 @@ func NewServer(store *model.Store, singboxBin, userHome string) *Server {
 		seenConnIDs:       map[string]int64{},
 		monitor:           newMonitorTracker(),
 		autoTransitWakeCh: make(chan struct{}, 1),
+		autoClashWakeCh:   make(chan struct{}, 1),
+		clashQuarantine:   map[string]clashQuarantineEntry{},
 		directDNSWakeCh:   make(chan struct{}, 1),
 		stopCh:            make(chan struct{}),
 	}
@@ -161,6 +175,7 @@ func (s *Server) StartBackgroundWatcher() error {
 	}()
 	go s.subscriptionAutoRefreshLoop()
 	go s.autoTransitRefreshLoop()
+	go s.clashAutoRefreshLoop()
 	go s.directDNSPatrolLoop()
 	go s.updateAutoCheckLoop()
 	return nil
@@ -434,6 +449,353 @@ func (s *Server) optimizeAutoTransitAll(ctx context.Context, targetProxyID strin
 	return results, nil
 }
 
+const clashAutoPatrolIntervalSec = 180 // 3 minutes wall-clock patrol for Clash automatic node selection
+
+func (s *Server) wakeAutoClashLoop() {
+	select {
+	case s.autoClashWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// QuarantineClashNode temporarily isolates a failing Clash node ID and its shared (protocol, server, port) gateway
+// with escalating cooldowns (3m -> 10m -> 20m on repeated failures within 15m).
+func (s *Server) QuarantineClashNode(nodeID string, nodes []model.ClashNode) {
+	if strings.TrimSpace(nodeID) == "" {
+		return
+	}
+	nowUnix := time.Now().Unix()
+	keys := []string{nodeID}
+	for _, n := range nodes {
+		if n.ID == nodeID {
+			if ep := model.ClashNodeEndpointKey(n); ep != "" {
+				keys = append(keys, ep)
+			}
+			break
+		}
+	}
+
+	s.clashQuarantineMu.Lock()
+	defer s.clashQuarantineMu.Unlock()
+	if s.clashQuarantine == nil {
+		s.clashQuarantine = map[string]clashQuarantineEntry{}
+	}
+	for k, ent := range s.clashQuarantine {
+		if ent.untilUnix <= nowUnix && nowUnix-ent.lastStrikeUnix > 900 {
+			delete(s.clashQuarantine, k)
+		}
+	}
+	for _, k := range keys {
+		prev := s.clashQuarantine[k]
+		strikes := 1
+		if prev.lastStrikeUnix > 0 && nowUnix-prev.lastStrikeUnix <= 900 {
+			strikes = prev.strikes + 1
+		}
+		durSec := int64(180)
+		if strikes == 2 {
+			durSec = 600
+		} else if strikes >= 3 {
+			durSec = 1200
+		}
+		s.clashQuarantine[k] = clashQuarantineEntry{
+			untilUnix:      nowUnix + durSec,
+			strikes:        strikes,
+			lastStrikeUnix: nowUnix,
+		}
+	}
+}
+
+// ClearClashQuarantine clears all temporary Clash node/gateway cooldown penalties.
+func (s *Server) ClearClashQuarantine() {
+	s.clashQuarantineMu.Lock()
+	s.clashQuarantine = map[string]clashQuarantineEntry{}
+	s.clashQuarantineMu.Unlock()
+}
+
+// ActiveClashQuarantineMap returns currently quarantined Clash node IDs and "protocol|server|port" keys.
+func (s *Server) ActiveClashQuarantineMap(nowUnix int64) map[string]bool {
+	s.clashQuarantineMu.Lock()
+	defer s.clashQuarantineMu.Unlock()
+	var out map[string]bool
+	for k, ent := range s.clashQuarantine {
+		if ent.untilUnix > nowUnix {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[k] = true
+		}
+	}
+	return out
+}
+
+// ActiveClashQuarantinedNodeCount counts how many nodes in `nodes` are currently isolated due to recent failures.
+func (s *Server) ActiveClashQuarantinedNodeCount(nodes []model.ClashNode, nowUnix int64) int {
+	if len(nodes) == 0 {
+		return 0
+	}
+	q := s.ActiveClashQuarantineMap(nowUnix)
+	if len(q) == 0 {
+		return 0
+	}
+	cnt := 0
+	for _, n := range nodes {
+		if q[n.ID] || q[model.ClashNodeEndpointKey(n)] {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (s *Server) clashAutoRefreshLoop() {
+	initWait := 2500 * time.Millisecond
+	snap0 := s.store.Snapshot()
+	if snap0.Clash.Enabled && snap0.Clash.Mode != "direct" && model.IsClashAutoSelected(snap0.Clash) && snap0.Clash.AutoNodeID == "" {
+		initWait = 1000 * time.Millisecond
+	}
+	select {
+	case <-s.stopCh:
+		return
+	case <-time.After(initWait):
+	}
+	s.runSilentAutoClashPatrol()
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-s.autoClashWakeCh:
+		case <-ticker.C:
+		}
+		snap := s.store.Snapshot()
+		if !snap.Clash.Enabled || snap.Clash.Mode == "direct" || !model.IsClashAutoSelected(snap.Clash) || len(snap.Clash.Nodes) == 0 {
+			continue
+		}
+		intervalSec := int64(clashAutoPatrolIntervalSec)
+		if userSec := int64(model.EffectiveAutoTransitIntervalMin(snap)) * 60; userSec > 0 && userSec < intervalSec {
+			intervalSec = userSec
+		}
+		if time.Now().Unix()-s.lastAutoClashUnix.Load() >= intervalSec {
+			s.runSilentAutoClashPatrol()
+		}
+	}
+}
+
+func (s *Server) runSilentAutoClashPatrol() {
+	snap := s.store.Snapshot()
+	if !snap.Clash.Enabled || snap.Clash.Mode == "direct" || !model.IsClashAutoSelected(snap.Clash) || len(snap.Clash.Nodes) == 0 || !s.sb.Running() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _ = s.optimizeAutoClash(ctx, false)
+}
+
+func (s *Server) triggerAutoClashAsync(force bool) {
+	go func() {
+		select {
+		case <-s.stopCh:
+			return
+		default:
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, _ = s.optimizeAutoClash(ctx, force)
+	}()
+}
+
+// switchToWarmClashBackup performs Phase-A (<50ms) instant failover to a pre-verified warm backup node
+// on a distinct gateway endpoint while Phase-B full dual-HTTPS probing runs asynchronously in the background.
+func (s *Server) switchToWarmClashBackup(failedNodeID string) (model.ClashNode, bool) {
+	snap := s.store.Snapshot()
+	model.NormalizeClashConfig(&snap.Clash)
+	if !snap.Clash.Enabled || !model.IsClashAutoSelected(snap.Clash) || len(snap.Clash.Nodes) == 0 {
+		return model.ClashNode{}, false
+	}
+
+	nowUnix := time.Now().Unix()
+	q := s.ActiveClashQuarantineMap(nowUnix)
+	var failedEP string
+	nodeByID := make(map[string]model.ClashNode, len(snap.Clash.Nodes))
+	for _, n := range snap.Clash.Nodes {
+		nodeByID[n.ID] = n
+		if n.ID == failedNodeID {
+			failedEP = model.ClashNodeEndpointKey(n)
+		}
+	}
+
+	isEligible := func(n model.ClashNode) bool {
+		if n.ID == "" || n.ID == failedNodeID || strings.TrimSpace(n.Server) == "" || n.Port <= 0 || model.IsClashInfoBannerNode(n.Name) {
+			return false
+		}
+		ep := model.ClashNodeEndpointKey(n)
+		if failedEP != "" && ep == failedEP {
+			return false
+		}
+		if len(q) > 0 && (q[n.ID] || q[ep]) {
+			return false
+		}
+		return true
+	}
+
+	s.clashQuarantineMu.Lock()
+	warmIDs := append([]string(nil), s.clashWarmBackups...)
+	s.clashQuarantineMu.Unlock()
+
+	var picked *model.ClashNode
+	for _, wid := range warmIDs {
+		if cand, ok := nodeByID[wid]; ok && isEligible(cand) {
+			cp := cand
+			picked = &cp
+			break
+		}
+	}
+	if picked == nil {
+		// Fall back to the lowest-latency previously measured healthy node on a distinct non-quarantined gateway
+		for _, n := range snap.Clash.Nodes {
+			if !isEligible(n) || n.LatencyMs <= 0 {
+				continue
+			}
+			if picked == nil || n.LatencyMs < picked.LatencyMs {
+				cp := n
+				picked = &cp
+			}
+		}
+	}
+	if picked == nil {
+		return model.ClashNode{}, false
+	}
+
+	nowStr := time.Now().Format("15:04:05")
+	updated, err := s.store.Update(func(c *model.AppConfig) error {
+		c.Clash.AutoNodeID = picked.ID
+		c.Clash.AutoNodeName = picked.Name
+		if picked.LatencyMs > 0 {
+			c.Clash.AutoLatencyMs = picked.LatencyMs
+		}
+		c.Clash.AutoCheckedAt = nowStr
+		model.SyncActiveClashProfile(&c.Clash)
+		return nil
+	})
+	if err == nil {
+		s.sb.SyncClashSelection(updated.Clash.SelectedNodeID, updated.Clash.AutoNodeID, updated.Clash.Nodes)
+		s.sb.CloseClashConnections()
+		s.disp.ClosePassthroughConnections()
+		s.monitor.ClearClashRuntimeError()
+		return *picked, true
+	}
+	return model.ClashNode{}, false
+}
+
+// healAutoClashOnFailure executes Two-Phase failover when runtime outbound errors trip on the active auto Clash node:
+// Phase A quarantines the broken gateway and immediately switches to a warm backup (<50ms); Phase B runs a full dual-HTTPS probe.
+func (s *Server) healAutoClashOnFailure(failedNodeID, _ string) {
+	snap := s.store.Snapshot()
+	if !snap.Clash.Enabled || snap.Clash.Mode == "direct" || !model.IsClashAutoSelected(snap.Clash) || len(snap.Clash.Nodes) == 0 {
+		return
+	}
+	if failedNodeID == "" {
+		failedNodeID = s.sb.ResolveActiveClashNodeID(snap.Clash.Nodes)
+	}
+	if failedNodeID == "" {
+		failedNodeID = snap.Clash.AutoNodeID
+	}
+	if failedNodeID != "" {
+		s.QuarantineClashNode(failedNodeID, snap.Clash.Nodes)
+	}
+	_, _ = s.switchToWarmClashBackup(failedNodeID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _ = s.optimizeAutoClash(ctx, false)
+}
+
+func (s *Server) optimizeAutoClash(ctx context.Context, force bool) (map[string]any, error) {
+	s.autoClashMu.Lock()
+	defer s.autoClashMu.Unlock()
+	s.lastAutoClashUnix.Store(time.Now().Unix())
+
+	snap := s.store.Snapshot()
+	model.NormalizeClashConfig(&snap.Clash)
+	if len(snap.Clash.Nodes) == 0 {
+		return nil, errors.New("请先在「常规代理」导入可用订阅节点")
+	}
+	if !s.sb.Running() {
+		return nil, errors.New("代理内核尚未运行，请先开启常规代理")
+	}
+
+	activeID := s.sb.ResolveActiveClashNodeID(snap.Clash.Nodes)
+	if activeID == "" {
+		activeID = snap.Clash.AutoNodeID
+	}
+	incumbentID := activeID
+	if force {
+		incumbentID = ""
+	}
+
+	nowUnix := time.Now().Unix()
+	quarantined := s.ActiveClashQuarantineMap(nowUnix)
+	dec, err := s.sb.EvaluateOptimalClashNode(ctx, incumbentID, snap.Clash.Nodes, quarantined)
+	if err != nil {
+		return nil, err
+	}
+	if !dec.Success {
+		return nil, errors.New(dec.Error)
+	}
+
+	// If the previously active node actively failed Stage-0 HTTPS probing (e.g. caught by blackhole stall detector),
+	// quarantine its gateway so it does not bounce back before stabilizing.
+	incumbentFailedProbe := activeID != "" && dec.Latencies[activeID] < 0
+	if incumbentFailedProbe {
+		s.QuarantineClashNode(activeID, snap.Clash.Nodes)
+	}
+
+	backupIDs := make([]string, 0, len(dec.Backups))
+	for _, b := range dec.Backups {
+		backupIDs = append(backupIDs, b.ID)
+	}
+	s.clashQuarantineMu.Lock()
+	s.clashWarmBackups = backupIDs
+	s.clashQuarantineMu.Unlock()
+
+	nowStr := time.Now().Format("15:04:05")
+	switched := activeID != dec.WinnerNode.ID
+	updated, uErr := s.store.Update(func(c *model.AppConfig) error {
+		c.Clash.AutoNodeID = dec.WinnerNode.ID
+		c.Clash.AutoNodeName = dec.WinnerNode.Name
+		c.Clash.AutoLatencyMs = dec.WinnerLatency
+		c.Clash.AutoCheckedAt = nowStr
+		for i := range c.Clash.Nodes {
+			if lat, ok := dec.Latencies[c.Clash.Nodes[i].ID]; ok && lat != 0 {
+				c.Clash.Nodes[i].LatencyMs = lat
+				c.Clash.Nodes[i].LastCheckedAt = nowStr
+			}
+		}
+		model.SyncActiveClashProfile(&c.Clash)
+		return nil
+	})
+	if uErr == nil && model.IsClashAutoSelected(updated.Clash) {
+		s.sb.SyncClashSelection(updated.Clash.SelectedNodeID, updated.Clash.AutoNodeID, updated.Clash.Nodes)
+		if switched {
+			s.monitor.ClearClashRuntimeError()
+			if incumbentFailedProbe || (activeID != "" && quarantined[activeID]) {
+				s.sb.CloseClashConnections()
+				s.disp.ClosePassthroughConnections()
+			}
+		}
+	}
+
+	return map[string]any{
+		"node_id":           dec.WinnerNode.ID,
+		"node_name":         dec.WinnerNode.Name,
+		"latency_ms":        dec.WinnerLatency,
+		"switched":          switched,
+		"tested_count":      dec.TestedCount,
+		"quarantined_count": s.ActiveClashQuarantinedNodeCount(snap.Clash.Nodes, time.Now().Unix()),
+	}, nil
+}
+
 const subAutoRefreshIntervalSec = 3 * 3600 // 3 hours wall-clock (handles macOS sleep/wake automatically)
 
 func (s *Server) subscriptionAutoRefreshLoop() {
@@ -612,6 +974,8 @@ func (s *Server) Reconcile() error {
 		if prevNIC != "" && (prevNIC != env.PhysicalInterface || prevIP != env.PhysicalIPv4) {
 			s.dohNetworkChanged.Store(true)
 			s.wakeDirectDNSLoop()
+			s.lastAutoClashUnix.Store(0)
+			s.wakeAutoClashLoop()
 		}
 	}
 	env.DirectDoHUnreachable = s.dohUnreachable.Load()
@@ -730,6 +1094,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/clash/subscriptions", s.auth(s.handleClashSubscriptions))
 	mux.HandleFunc("/api/clash/subscriptions/refresh", s.auth(s.handleClashSubscriptionRefresh))
 	mux.HandleFunc("/api/clash/test", s.auth(s.handleClashTest))
+	mux.HandleFunc("/api/clash/optimize", s.auth(s.handleOptimizeClash))
 	mux.HandleFunc("/api/settings", s.auth(s.handleSettings))
 	mux.HandleFunc("/api/system/cache", s.auth(s.handleSystemCache))
 	mux.HandleFunc("/api/system/open-config-dir", s.auth(s.handleOpenConfigDir))
@@ -827,12 +1192,16 @@ func (s *Server) handleTrayState(w http.ResponseWriter, r *http.Request) {
 	tunActive := s.privileged && s.sb.TUNRunning() &&
 		((cfg.Enabled && cfg.TunEnabled && hasEnabledRule(cfg)) || (clashActive && cfg.TunEnabled))
 	activeNode := s.sb.ResolveActiveClashName(cfg.Clash.Nodes)
-	if activeNode == "" && len(cfg.Clash.Nodes) > 0 && cfg.Clash.SelectedNodeID != "" && cfg.Clash.SelectedNodeID != "__auto__" {
-		for _, n := range cfg.Clash.Nodes {
-			if n.ID == cfg.Clash.SelectedNodeID {
-				activeNode = n.Name
-				break
+	if activeNode == "" && len(cfg.Clash.Nodes) > 0 {
+		if cfg.Clash.SelectedNodeID != "" && cfg.Clash.SelectedNodeID != "__auto__" {
+			for _, n := range cfg.Clash.Nodes {
+				if n.ID == cfg.Clash.SelectedNodeID {
+					activeNode = n.Name
+					break
+				}
 			}
+		} else if cfg.Clash.AutoNodeName != "" {
+			activeNode = cfg.Clash.AutoNodeName
 		}
 	}
 	dispPort := cfg.DispatcherPort
@@ -1007,12 +1376,20 @@ func (s *Server) buildHealthWarnings(cfg model.AppConfig, sysManaged, tunActive,
 
 	// 4. Active General Clash node continuous connection failures
 	if clashActive && cfg.Clash.Mode != "direct" && clashRuntimeErr != "" {
+		action := "open_clash"
+		msg := fmt.Sprintf("常规代理当前节点连续连接失败（%s），建议切换自动优选或其他节点", clashRuntimeErr)
+		if model.IsClashAutoSelected(cfg.Clash) {
+			action = "optimize_clash"
+			msg = fmt.Sprintf("常规代理节点连续连接异常（%s），可点击立即重新优选", clashRuntimeErr)
+		} else {
+			action = "switch_auto_clash"
+		}
 		warnings = append(warnings, HealthWarning{
 			ID:      "clash-runtime-err",
 			Level:   "warning",
 			Scope:   "clash",
-			Message: fmt.Sprintf("常规代理当前节点连续连接失败（%s），建议切换其他节点", clashRuntimeErr),
-			Action:  "open_clash",
+			Message: msg,
+			Action:  action,
 		})
 	}
 
@@ -1064,6 +1441,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	s.sampleSingBoxConnections(false)
 	genActiveNode := s.sb.ResolveActiveClashName(cfg.Clash.Nodes)
+	if genActiveNode == "" && model.IsClashAutoSelected(cfg.Clash) && cfg.Clash.AutoNodeName != "" {
+		genActiveNode = cfg.Clash.AutoNodeName
+	}
+	clashQuarantinedCount := s.ActiveClashQuarantinedNodeCount(cfg.Clash.Nodes, time.Now().Unix())
 	clashUsedBytes := s.sb.ResolveClashTrafficBytes()
 	clashUsedText := ""
 	if clashUsedBytes > 0 {
@@ -1096,8 +1477,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"system_proxy_managed":   sysManaged,
 		"system_proxy_port":      sysPort,
 		"local_clash_available":  s.findLocalClashPath() != "",
-		"clash_active_node":      genActiveNode,
-		"clash_local_used_bytes": clashUsedBytes,
+		"clash_active_node":       genActiveNode,
+		"clash_quarantined_count": clashQuarantinedCount,
+		"clash_local_used_bytes":  clashUsedBytes,
 		"clash_local_used_text":  clashUsedText,
 		"clash_sub_rule_count":   subRuleCount,
 		"clash_total_rule_count": totalRuleCount,
@@ -2432,7 +2814,16 @@ func (s *Server) handleClashToggle(w http.ResponseWriter, r *http.Request) {
 		s.disp.ClosePassthroughConnections()
 	}
 	if req.ActiveSubID != nil {
+		s.ClearClashQuarantine()
 		s.triggerAutoTransitAsync()
+		if updated.Clash.Enabled && updated.Clash.Mode != "direct" && model.IsClashAutoSelected(updated.Clash) {
+			s.triggerAutoClashAsync(false)
+		}
+	} else if (req.SelectedNodeID != nil || req.Enabled != nil || req.Mode != nil) &&
+		updated.Clash.Enabled && updated.Clash.Mode != "direct" && model.IsClashAutoSelected(updated.Clash) {
+		if req.SelectedNodeID != nil || updated.Clash.AutoNodeID == "" {
+			s.triggerAutoClashAsync(false)
+		}
 	}
 	// If unprivileged, also try applying system proxy on explicit user toggle.
 	if !s.privileged {
@@ -2854,9 +3245,11 @@ func (s *Server) handleClashSubscriptions(w http.ResponseWriter, r *http.Request
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
+		s.ClearClashQuarantine()
 		s.sb.CloseClashConnections()
 		s.disp.ClosePassthroughConnections()
 		s.triggerAutoTransitAsync()
+		s.triggerAutoClashAsync(false)
 
 		respSub := sub
 		respSub.Nodes = nil
@@ -2902,10 +3295,12 @@ func (s *Server) handleClashSubscriptions(w http.ResponseWriter, r *http.Request
 		}
 		_ = s.Reconcile()
 		if wasActive {
+			s.ClearClashQuarantine()
 			s.monitor.ClearAllRuntimeErrors()
 			s.sb.CloseClashConnections()
 			s.disp.ClosePassthroughConnections()
 			s.triggerAutoTransitAsync()
+			s.triggerAutoClashAsync(false)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
@@ -3078,6 +3473,7 @@ func (s *Server) refreshSubscriptionByID(ctx context.Context, subID string) (int
 			s.setLastError(err.Error())
 			return 0, http.StatusBadRequest, err
 		}
+		s.triggerAutoClashAsync(false)
 	}
 	return len(newNodes), http.StatusOK, nil
 }
@@ -3151,6 +3547,9 @@ func (s *Server) handleClashTest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.NodeID == "" {
+		s.ClearClashQuarantine()
+	}
 	now := time.Now().Format("15:04:05")
 	_, _ = s.store.Update(func(c *model.AppConfig) error {
 		for i := range c.Clash.Nodes {
@@ -3163,6 +3562,34 @@ func (s *Server) handleClashTest(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "latencies": latencies})
+}
+
+func (s *Server) handleOptimizeClash(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	snap := s.store.Snapshot()
+	if !model.IsClashAutoSelected(snap.Clash) {
+		if _, err := s.store.Update(func(c *model.AppConfig) error {
+			c.Clash.SelectedNodeID = model.ClashAutoNodeID
+			model.SyncActiveClashProfile(&c.Clash)
+			return nil
+		}); err == nil {
+			_ = s.Reconcile()
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
+	defer cancel()
+	res, err := s.optimizeAutoClash(ctx, true)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"result": res,
+	})
 }
 
 func (s *Server) fetchSubscriptionURL(ctx context.Context, rawURL string) (body, hdrName, userinfo string, err error) {
