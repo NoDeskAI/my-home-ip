@@ -5305,7 +5305,7 @@ export default function App() {
             <div className="space-y-2.5">
               {/* Top Row: Live Speed Waveform + Categorized Traffic Usage */}
               <div className="grid grid-cols-12 gap-2.5">
-                <Card className="col-span-12 lg:col-span-5">
+                <Card className="col-span-12 xl:col-span-5 min-w-0">
                   <CardContent className="p-3 space-y-2">
                     {(() => {
                       const scopeDownBps =
@@ -5334,12 +5334,12 @@ export default function App() {
                               : (monitorData?.total_down_bytes || 0) + (monitorData?.total_up_bytes || 0);
                       return (
                         <>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-medium text-muted-foreground">
+                          <div className="flex items-center justify-between gap-2 min-w-0">
+                            <span className="whitespace-nowrap truncate text-[11px] font-medium text-muted-foreground">
                               实时速率{" "}
                               <span className="font-mono text-[10px]">({formatBytes(scopeTotalBytes)})</span>
                             </span>
-                            <div className="inline-flex items-center rounded-md bg-muted p-0.5">
+                            <div className="inline-flex shrink-0 items-center rounded-md bg-muted p-0.5">
                               {(
                                 [
                                   ["all", "总流量"],
@@ -5389,38 +5389,46 @@ export default function App() {
                   </CardContent>
                 </Card>
 
-                <div className="col-span-12 lg:col-span-7 grid grid-cols-3 gap-2.5">
+                <div className="col-span-12 xl:col-span-7 grid grid-cols-3 gap-2.5">
                   {/* Card A: Residential Usage */}
-                  <Card>
-                    <CardContent className="p-3 flex h-full flex-col justify-between">
+                  <Card className="min-w-0">
+                    <CardContent className="p-3 flex h-full min-w-0 flex-col justify-between">
                       <div>
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[11px] text-muted-foreground">家宽累计用量</span>
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="whitespace-nowrap text-[11px] text-muted-foreground">家宽用量</span>
                           <Badge variant="success" className="px-1.5 py-0 font-mono text-[10px]">
                             {monitorData?.active_residential || 0} 活跃
                           </Badge>
                         </div>
-                        <div className="mt-1 text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                        <div className="mt-1 whitespace-nowrap text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
                           {formatBytes((monitorData?.res_down_bytes || 0) + (monitorData?.res_up_bytes || 0))}
                         </div>
                       </div>
-                      <div className="mt-1.5 space-y-0.5 text-[10.5px] text-muted-foreground font-mono tabular-nums">
-                        <div>
+                      <div className="mt-1.5 space-y-0.5 min-w-0 text-[10.5px] text-muted-foreground font-mono tabular-nums">
+                        <div
+                          className="whitespace-nowrap truncate"
+                          data-tip={`↓ ${formatBytes(monitorData?.res_down_bytes)} / ↑ ${formatBytes(monitorData?.res_up_bytes)}`}
+                          data-tip-overflow="true"
+                        >
                           ↓ {formatBytes(monitorData?.res_down_bytes)} / ↑ {formatBytes(monitorData?.res_up_bytes)}
                         </div>
-                        <div>
-                          累计命中 {pinnedHits} 次 ({pinnedRatio}%)
+                        <div
+                          className="whitespace-nowrap truncate"
+                          data-tip={`命中 ${pinnedHits} 次 (${pinnedRatio}%)`}
+                          data-tip-overflow="true"
+                        >
+                          命中 {pinnedHits} 次 ({pinnedRatio}%)
                         </div>
                       </div>
                     </CardContent>
                   </Card>
 
                   {/* Card B: General Clash Usage */}
-                  <Card>
-                    <CardContent className="p-3 flex h-full flex-col justify-between">
+                  <Card className="min-w-0">
+                    <CardContent className="p-3 flex h-full min-w-0 flex-col justify-between">
                       <div>
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[11px] text-muted-foreground">常规代理用量</span>
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="whitespace-nowrap text-[11px] text-muted-foreground">常规用量</span>
                           <Badge
                             variant="outline"
                             className="border-sky-500/30 bg-sky-500/10 px-1.5 py-0 font-mono text-[10px] text-sky-600 dark:text-sky-400"
@@ -5428,12 +5436,16 @@ export default function App() {
                             {monitorData?.active_proxy || 0} 活跃
                           </Badge>
                         </div>
-                        <div className="mt-1 text-lg font-bold font-mono tabular-nums text-sky-600 dark:text-sky-400">
+                        <div className="mt-1 whitespace-nowrap text-lg font-bold font-mono tabular-nums text-sky-600 dark:text-sky-400">
                           {formatBytes((monitorData?.proxy_down_bytes || 0) + (monitorData?.proxy_up_bytes || 0))}
                         </div>
                       </div>
-                      <div className="mt-1.5 space-y-0.5 text-[10.5px] text-muted-foreground">
-                        <div className="font-mono tabular-nums">
+                      <div className="mt-1.5 space-y-0.5 min-w-0 text-[10.5px] text-muted-foreground">
+                        <div
+                          className="whitespace-nowrap truncate font-mono tabular-nums"
+                          data-tip={`↓ ${formatBytes(monitorData?.proxy_down_bytes)} / ↑ ${formatBytes(monitorData?.proxy_up_bytes)}`}
+                          data-tip-overflow="true"
+                        >
                           ↓ {formatBytes(monitorData?.proxy_down_bytes)} / ↑ {formatBytes(monitorData?.proxy_up_bytes)}
                         </div>
                         <div
@@ -5448,28 +5460,28 @@ export default function App() {
                   </Card>
 
                   {/* Card C: Direct Usage & System Engine */}
-                  <Card>
-                    <CardContent className="p-3 flex h-full flex-col justify-between">
+                  <Card className="min-w-0">
+                    <CardContent className="p-3 flex h-full min-w-0 flex-col justify-between">
                       <div>
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[11px] text-muted-foreground">直连用量</span>
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="whitespace-nowrap text-[11px] text-muted-foreground">直连用量</span>
                           <Badge variant="outline" className="px-1.5 py-0 font-mono text-[10px]">
                             {monitorData?.active_direct || 0} 活跃
                           </Badge>
                         </div>
-                        <div className="mt-1 text-lg font-bold font-mono tabular-nums">
+                        <div className="mt-1 whitespace-nowrap text-lg font-bold font-mono tabular-nums">
                           {formatBytes((monitorData?.direct_down_bytes || 0) + (monitorData?.direct_up_bytes || 0))}
                         </div>
                       </div>
-                      <div className="mt-1.5 space-y-0.5 text-[10.5px] text-muted-foreground font-mono">
+                      <div className="mt-1.5 space-y-0.5 min-w-0 text-[10.5px] text-muted-foreground font-mono">
                         <div
-                          className={
+                          className={`whitespace-nowrap truncate ${
                             !status?.system_proxy_managed &&
                             !status?.tun_active &&
                             (status?.config.enabled || clash?.enabled)
                               ? "font-medium text-amber-600 dark:text-amber-400"
                               : ""
-                          }
+                          }`}
                         >
                           {status?.tun_active && status?.system_proxy_managed
                             ? `TUN + 系统代理 :${status.system_proxy_port}`
@@ -5479,11 +5491,20 @@ export default function App() {
                                 ? `系统代理 :${status.system_proxy_port}`
                                 : "流量未接管"}
                         </div>
-                        <div>
-                          {env?.physical_interface || (isWindows ? "Ethernet" : "en0")}
-                          {status?.tun_active ? " / TUN" : ""}
-                          {monitorData?.memory_bytes ? ` / 内存 ${formatBytes(monitorData.memory_bytes)}` : ""}
-                        </div>
+                        {(() => {
+                          const envLine = `${env?.physical_interface || (isWindows ? "Ethernet" : "en0")}${
+                            status?.tun_active ? " / TUN" : ""
+                          }${monitorData?.memory_bytes ? ` / 内存 ${formatBytes(monitorData.memory_bytes)}` : ""}`;
+                          return (
+                            <div
+                              className="whitespace-nowrap truncate"
+                              data-tip={envLine}
+                              data-tip-overflow="true"
+                            >
+                              {envLine}
+                            </div>
+                          );
+                        })()}
                       </div>
                     </CardContent>
                   </Card>
