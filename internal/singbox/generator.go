@@ -95,6 +95,7 @@ type Manager struct {
 	procDone          chan struct{}
 	lastHash          string
 	lastSelectID      string
+	lastClashTarget   string
 	lastResTransits   map[string]string
 	clashAPIPort      int
 	clashAPISecret    string
@@ -594,9 +595,9 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 				"type":                        "urltest",
 				"tag":                         "clash-auto",
 				"outbounds":                   clashNodeTags,
-				"url":                         "http://www.gstatic.com/generate_204",
-				"interval":                    "3m",
-				"tolerance":                   50,
+				"url":                         "https://cp.cloudflare.com/generate_204",
+				"interval":                    "1m",
+				"tolerance":                   35,
 				"idle_timeout":                "30m",
 				"interrupt_exist_connections": true,
 			},
@@ -2438,12 +2439,14 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 	}
 
 	if len(cfg.Clash.Nodes) > 0 {
-		m.syncClashSelectionLocked(cfg.Clash.SelectedNodeID, cfg.Clash.Nodes)
+		m.lastClashTarget = ""
+		m.syncClashSelectionLocked(cfg.Clash.SelectedNodeID, cfg.Clash.AutoNodeID, cfg.Clash.Nodes)
 		m.lastSelectID = cfg.Clash.SelectedNodeID
 		m.lastResTransits = map[string]string{}
 		m.syncResidentialTransitsLocked(cfg.Proxies, cfg.Clash.Nodes)
 	} else {
 		m.lastSelectID = ""
+		m.lastClashTarget = ""
 		m.lastResTransits = nil
 	}
 
@@ -2512,9 +2515,12 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 	}
 	newHash := string(raw) + "|" + env.PhysicalIPv4
 	if newHash == m.lastHash && alive {
-		if len(cfg.Clash.Nodes) > 0 && cfg.Clash.SelectedNodeID != m.lastSelectID {
-			if m.syncClashSelectionLocked(cfg.Clash.SelectedNodeID, cfg.Clash.Nodes) {
-				m.lastSelectID = cfg.Clash.SelectedNodeID
+		if len(cfg.Clash.Nodes) > 0 {
+			expectedTarget := resolveClashSelectorTarget(cfg.Clash.SelectedNodeID, cfg.Clash.AutoNodeID, cfg.Clash.Nodes)
+			if cfg.Clash.SelectedNodeID != m.lastSelectID || expectedTarget != m.lastClashTarget {
+				if m.syncClashSelectionLocked(cfg.Clash.SelectedNodeID, cfg.Clash.AutoNodeID, cfg.Clash.Nodes) {
+					m.lastSelectID = cfg.Clash.SelectedNodeID
+				}
 			}
 		}
 		if len(cfg.Clash.Nodes) > 0 {
@@ -3245,7 +3251,7 @@ func testClashNodeBatch(ctx context.Context, binPath, physNIC string, batch []mo
 			case <-ctx.Done():
 				return
 			}
-			lat := probeClashHTTP204(ctx, item.port)
+			lat := ProbeClashNodeHTTPS(ctx, "127.0.0.1:"+strconv.Itoa(item.port), "", "")
 			mu.Lock()
 			outMap[item.node.ID] = lat
 			mu.Unlock()
@@ -3260,6 +3266,207 @@ func testClashNodeBatch(ctx context.Context, binPath, physNIC string, batch []mo
 
 func probeClashHTTP204(ctx context.Context, localPort int) int64 {
 	return ProbeUnifiedDelaySOCKS5(ctx, "127.0.0.1:"+strconv.Itoa(localPort), "", "")
+}
+
+// ProbeClashNodeHTTPS measures true 1-RTT warm HTTPS delay over a real TLS 1.2/1.3 tunnel to Cloudflare
+// (https://cp.cloudflare.com/generate_204), rejecting "fake-alive" relay nodes that pass plain HTTP port 80
+// but drop/reset TLS handshakes or international HTTPS streams.
+func ProbeClashNodeHTTPS(ctx context.Context, socksAddr, username, password string) int64 {
+	warmMs, _, ok := ProbeHTTPSDelaySOCKS5Target(ctx, socksAddr, username, password, "cp.cloudflare.com", 443, "/generate_204", nil)
+	if !ok {
+		return -1
+	}
+	return warmMs
+}
+
+// ProbeHTTPSDelaySOCKS5Target executes a 2-request Keep-Alive HTTPS unified-delay probe over SOCKS5 with a real
+// TLS handshake and a strict 3.2s cold handshake+response ceiling. Returns (warmMs, coldMs, ok).
+func ProbeHTTPSDelaySOCKS5Target(ctx context.Context, socksAddr, username, password, targetHost string, targetPort int, targetPath string, customTLS *tls.Config) (int64, int64, bool) {
+	tStart := time.Now()
+	dialer := net.Dialer{Timeout: 3200 * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "tcp4", socksAddr)
+	if err != nil {
+		return -1, -1, false
+	}
+	defer conn.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
+
+	const maxColdDeadline = 3200 * time.Millisecond
+	_ = conn.SetDeadline(tStart.Add(maxColdDeadline))
+	br := bufio.NewReaderSize(conn, 4096)
+
+	// 1. SOCKS5 auth negotiation
+	if username != "" {
+		if len(username) > 255 || len(password) > 255 {
+			return -1, -1, false
+		}
+		if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+			return -1, -1, false
+		}
+		var methodRep [2]byte
+		if _, err := io.ReadFull(br, methodRep[:]); err != nil || methodRep[0] != 0x05 || methodRep[1] != 0x02 {
+			return -1, -1, false
+		}
+		authPkt := make([]byte, 0, 3+len(username)+len(password))
+		authPkt = append(authPkt, 0x01, byte(len(username)))
+		authPkt = append(authPkt, username...)
+		authPkt = append(authPkt, byte(len(password)))
+		authPkt = append(authPkt, password...)
+		if _, err := conn.Write(authPkt); err != nil {
+			return -1, -1, false
+		}
+		var authRep [2]byte
+		if _, err := io.ReadFull(br, authRep[:]); err != nil || authRep[0] != 0x01 || authRep[1] != 0x00 {
+			return -1, -1, false
+		}
+	} else {
+		if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			return -1, -1, false
+		}
+		var methodRep [2]byte
+		if _, err := io.ReadFull(br, methodRep[:]); err != nil || methodRep[0] != 0x05 || methodRep[1] != 0x00 {
+			return -1, -1, false
+		}
+	}
+
+	// 2. SOCKS5 CONNECT to targetHost:targetPort
+	reqPkt := make([]byte, 0, 7+len(targetHost))
+	reqPkt = append(reqPkt, 0x05, 0x01, 0x00)
+	if ip := net.ParseIP(targetHost); ip != nil && ip.To4() != nil {
+		reqPkt = append(reqPkt, 0x01)
+		reqPkt = append(reqPkt, ip.To4()...)
+	} else {
+		if len(targetHost) == 0 || len(targetHost) > 255 {
+			return -1, -1, false
+		}
+		reqPkt = append(reqPkt, 0x03, byte(len(targetHost)))
+		reqPkt = append(reqPkt, targetHost...)
+	}
+	reqPkt = append(reqPkt, byte(targetPort>>8), byte(targetPort&0xff))
+	if _, err := conn.Write(reqPkt); err != nil {
+		return -1, -1, false
+	}
+
+	var repHdr [4]byte
+	if _, err := io.ReadFull(br, repHdr[:]); err != nil || repHdr[0] != 0x05 || repHdr[1] != 0x00 {
+		return -1, -1, false
+	}
+	switch repHdr[3] {
+	case 0x01:
+		var skip [6]byte
+		if _, err := io.ReadFull(br, skip[:]); err != nil {
+			return -1, -1, false
+		}
+	case 0x04:
+		var skip [18]byte
+		if _, err := io.ReadFull(br, skip[:]); err != nil {
+			return -1, -1, false
+		}
+	case 0x03:
+		var dlen [1]byte
+		if _, err := io.ReadFull(br, dlen[:]); err != nil {
+			return -1, -1, false
+		}
+		skip := make([]byte, int(dlen[0])+2)
+		if _, err := io.ReadFull(br, skip); err != nil {
+			return -1, -1, false
+		}
+	default:
+		return -1, -1, false
+	}
+
+	// 3. Real TLS 1.2/1.3 handshake over the proxied stream (preserve any buffered bytes in br)
+	var tlsCfg *tls.Config
+	if customTLS != nil {
+		tlsCfg = customTLS.Clone()
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = targetHost
+		}
+	} else {
+		tlsCfg = &tls.Config{
+			ServerName: targetHost,
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"http/1.1"},
+		}
+	}
+	tlsConn := tls.Client(&bufferedConn{Conn: conn, r: br}, tlsCfg)
+	hCtx, hCancel := context.WithDeadline(ctx, tStart.Add(maxColdDeadline))
+	err = tlsConn.HandshakeContext(hCtx)
+	hCancel()
+	if err != nil {
+		return -1, -1, false
+	}
+
+	hostHdr := targetHost
+	if targetPort != 443 && targetPort != 80 {
+		hostHdr = net.JoinHostPort(targetHost, strconv.Itoa(targetPort))
+	}
+	if targetPath == "" {
+		targetPath = "/generate_204"
+	}
+	tlsBr := bufio.NewReaderSize(tlsConn, 4096)
+
+	// 4. Request #1: Cold end-to-end HTTPS validation within strict cold ceiling
+	req1Raw := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: curl/8.7.1\r\nConnection: keep-alive\r\n\r\n", targetPath, hostHdr)
+	if _, err := io.WriteString(tlsConn, req1Raw); err != nil {
+		return -1, -1, false
+	}
+	resp1, err := http.ReadResponse(tlsBr, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		return -1, -1, false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp1.Body, 64*1024))
+	_ = resp1.Body.Close()
+	coldMs := time.Since(tStart).Milliseconds()
+	if coldMs < 1 {
+		coldMs = 1
+	}
+	if (resp1.StatusCode != http.StatusNoContent && resp1.StatusCode != http.StatusOK) || coldMs > maxColdDeadline.Milliseconds() {
+		return -1, coldMs, false
+	}
+	if resp1.Close {
+		return fallbackColdEstimate(coldMs), coldMs, true
+	}
+
+	// 5. Request #2: True 1-RTT warm HTTPS round-trip over the established TLS session
+	_ = conn.SetDeadline(time.Now().Add(2000 * time.Millisecond))
+	req2Raw := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: curl/8.7.1\r\nConnection: close\r\n\r\n", targetPath, hostHdr)
+	tWarm := time.Now()
+	if _, err := io.WriteString(tlsConn, req2Raw); err != nil {
+		return -1, coldMs, false
+	}
+	resp2, err := http.ReadResponse(tlsBr, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		return -1, coldMs, false
+	}
+	warmMs := time.Since(tWarm).Milliseconds()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp2.Body, 64*1024))
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusNoContent && resp2.StatusCode != http.StatusOK {
+		return -1, coldMs, false
+	}
+	if warmMs < 1 {
+		warmMs = 1
+	}
+	return warmMs, coldMs, true
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (bc *bufferedConn) Read(p []byte) (int, error) {
+	return bc.r.Read(p)
 }
 
 // ProbeUnifiedDelaySOCKS5 measures Mihomo-style unified-delay (1-RTT warm HTTP 204 round-trip)
@@ -3474,19 +3681,40 @@ func (m *Manager) clashAPIRequestWithPortSecret(ctx context.Context, port int, s
 	return resp.StatusCode, data, nil
 }
 
-func (m *Manager) syncClashSelectionLocked(selectedID string, nodes []model.ClashNode) bool {
-	if m.clashAPIPort <= 0 || m.cmd == nil || m.cmd.Process == nil {
-		return false
-	}
-	genTarget := "clash-auto"
+func resolveClashSelectorTarget(selectedID, autoNodeID string, nodes []model.ClashNode) string {
 	if selectedID != "" && selectedID != model.ClashAutoNodeID {
 		for _, n := range nodes {
 			if n.ID == selectedID {
-				genTarget = clashNodeTag(n.ID)
-				break
+				return clashNodeTag(n.ID)
 			}
 		}
 	}
+	if autoNodeID != "" {
+		for _, n := range nodes {
+			if n.ID == autoNodeID {
+				return clashNodeTag(n.ID)
+			}
+		}
+	}
+	return "clash-auto"
+}
+
+// SyncClashSelection hot-switches the `clash-select` selector via clash_api without restarting sing-box.
+func (m *Manager) SyncClashSelection(selectedID, autoNodeID string, nodes []model.ClashNode) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ok := m.syncClashSelectionLocked(selectedID, autoNodeID, nodes)
+	if ok {
+		m.lastSelectID = selectedID
+	}
+	return ok
+}
+
+func (m *Manager) syncClashSelectionLocked(selectedID, autoNodeID string, nodes []model.ClashNode) bool {
+	if m.clashAPIPort <= 0 || m.cmd == nil || m.cmd.Process == nil {
+		return false
+	}
+	genTarget := resolveClashSelectorTarget(selectedID, autoNodeID, nodes)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
@@ -3506,7 +3734,11 @@ func (m *Manager) syncClashSelectionLocked(selectedID string, nodes []model.Clas
 		return false
 	}
 	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		m.lastClashTarget = genTarget
+		return true
+	}
+	return false
 }
 
 // SyncResidentialTransits hot-switches each auto-mode residential proxy's `res-transit-<id>` selector via clash_api.
@@ -4160,16 +4392,16 @@ func (m *Manager) CloseClashConnections() {
 	_, _, _ = m.clashAPIRequest(ctx, http.MethodDelete, "/connections", nil)
 }
 
-// ResolveActiveClashName queries clash_api to return the actual underlying node name currently selected for "clash-select".
-func (m *Manager) ResolveActiveClashName(nodes []model.ClashNode) string {
+// ResolveActiveClashNode queries clash_api to return the actual underlying node (ID and Name) currently selected for "clash-select".
+func (m *Manager) ResolveActiveClashNode(nodes []model.ClashNode) (string, string) {
 	if !m.Running() || len(nodes) == 0 {
-		return ""
+		return "", ""
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	code, data, err := m.clashAPIRequest(ctx, http.MethodGet, "/proxies", nil)
 	if err != nil || code != 200 {
-		return ""
+		return "", ""
 	}
 	var parsed struct {
 		Proxies map[string]struct {
@@ -4177,11 +4409,11 @@ func (m *Manager) ResolveActiveClashName(nodes []model.ClashNode) string {
 		} `json:"proxies"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		return ""
+		return "", ""
 	}
-	nameByTag := make(map[string]string, len(nodes))
+	nodeByTag := make(map[string]model.ClashNode, len(nodes))
 	for _, n := range nodes {
-		nameByTag[clashNodeTag(n.ID)] = n.Name
+		nodeByTag[clashNodeTag(n.ID)] = n
 	}
 	cur := "clash-select"
 	for i := 0; i < 6; i++ {
@@ -4191,7 +4423,22 @@ func (m *Manager) ResolveActiveClashName(nodes []model.ClashNode) string {
 		}
 		cur = info.Now
 	}
-	return nameByTag[cur]
+	if matched, ok := nodeByTag[cur]; ok {
+		return matched.ID, matched.Name
+	}
+	return "", ""
+}
+
+// ResolveActiveClashNodeID queries clash_api to return the underlying ClashNode.ID currently selected for "clash-select".
+func (m *Manager) ResolveActiveClashNodeID(nodes []model.ClashNode) string {
+	id, _ := m.ResolveActiveClashNode(nodes)
+	return id
+}
+
+// ResolveActiveClashName queries clash_api to return the actual underlying node name currently selected for "clash-select".
+func (m *Manager) ResolveActiveClashName(nodes []model.ClashNode) string {
+	_, name := m.ResolveActiveClashNode(nodes)
+	return name
 }
 
 // CloseConnectionByID closes a single active connection inside sing-box via clash_api.
@@ -4373,7 +4620,7 @@ func (m *Manager) TestClashNodesViaAPIStream(ctx context.Context, nodes []model.
 			case <-ctx.Done():
 				return
 			}
-			lat := ProbeUnifiedDelaySOCKS5(ctx, probeAddr, clashNodeTag(item.ID), secret)
+			lat := ProbeClashNodeHTTPS(ctx, probeAddr, clashNodeTag(item.ID), secret)
 			mu.Lock()
 			out[item.ID] = lat
 			mu.Unlock()
@@ -4384,4 +4631,403 @@ func (m *Manager) TestClashNodesViaAPIStream(ctx context.Context, nodes []model.
 	}
 	wg.Wait()
 	return out, true
+}
+
+// OptimalClashDecision holds the result of dual-HTTPS verification and scoring for Clash automatic node selection.
+type OptimalClashDecision struct {
+	Success       bool
+	WinnerNode    model.ClashNode
+	WinnerLatency int64
+	WinnerScore   int64
+	Switched      bool
+	TestedCount   int
+	Backups       []model.ClashNode
+	Latencies     map[string]int64
+	Error         string
+}
+
+// ClashAutoProbeFunc probes a candidate ClashNode during Stage 0 (Cloudflare HTTPS) or Stage 1 (Google HTTPS),
+// returning (warmMs, coldMs, ok).
+type ClashAutoProbeFunc func(ctx context.Context, node model.ClashNode, stage int) (int64, int64, bool)
+
+// SelectClashAutoCandidates deduplicates valid Clash nodes by `(protocol, server, port)`, skips non-proxy banner
+// items and quarantined nodes/endpoints (automatically lifting quarantine if every node was quarantined),
+// and ranks candidates up to maxCount with any non-quarantined incumbent placed first for hysteresis evaluation.
+func SelectClashAutoCandidates(incumbentID string, nodes []model.ClashNode, quarantined map[string]bool, maxCount int) []model.ClashNode {
+	if maxCount <= 0 {
+		maxCount = 64
+	}
+	build := func(ignoreQuarantine bool) []model.ClashNode {
+		type bucket struct {
+			node  model.ClashNode
+			score int
+		}
+		byEndpoint := map[string]bucket{}
+		var orderKeys []string
+
+		scoreNode := func(n model.ClashNode) int {
+			s := 0
+			if incumbentID != "" && n.ID == incumbentID {
+				s += 10000
+			}
+			if strings.EqualFold(n.Protocol, "hysteria2") || strings.EqualFold(n.Protocol, "vless") || strings.EqualFold(n.Protocol, "trojan") || strings.EqualFold(n.Protocol, "tuic") {
+				s += 50
+			}
+			if n.LatencyMs > 0 {
+				bonus := 220 - int(n.LatencyMs/5)
+				if bonus < 10 {
+					bonus = 10
+				}
+				s += bonus
+			} else if n.LatencyMs < 0 {
+				s -= 400
+			}
+			return s
+		}
+
+		for _, n := range nodes {
+			if strings.TrimSpace(n.Server) == "" || n.Port <= 0 || model.IsClashInfoBannerNode(n.Name) {
+				continue
+			}
+			epKey := model.ClashNodeEndpointKey(n)
+			if !ignoreQuarantine && len(quarantined) > 0 {
+				if quarantined[n.ID] || quarantined[epKey] {
+					continue
+				}
+			}
+			sc := scoreNode(n)
+			existing, exists := byEndpoint[epKey]
+			if !exists {
+				orderKeys = append(orderKeys, epKey)
+				byEndpoint[epKey] = bucket{node: n, score: sc}
+			} else if sc > existing.score {
+				byEndpoint[epKey] = bucket{node: n, score: sc}
+			}
+		}
+
+		list := make([]bucket, 0, len(orderKeys))
+		for _, k := range orderKeys {
+			list = append(list, byEndpoint[k])
+		}
+		sort.SliceStable(list, func(i, j int) bool {
+			return list[i].score > list[j].score
+		})
+		if len(list) > maxCount {
+			list = list[:maxCount]
+		}
+		out := make([]model.ClashNode, len(list))
+		for i := range list {
+			out[i] = list[i].node
+		}
+		return out
+	}
+
+	cands := build(false)
+	if len(cands) == 0 && len(quarantined) > 0 {
+		// Safety fallback: if a local Wi-Fi drop temporarily quarantined all endpoints, allow re-probing all nodes.
+		cands = build(true)
+	}
+	return cands
+}
+
+func clashColdHandshakePenalty(coldMs int64) int64 {
+	if coldMs <= 800 {
+		return 0
+	}
+	return (coldMs - 800) / 4
+}
+
+// EvaluateOptimalClashNodeWithProber runs two-stage dual-HTTPS verification (Stage 0: Cloudflare HTTPS;
+// Stage 1: Google HTTPS cross-check on top finalists) with cold-handshake stall penalties and anti-flap hysteresis.
+func EvaluateOptimalClashNodeWithProber(
+	ctx context.Context,
+	incumbentID string,
+	nodes []model.ClashNode,
+	quarantined map[string]bool,
+	maxCount int,
+	probe ClashAutoProbeFunc,
+) (OptimalClashDecision, error) {
+	if probe == nil {
+		return OptimalClashDecision{}, errors.New("probe function is nil")
+	}
+	incumbentQuarantined := incumbentID != "" && len(quarantined) > 0 && quarantined[incumbentID]
+	if !incumbentQuarantined && incumbentID != "" && len(quarantined) > 0 {
+		for _, n := range nodes {
+			if n.ID == incumbentID && quarantined[model.ClashNodeEndpointKey(n)] {
+				incumbentQuarantined = true
+				break
+			}
+		}
+	}
+	effIncumbentID := incumbentID
+	if incumbentQuarantined {
+		effIncumbentID = ""
+	}
+
+	candidates := SelectClashAutoCandidates(effIncumbentID, nodes, quarantined, maxCount)
+	if len(candidates) == 0 {
+		return OptimalClashDecision{}, errors.New("当前订阅没有可用于自动优选的节点")
+	}
+
+	type candEval struct {
+		node       model.ClashNode
+		s0OK       bool
+		s0Warm     int64
+		s0Cold     int64
+		s0PreScore int64
+		s1OK       bool
+		s1Warm     int64
+		s1Cold     int64
+		dualOK     bool
+		finalLat   int64
+		finalScore int64
+	}
+
+	evals := make([]candEval, len(candidates))
+	for i, c := range candidates {
+		evals[i].node = c
+	}
+
+	runStage0 := func(stageIdx int) int {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 10)
+		var passedMu sync.Mutex
+		passed := 0
+		for idx := range evals {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				pCtx, cancel := context.WithTimeout(ctx, 3600*time.Millisecond)
+				warm, cold, ok := probe(pCtx, evals[i].node, stageIdx)
+				cancel()
+				if ok && warm > 0 {
+					evals[i].s0OK = true
+					evals[i].s0Warm = warm
+					evals[i].s0Cold = cold
+					evals[i].s0PreScore = warm + clashColdHandshakePenalty(cold)
+					passedMu.Lock()
+					passed++
+					passedMu.Unlock()
+				}
+			}(idx)
+		}
+		wg.Wait()
+		return passed
+	}
+
+	usedFallbackStage := false
+	passedCount := runStage0(0)
+	if passedCount == 0 && ctx.Err() == nil {
+		// If Cloudflare HTTPS probe endpoint itself is blocked across all nodes, fall back to Google HTTPS (Stage 1).
+		usedFallbackStage = true
+		passedCount = runStage0(1)
+	}
+
+	latencies := make(map[string]int64, len(candidates))
+	for i := range evals {
+		if evals[i].s0OK {
+			latencies[evals[i].node.ID] = evals[i].s0Warm
+		} else {
+			latencies[evals[i].node.ID] = -1
+		}
+	}
+
+	if passedCount == 0 {
+		return OptimalClashDecision{
+			Success:     false,
+			TestedCount: len(candidates),
+			Latencies:   latencies,
+			Error:       fmt.Sprintf("已对 %d 个候选网关执行 HTTPS 真实探活，暂未找到可用节点", len(candidates)),
+		}, nil
+	}
+
+	survivorIdxs := make([]int, 0, passedCount)
+	incumbentEvalIdx := -1
+	for i := range evals {
+		if !evals[i].s0OK {
+			continue
+		}
+		survivorIdxs = append(survivorIdxs, i)
+		if effIncumbentID != "" && evals[i].node.ID == effIncumbentID {
+			incumbentEvalIdx = i
+		}
+	}
+	sort.SliceStable(survivorIdxs, func(i, j int) bool {
+		return evals[survivorIdxs[i]].s0PreScore < evals[survivorIdxs[j]].s0PreScore
+	})
+
+	// Stage 1: Cross-verify top 5 Stage-0 finalists (+ incumbent if alive) against the second HTTPS ecosystem
+	if !usedFallbackStage {
+		finalistSet := map[int]bool{}
+		var finalists []int
+		for _, idx := range survivorIdxs {
+			if len(finalists) >= 5 {
+				break
+			}
+			finalistSet[idx] = true
+			finalists = append(finalists, idx)
+		}
+		if incumbentEvalIdx >= 0 && !finalistSet[incumbentEvalIdx] {
+			finalistSet[incumbentEvalIdx] = true
+			finalists = append(finalists, incumbentEvalIdx)
+		}
+
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 6)
+		for _, fIdx := range finalists {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				pCtx, cancel := context.WithTimeout(ctx, 3400*time.Millisecond)
+				warm, cold, ok := probe(pCtx, evals[i].node, 1)
+				cancel()
+				if ok && warm > 0 {
+					evals[i].s1OK = true
+					evals[i].s1Warm = warm
+					evals[i].s1Cold = cold
+				}
+			}(fIdx)
+		}
+		wg.Wait()
+	}
+
+	for _, idx := range survivorIdxs {
+		ev := &evals[idx]
+		if ev.s1OK {
+			ev.dualOK = true
+			ev.finalLat = (ev.s0Warm + ev.s1Warm) / 2
+			if ev.finalLat < 1 {
+				ev.finalLat = 1
+			}
+			maxCold := ev.s0Cold
+			if ev.s1Cold > maxCold {
+				maxCold = ev.s1Cold
+			}
+			ev.finalScore = ev.finalLat + clashColdHandshakePenalty(maxCold)
+			latencies[ev.node.ID] = ev.finalLat
+		} else {
+			ev.dualOK = false
+			ev.finalLat = ev.s0Warm
+			if usedFallbackStage {
+				ev.finalScore = ev.s0PreScore
+			} else {
+				ev.finalScore = ev.s0PreScore + 450
+			}
+		}
+	}
+
+	sort.SliceStable(survivorIdxs, func(i, j int) bool {
+		a := &evals[survivorIdxs[i]]
+		b := &evals[survivorIdxs[j]]
+		if a.dualOK != b.dualOK {
+			return a.dualOK
+		}
+		return a.finalScore < b.finalScore
+	})
+
+	best := &evals[survivorIdxs[0]]
+	chosen := best
+	if incumbentEvalIdx >= 0 {
+		inc := &evals[incumbentEvalIdx]
+		if inc.dualOK == best.dualOK && ShouldKeepIncumbentTransit(effIncumbentID, inc.finalScore, best.node.ID, best.finalScore) {
+			chosen = inc
+		}
+	}
+
+	// Propagate measured gateway latencies to sibling nodes sharing the exact same (protocol, server, port)
+	epLatency := make(map[string]int64, len(evals))
+	for i := range evals {
+		epKey := model.ClashNodeEndpointKey(evals[i].node)
+		if evals[i].s0OK {
+			epLatency[epKey] = latencies[evals[i].node.ID]
+		} else {
+			epLatency[epKey] = -1
+		}
+	}
+	for _, n := range nodes {
+		if _, already := latencies[n.ID]; !already {
+			if lat, ok := epLatency[model.ClashNodeEndpointKey(n)]; ok {
+				latencies[n.ID] = lat
+			}
+		}
+	}
+
+	// Build up to 4 verified warm backup nodes on distinct gateway endpoints for <50ms instant runtime failover
+	chosenEP := model.ClashNodeEndpointKey(chosen.node)
+	seenBackupEP := map[string]bool{chosenEP: true}
+	var backups []model.ClashNode
+	for _, idx := range survivorIdxs {
+		cand := &evals[idx]
+		if cand.node.ID == chosen.node.ID {
+			continue
+		}
+		if best.dualOK && !cand.dualOK {
+			continue
+		}
+		ep := model.ClashNodeEndpointKey(cand.node)
+		if seenBackupEP[ep] {
+			continue
+		}
+		seenBackupEP[ep] = true
+		backups = append(backups, cand.node)
+		if len(backups) >= 4 {
+			break
+		}
+	}
+
+	return OptimalClashDecision{
+		Success:       true,
+		WinnerNode:    chosen.node,
+		WinnerLatency: chosen.finalLat,
+		WinnerScore:   chosen.finalScore,
+		Switched:      incumbentID != chosen.node.ID,
+		TestedCount:   len(candidates),
+		Backups:       backups,
+		Latencies:     latencies,
+	}, nil
+}
+
+// EvaluateOptimalClashNode probes candidate Clash nodes concurrently through the running sing-box `in-delay-probe`
+// loopback SOCKS5 channel using dual-HTTPS verification (Cloudflare + Google TLS 443) without interrupting traffic.
+func (m *Manager) EvaluateOptimalClashNode(ctx context.Context, incumbentID string, nodes []model.ClashNode, quarantined map[string]bool) (OptimalClashDecision, error) {
+	if !m.Running() {
+		return OptimalClashDecision{}, errors.New("代理内核尚未运行")
+	}
+	if len(nodes) == 0 {
+		return OptimalClashDecision{}, errors.New("当前订阅没有可用节点")
+	}
+	m.mu.Lock()
+	apiPort := m.clashAPIPort
+	secret := m.clashAPISecret
+	m.mu.Unlock()
+	if apiPort <= 0 || secret == "" {
+		return OptimalClashDecision{}, errors.New("测速通道尚未就绪")
+	}
+	probeAddr := fmt.Sprintf("127.0.0.1:%d", apiPort+1)
+	if tc, dErr := net.DialTimeout("tcp4", probeAddr, 250*time.Millisecond); dErr != nil {
+		return OptimalClashDecision{}, errors.New("本地测速通道不可达")
+	} else {
+		_ = tc.Close()
+	}
+
+	probeFn := func(pCtx context.Context, node model.ClashNode, stage int) (int64, int64, bool) {
+		cTag := clashNodeTag(node.ID)
+		if stage == 0 {
+			return ProbeHTTPSDelaySOCKS5Target(pCtx, probeAddr, cTag, secret, "cp.cloudflare.com", 443, "/generate_204", nil)
+		}
+		return ProbeHTTPSDelaySOCKS5Target(pCtx, probeAddr, cTag, secret, "www.gstatic.com", 443, "/generate_204", nil)
+	}
+	return EvaluateOptimalClashNodeWithProber(ctx, incumbentID, nodes, quarantined, 64, probeFn)
 }

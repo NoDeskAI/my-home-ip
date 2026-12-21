@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -6449,5 +6450,233 @@ proxies:
 		if out, cErr := exec.Command(sbBin, "--disable-color", "check", "-c", chkPath).CombinedOutput(); cErr != nil {
 			t.Fatalf("sing-box check failed: %s (%v)", string(out), cErr)
 		}
+	}
+}
+
+func TestSmartClashAutoHTTPSProbeAndFailover(t *testing.T) {
+	// 1. Real TLS 1.2/1.3 + HTTP/1.1 Keep-Alive SOCKS5 unified-delay probe & TLS-reset rejection
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer tlsSrv.Close()
+	tlsAddr := tlsSrv.Listener.Addr().(*net.TCPAddr)
+
+	socksLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksLn.Close()
+
+	go func() {
+		for {
+			client, aErr := socksLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var greet [3]byte
+				if _, rErr := io.ReadFull(c, greet[:]); rErr != nil || greet[0] != 0x05 {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x02})
+				var verULen [2]byte
+				if _, rErr := io.ReadFull(c, verULen[:]); rErr != nil {
+					return
+				}
+				uBuf := make([]byte, verULen[1])
+				_, _ = io.ReadFull(c, uBuf)
+				var pLen [1]byte
+				_, _ = io.ReadFull(c, pLen[:])
+				pBuf := make([]byte, pLen[0])
+				_, _ = io.ReadFull(c, pBuf)
+				if string(pBuf) != "sec-https" {
+					_, _ = c.Write([]byte{0x01, 0x01})
+					return
+				}
+				_, _ = c.Write([]byte{0x01, 0x00})
+
+				// Read SOCKS5 CONNECT header
+				var hdr [4]byte
+				if _, rErr := io.ReadFull(c, hdr[:]); rErr != nil {
+					return
+				}
+				switch hdr[3] {
+				case 0x01:
+					var skip [6]byte
+					_, _ = io.ReadFull(c, skip[:])
+				case 0x03:
+					var dlen [1]byte
+					_, _ = io.ReadFull(c, dlen[:])
+					skip := make([]byte, int(dlen[0])+2)
+					_, _ = io.ReadFull(c, skip)
+				default:
+					return
+				}
+
+				user := string(uBuf)
+				if user == "cnode-hk-reset" {
+					// Simulate broken HK relay that accepts SOCKS5/TCP but resets mid-TLS handshake
+					_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 1, 187})
+					var clientHello [16]byte
+					_, _ = c.Read(clientHello[:])
+					return
+				}
+
+				// Healthy node: simulate 120ms outer tunnel cold setup, then forward TLS bytes cleanly
+				time.Sleep(120 * time.Millisecond)
+				up, dErr := net.Dial("tcp4", fmt.Sprintf("127.0.0.1:%d", tlsAddr.Port))
+				if dErr != nil {
+					return
+				}
+				defer up.Close()
+				_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 1, 187})
+
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(up, c); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(c, up); done <- struct{}{} }()
+				<-done
+			}(client)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	clientTLS := &tls.Config{InsecureSkipVerify: true}
+
+	if _, _, ok := singbox.ProbeHTTPSDelaySOCKS5Target(ctx, socksLn.Addr().String(), "cnode-hk-reset", "sec-https", "cp.cloudflare.com", tlsAddr.Port, "/generate_204", clientTLS); ok {
+		t.Fatal("expected TLS-resetting HK node to be rejected by ProbeHTTPSDelaySOCKS5Target")
+	}
+
+	warmMs, coldMs, ok := singbox.ProbeHTTPSDelaySOCKS5Target(ctx, socksLn.Addr().String(), "cnode-us01", "sec-https", "cp.cloudflare.com", tlsAddr.Port, "/generate_204", clientTLS)
+	if !ok || warmMs < 12 || warmMs > 110 || coldMs < 120 {
+		t.Fatalf("expected healthy HTTPS warm RTT ~20ms and cold >=120ms, got ok=%v warm=%dms cold=%dms", ok, warmMs, coldMs)
+	}
+
+	// 2. Dual-HTTPS scoring, fake-alive rejection, cold-stall penalty, quarantine & anti-flap hysteresis
+	nodes := []model.ClashNode{
+		{ID: "cnode-banner", Name: "剩余流量：88.5 GB", Protocol: "vless", Server: "info.example.com", Port: 443},
+		{ID: "cnode-hk1", Name: "🇭🇰香港高速01|BGP", Protocol: "vless", Server: "hk1.example.com", Port: 443, LatencyMs: 48},
+		{ID: "cnode-hk-lossy", Name: "🇭🇰香港高速02|丢包", Protocol: "vless", Server: "hk2.example.com", Port: 443, LatencyMs: 55},
+		{ID: "cnode-sg1", Name: "🇸🇬新加坡高速01", Protocol: "vless", Server: "sg-shared.example.com", Port: 443, LatencyMs: 70},
+		{ID: "cnode-sg2-dup", Name: "🇸🇬新加坡高速02", Protocol: "vless", Server: "sg-shared.example.com", Port: 443, LatencyMs: 72},
+		{ID: "cnode-us1", Name: "🇺🇸美国01|流媒体|0.1x", Protocol: "hysteria2", Server: "us1.example.com", Port: 443, LatencyMs: 175},
+	}
+
+	mockProber := func(_ context.Context, n model.ClashNode, stage int) (int64, int64, bool) {
+		switch n.ID {
+		case "cnode-hk1":
+			// Fake-alive node: fails Cloudflare HTTPS (stage 0), would have passed Google (stage 1)
+			if stage == 0 {
+				return -1, -1, false
+			}
+			return 45, 120, true
+		case "cnode-hk-lossy":
+			// Packet-lossy node: 55ms warm RTT, but 2800ms cold TCP/TLS retransmission stall (+500ms penalty)
+			return 55, 2800, true
+		case "cnode-sg1", "cnode-sg2-dup":
+			return 72, 260, true
+		case "cnode-us1":
+			return 165, 380, true
+		default:
+			return -1, -1, false
+		}
+	}
+
+	dec, err := singbox.EvaluateOptimalClashNodeWithProber(ctx, "cnode-hk1", nodes, nil, 28, mockProber)
+	if err != nil || !dec.Success {
+		t.Fatalf("EvaluateOptimalClashNodeWithProber failed: %v / %+v", err, dec)
+	}
+	if dec.WinnerNode.ID != "cnode-sg1" && dec.WinnerNode.ID != "cnode-sg2-dup" {
+		t.Fatalf("expected clean SG node to beat fake-alive HK1 and cold-stalled HK2, got winner=%+v", dec.WinnerNode)
+	}
+	if dec.Latencies["cnode-hk1"] != -1 {
+		t.Fatalf("expected fake-alive cnode-hk1 latency=-1, got %d", dec.Latencies["cnode-hk1"])
+	}
+	if len(dec.Backups) == 0 || dec.Backups[0].ID != "cnode-us1" {
+		t.Fatalf("expected clean cnode-us1 ranked #1 in warm Backups ahead of cold-stalled HK2, got %+v", dec.Backups)
+	}
+
+	// Anti-flap hysteresis: healthy incumbent cnode-sg1 (72ms) should NOT switch to a marginal 60ms node (<35ms diff)
+	nodesWithMarginal := append(append([]model.ClashNode(nil), nodes...), model.ClashNode{
+		ID: "cnode-tw1", Name: "🇨🇳台湾高速01", Protocol: "vless", Server: "tw1.example.com", Port: 443,
+	})
+	decHyst, err := singbox.EvaluateOptimalClashNodeWithProber(ctx, dec.WinnerNode.ID, nodesWithMarginal, nil, 28, func(c context.Context, n model.ClashNode, stage int) (int64, int64, bool) {
+		if n.ID == "cnode-tw1" {
+			return 60, 240, true
+		}
+		return mockProber(c, n, stage)
+	})
+	if err != nil || !decHyst.Success || decHyst.Switched || decHyst.WinnerNode.ID != dec.WinnerNode.ID {
+		t.Fatalf("expected hysteresis to keep incumbent %s over marginal 60ms challenger, got %+v", dec.WinnerNode.ID, decHyst)
+	}
+
+	// 3. Server gateway quarantine (isolates both cnode-sg1 AND sibling cnode-sg2-dup sharing sg-shared.example.com:443)
+	store, err := model.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := daemon.NewServer(store, "", t.TempDir())
+	srv.QuarantineClashNode("cnode-sg1", nodes)
+	if qCnt := srv.ActiveClashQuarantinedNodeCount(nodes, time.Now().Unix()); qCnt != 2 {
+		t.Fatalf("expected quarantining cnode-sg1 to isolate both sibling nodes on sg-shared.example.com:443 (count=2), got %d", qCnt)
+	}
+	qMap := srv.ActiveClashQuarantineMap(time.Now().Unix())
+	decAfterQ, err := singbox.EvaluateOptimalClashNodeWithProber(ctx, "cnode-sg1", nodes, qMap, 28, mockProber)
+	if err != nil || !decAfterQ.Success || decAfterQ.WinnerNode.ID != "cnode-us1" {
+		t.Fatalf("expected quarantine on sg-shared.example.com:443 to fail over cleanly to cnode-us1, got %+v (err=%v)", decAfterQ, err)
+	}
+
+	// Safety valve: if ALL nodes are temporarily quarantined (e.g. brief local Wi-Fi drop), candidates are still probed
+	srv.QuarantineClashNode("cnode-hk1", nodes)
+	srv.QuarantineClashNode("cnode-hk-lossy", nodes)
+	srv.QuarantineClashNode("cnode-us1", nodes)
+	allQ := srv.ActiveClashQuarantineMap(time.Now().Unix())
+	candsSafety := singbox.SelectClashAutoCandidates("", nodes, allQ, 28)
+	if len(candsSafety) == 0 {
+		t.Fatal("expected safety fallback to lift quarantine when 100% of gateways were quarantined")
+	}
+
+	// 4. Verify mutating AutoNodeID / AutoNodeName / AutoLatencyMs keeps sing-box-runtime.json byte-identical
+	cfg := model.DefaultConfig()
+	cfg.Clash.Enabled = true
+	cfg.Clash.Mode = "rule"
+	cfg.Clash.SelectedNodeID = model.ClashAutoNodeID
+	parsed, _, _, _, pErr := model.ParseClashSubscriptionFull(`
+proxies:
+  - name: "SG-01"
+    type: socks5
+    server: 198.51.100.31
+    port: 1080
+  - name: "US-01"
+    type: socks5
+    server: 198.51.100.32
+    port: 1080
+`, "sub-smart")
+	if pErr != nil {
+		t.Fatal(pErr)
+	}
+	cfg.Clash.Nodes = parsed
+	workDir := t.TempDir()
+	env := netenv.EnvironmentSnapshot{PhysicalInterface: "en0"}
+	sb1, err := singbox.BuildConfigWithWorkDir(cfg, env, false, 24801, 24803, "sec-smart", "", workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw1, _ := json.MarshalIndent(sb1, "", "  ")
+
+	cfg2 := cfg
+	cfg2.Clash.AutoNodeID = parsed[1].ID
+	cfg2.Clash.AutoNodeName = parsed[1].Name
+	cfg2.Clash.AutoLatencyMs = 165
+	cfg2.Clash.AutoCheckedAt = "16:35:00"
+	sb2, err := singbox.BuildConfigWithWorkDir(cfg2, env, false, 24801, 24803, "sec-smart", "", workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, _ := json.MarshalIndent(sb2, "", "  ")
+	if string(raw1) != string(raw2) {
+		t.Fatal("expected AutoNodeID/AutoLatencyMs updates NOT to alter sing-box-runtime.json hash")
 	}
 }

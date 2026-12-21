@@ -123,6 +123,10 @@ export interface ClashSubscription {
   expire_text?: string;
   node_count: number;
   selected_node_id?: string;
+  auto_node_id?: string;
+  auto_node_name?: string;
+  auto_latency_ms?: number;
+  auto_checked_at?: string;
 }
 
 export interface ClashConfig {
@@ -132,6 +136,10 @@ export interface ClashConfig {
   set_system_proxy: boolean;
   active_sub_id?: string;
   selected_node_id: string;
+  auto_node_id?: string;
+  auto_node_name?: string;
+  auto_latency_ms?: number;
+  auto_checked_at?: string;
   subscriptions: ClashSubscription[];
   nodes: ClashNode[];
   custom_rules: ClashCustomRule[];
@@ -320,6 +328,8 @@ export interface HealthWarning {
     | "enable_sysproxy"
     | "switch_auto_transit"
     | "optimize_transit"
+    | "switch_auto_clash"
+    | "optimize_clash"
     | "test_proxy"
     | "open_clash"
     | "retry_tun"
@@ -339,6 +349,7 @@ export interface StatusResponse {
   system_proxy_port?: number;
   local_clash_available: boolean;
   clash_active_node?: string;
+  clash_quarantined_count?: number;
   clash_local_used_bytes?: number;
   clash_local_used_text?: string;
   clash_sub_rule_count?: number;
