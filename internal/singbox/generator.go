@@ -4382,6 +4382,75 @@ func EvaluateOptimalClashTransit(ctx context.Context, binPath, physNIC string, p
 	}, nil
 }
 
+// ShouldSeverOnClashSwitch reports whether a kernel connection's outbound chain traverses
+// the general Clash selector ("clash-select" / "clash-auto") or a specific failed Clash node ID,
+// sparing direct traffic, corporate VPN tunnels, and residential proxies on independent transits.
+func ShouldSeverOnClashSwitch(chains []string, failedNodeID string) bool {
+	failedTag := ""
+	if trimmed := strings.TrimSpace(failedNodeID); trimmed != "" {
+		failedTag = clashNodeTag(trimmed)
+	}
+	for _, ch := range chains {
+		if ch == "clash-select" || ch == "clash-auto" {
+			return true
+		}
+		if failedTag != "" && ch == failedTag {
+			return true
+		}
+	}
+	return false
+}
+
+// CloseClashSelectorConnections selectively closes active connections traversing `clash-select` / `clash-auto`
+// (or a specific failed Clash node) without interrupting independent residential long connections, direct downloads, or VPN tunnels.
+func (m *Manager) CloseClashSelectorConnections(failedNodeID string) int {
+	if !m.Running() {
+		return 0
+	}
+	snap, ok := m.ActiveConnectionsSnapshot()
+	if !ok {
+		return 0
+	}
+	var targetIDs []string
+	for _, c := range snap.Connections {
+		if strings.TrimSpace(c.ID) == "" {
+			continue
+		}
+		if ShouldSeverOnClashSwitch(c.Chains, failedNodeID) {
+			targetIDs = append(targetIDs, strings.TrimSpace(c.ID))
+		}
+	}
+	if len(targetIDs) == 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	var closedMu sync.Mutex
+	closed := 0
+	for _, cid := range targetIDs {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			code, _, err := m.clashAPIRequest(ctx, http.MethodDelete, "/connections/"+url.PathEscape(id), nil)
+			if err == nil && code >= 200 && code < 300 {
+				closedMu.Lock()
+				closed++
+				closedMu.Unlock()
+			}
+		}(cid)
+	}
+	wg.Wait()
+	return closed
+}
+
 // CloseClashConnections severs active connections inside sing-box so Chrome immediately uses a newly chosen node/mode.
 func (m *Manager) CloseClashConnections() {
 	if !m.Running() {
@@ -4670,7 +4739,7 @@ func SelectClashAutoCandidates(incumbentID string, nodes []model.ClashNode, quar
 			if incumbentID != "" && n.ID == incumbentID {
 				s += 10000
 			}
-			if strings.EqualFold(n.Protocol, "hysteria2") || strings.EqualFold(n.Protocol, "vless") || strings.EqualFold(n.Protocol, "trojan") || strings.EqualFold(n.Protocol, "tuic") {
+			if strings.EqualFold(n.Protocol, "hysteria2") || strings.EqualFold(n.Protocol, "vless") || strings.EqualFold(n.Protocol, "trojan") || strings.EqualFold(n.Protocol, "tuic") || strings.EqualFold(n.Protocol, "anytls") {
 				s += 50
 			}
 			if n.LatencyMs > 0 {

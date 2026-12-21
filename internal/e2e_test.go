@@ -6679,4 +6679,29 @@ proxies:
 	if string(raw1) != string(raw2) {
 		t.Fatal("expected AutoNodeID/AutoLatencyMs updates NOT to alter sing-box-runtime.json hash")
 	}
+
+	// 5. Verify surgical Clash connection severing spares independent residential transits, direct traffic, and VPN
+	if !singbox.ShouldSeverOnClashSwitch([]string{"cnode-hk1", "clash-select"}, "cnode-hk1") {
+		t.Fatal("expected clash-select connection to be severed on Clash failover")
+	}
+	if !singbox.ShouldSeverOnClashSwitch([]string{"cnode-hk1", "res-transit-p1"}, "cnode-hk1") {
+		t.Fatal("expected residential transit pinned to the failed cnode-hk1 gateway to be severed")
+	}
+	if singbox.ShouldSeverOnClashSwitch([]string{"cnode-us1", "res-transit-p1", "out-p1"}, "cnode-hk1") {
+		t.Fatal("expected residential connection on healthy independent transit cnode-us1 NOT to be severed")
+	}
+	if singbox.ShouldSeverOnClashSwitch([]string{"direct-nic", "out-p2"}, "cnode-hk1") ||
+		singbox.ShouldSeverOnClashSwitch([]string{"direct-vpn-utun5"}, "cnode-hk1") {
+		t.Fatal("expected direct-nic and VPN connections NOT to be severed on Clash failover")
+	}
+
+	// 6. Verify anytls protocol receives modern multiplexed candidate priority ahead of plain socks/http
+	anytlsVsSocks := []model.ClashNode{
+		{ID: "cnode-socks", Name: "HK-SOCKS", Protocol: "socks", Server: "198.51.100.41", Port: 1080},
+		{ID: "cnode-anytls", Name: "HK-AnyTLS", Protocol: "anytls", Server: "198.51.100.42", Port: 443},
+	}
+	rankedCands := singbox.SelectClashAutoCandidates("", anytlsVsSocks, nil, 1)
+	if len(rankedCands) != 1 || rankedCands[0].ID != "cnode-anytls" {
+		t.Fatalf("expected anytls node ranked ahead of plain socks node, got %+v", rankedCands)
+	}
 }

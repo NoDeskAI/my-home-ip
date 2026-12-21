@@ -2441,7 +2441,7 @@ export default function App() {
     }
   };
 
-  const currentUpdateVer = updateInfo?.current_version || status?.version || "2.3.11";
+  const currentUpdateVer = updateInfo?.current_version || status?.version || "2.3.12";
   const availableReleases = updateInfo?.releases || [];
   const hasCurrentInReleases = useMemo(
     () => availableReleases.some((r) => r.version === currentUpdateVer),
@@ -3046,20 +3046,38 @@ export default function App() {
   const pinnedRatio = totalHits > 0 ? Math.round((pinnedHits / totalHits) * 100) : 0;
 
   const healthWarnings = status?.health_warnings || [];
-  const hasEngineError = healthWarnings.some((w) => w.scope === "engine");
-  const hasSysProxyIssue = healthWarnings.some((w) => w.scope === "system_proxy");
-  const hasResError = healthWarnings.some((w) => w.scope === "residential");
-  const hasClashError = healthWarnings.some((w) => w.scope === "clash");
-  const primaryHealthWarn: HealthWarning | null =
-    healthWarnings[0] ||
-    (status?.last_error
-      ? {
+  const engineWarnings = healthWarnings.filter((w) => w.scope === "engine");
+  const sysProxyWarnings = healthWarnings.filter((w) => w.scope === "system_proxy");
+  const resWarnings = healthWarnings.filter((w) => w.scope === "residential");
+  const clashWarnings = healthWarnings.filter((w) => w.scope === "clash");
+  const tunWarnings = healthWarnings.filter((w) => w.scope === "tun");
+
+  const hasEngineError = engineWarnings.length > 0;
+  const hasSysProxyIssue = sysProxyWarnings.length > 0;
+  const hasResError = resWarnings.length > 0;
+  const hasClashError = clashWarnings.length > 0;
+
+  // Node connectivity warnings for General Proxy ("clash") and Residential Lock ("residential")
+  // live directly on their bottom-left status cards via hover tooltips rather than top notify banners.
+  const bannerHealthWarnings: HealthWarning[] = (() => {
+    const globalWarns = healthWarnings.filter(
+      (w) => w.scope !== "residential" && w.scope !== "clash"
+    );
+    if (globalWarns.length > 0) {
+      return globalWarns;
+    }
+    if (healthWarnings.length === 0 && status?.last_error) {
+      return [
+        {
           id: "legacy-last-error",
           level: status.singbox_running ? "warning" : "error",
           scope: "engine",
           message: status.last_error,
-        }
-      : null);
+        },
+      ];
+    }
+    return [];
+  })();
 
   const getHealthActionLabel = (w: HealthWarning): string | null => {
     switch (w.action) {
@@ -3174,7 +3192,7 @@ export default function App() {
                 data-tip-desc="点击查看更新说明并一键完成升级"
                 className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 hover:bg-emerald-500/25 dark:text-emerald-400 transition-colors cursor-pointer"
               >
-                <span>v{status?.version || "2.3.11"}</span>
+                <span>v{status?.version || "2.3.12"}</span>
                 <ArrowUp className="h-2.5 w-2.5 stroke-[2.5]" />
               </button>
             ) : (
@@ -3186,7 +3204,7 @@ export default function App() {
                 data-tip-desc="点击检查 GitHub Release 新版本"
                 className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:bg-muted/80 hover:text-foreground transition-colors cursor-pointer"
               >
-                v{status?.version || "2.3.11"}
+                v{status?.version || "2.3.12"}
               </button>
             )}
           </div>
@@ -3320,95 +3338,185 @@ export default function App() {
             <Card className="shadow-none">
               <CardContent className="p-2.5 divide-y divide-border">
                 {/* Outbound 1: General Proxy */}
-                <div className="space-y-0.5 pb-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`h-2 w-2 rounded-full shrink-0 ${
-                          !(clash?.enabled && clashNodes.length > 0)
-                            ? "bg-zinc-400/50"
-                            : hasEngineError
-                              ? "bg-rose-500"
-                              : hasSysProxyIssue || hasClashError
-                                ? "bg-amber-500"
-                                : "bg-emerald-500"
+                {(() => {
+                  const clashEnabledWithNodes = Boolean(clash?.enabled && clashNodes.length > 0);
+                  const clashHoverTitle = !clashEnabledWithNodes
+                    ? undefined
+                    : hasEngineError
+                      ? "代理内核未运行"
+                      : hasSysProxyIssue
+                        ? "本机流量尚未接管"
+                        : hasClashError
+                          ? "常规代理节点连接异常"
+                          : undefined;
+                  const clashHoverDesc = !clashEnabledWithNodes
+                    ? undefined
+                    : hasEngineError
+                      ? engineWarnings.map((w) => w.message).join("\n")
+                      : hasSysProxyIssue
+                        ? sysProxyWarnings.map((w) => w.message).join("\n")
+                        : hasClashError
+                          ? clashWarnings.map((w) => w.message).join("\n")
+                          : undefined;
+                  const clashNormalSubtitle = `${modeLabel(clashMode)} / ${clashSelectedNodeName}`;
+                  return (
+                    <div
+                      className="space-y-0.5 pb-2"
+                      data-tip={clashHoverTitle}
+                      data-tip-desc={clashHoverDesc || undefined}
+                      data-tip-side={clashHoverTitle ? "top" : undefined}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`h-2 w-2 rounded-full shrink-0 ${
+                              !clashEnabledWithNodes
+                                ? "bg-zinc-400/50"
+                                : hasEngineError
+                                  ? "bg-rose-500"
+                                  : hasSysProxyIssue || hasClashError
+                                    ? "bg-amber-500"
+                                    : "bg-emerald-500"
+                            }`}
+                          />
+                          <span className="text-xs font-semibold truncate">常规代理</span>
+                        </div>
+                        <span data-no-tip="true" className="inline-flex shrink-0">
+                          <Switch
+                            checked={!!clash?.enabled}
+                            disabled={clashNodes.length === 0}
+                            onCheckedChange={handleToggleClashEnabled}
+                            aria-label="常规代理"
+                          />
+                        </span>
+                      </div>
+                      <div
+                        onClick={
+                          clashEnabledWithNodes && hasClashError
+                            ? () => {
+                                if (activeNav !== "clash") {
+                                  setActiveNav("clash");
+                                }
+                                if (clashSelectedId === "__auto__") {
+                                  void handleOptimizeAutoClash();
+                                }
+                              }
+                            : undefined
+                        }
+                        data-tip={!clashHoverTitle && clashEnabledWithNodes ? clashNormalSubtitle : undefined}
+                        data-tip-overflow={!clashHoverTitle && clashEnabledWithNodes ? "true" : undefined}
+                        className={`pl-4 text-[10.5px] truncate ${
+                          clashEnabledWithNodes && hasEngineError
+                            ? "text-rose-600 dark:text-rose-400"
+                            : clashEnabledWithNodes && (hasSysProxyIssue || hasClashError)
+                              ? `text-amber-600 dark:text-amber-400${
+                                  hasClashError
+                                    ? " cursor-pointer hover:underline underline-offset-2"
+                                    : ""
+                                }`
+                              : "text-muted-foreground"
                         }`}
-                      />
-                      <span className="text-xs font-semibold truncate">常规代理</span>
+                      >
+                        {clashEnabledWithNodes
+                          ? hasEngineError
+                            ? "内核未运行"
+                            : hasSysProxyIssue
+                              ? "流量未接管"
+                              : hasClashError
+                                ? "节点连接异常"
+                                : clashNormalSubtitle
+                          : clashNodes.length === 0
+                            ? "未导入订阅"
+                            : "已关闭"}
+                      </div>
                     </div>
-                    <Switch
-                      checked={!!clash?.enabled}
-                      disabled={clashNodes.length === 0}
-                      onCheckedChange={handleToggleClashEnabled}
-                      aria-label="常规代理"
-                    />
-                  </div>
-                  <div
-                    className={`pl-4 text-[10.5px] truncate ${
-                      clash?.enabled && clashNodes.length > 0 && hasEngineError
-                        ? "text-rose-600 dark:text-rose-400"
-                        : clash?.enabled && clashNodes.length > 0 && (hasSysProxyIssue || hasClashError)
-                          ? "text-amber-600 dark:text-amber-400"
-                          : "text-muted-foreground"
-                    }`}
-                  >
-                    {clash?.enabled && clashNodes.length > 0
-                      ? hasEngineError
-                        ? "内核未运行"
-                        : hasSysProxyIssue
-                          ? "流量未接管"
-                          : hasClashError
-                            ? "节点连接异常"
-                            : `${modeLabel(clashMode)} / ${clashSelectedNodeName}`
-                      : clashNodes.length === 0
-                        ? "未导入订阅"
-                        : "已关闭"}
-                  </div>
-                </div>
+                  );
+                })()}
 
                 {/* Outbound 2: Residential Series */}
-                <div className="space-y-0.5 pt-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`h-2 w-2 rounded-full shrink-0 ${
-                          !(status?.config.enabled && enabledSeriesCount > 0)
-                            ? "bg-zinc-400/50"
-                            : hasEngineError || hasResError
-                              ? "bg-rose-500"
-                              : hasSysProxyIssue
-                                ? "bg-amber-500"
-                                : "bg-emerald-500"
+                {(() => {
+                  const resEnabled = Boolean(status?.config.enabled);
+                  const resHoverTitle = !resEnabled
+                    ? undefined
+                    : hasEngineError
+                      ? "代理内核未运行"
+                      : hasResError
+                        ? resWarnings.length > 1
+                          ? `家宽节点连接异常（${resWarnings.length} 个节点）`
+                          : "家宽节点连接异常"
+                        : hasSysProxyIssue
+                          ? "本机流量尚未接管"
+                          : undefined;
+                  const resHoverDesc = !resEnabled
+                    ? undefined
+                    : hasEngineError
+                      ? engineWarnings.map((w) => w.message).join("\n")
+                      : hasResError
+                        ? resWarnings.map((w) => w.message).join("\n")
+                        : hasSysProxyIssue
+                          ? sysProxyWarnings.map((w) => w.message).join("\n")
+                          : undefined;
+                  return (
+                    <div
+                      className="space-y-0.5 pt-2"
+                      data-tip={resHoverTitle}
+                      data-tip-desc={resHoverDesc || undefined}
+                      data-tip-side={resHoverTitle ? "top" : undefined}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`h-2 w-2 rounded-full shrink-0 ${
+                              !(resEnabled && enabledSeriesCount > 0)
+                                ? "bg-zinc-400/50"
+                                : hasEngineError || hasResError
+                                  ? "bg-rose-500"
+                                  : hasSysProxyIssue
+                                    ? "bg-amber-500"
+                                    : "bg-emerald-500"
+                            }`}
+                          />
+                          <span className="text-xs font-semibold truncate">家宽锁定</span>
+                        </div>
+                        <span data-no-tip="true" className="inline-flex shrink-0">
+                          <Switch
+                            checked={resEnabled}
+                            onCheckedChange={handleToggleMaster}
+                            aria-label="家宽锁定"
+                          />
+                        </span>
+                      </div>
+                      <div
+                        onClick={
+                          resEnabled && hasResError && activeNav !== "nodes"
+                            ? () => setActiveNav("nodes")
+                            : undefined
+                        }
+                        className={`pl-4 text-[10.5px] truncate ${
+                          resEnabled && (hasEngineError || hasResError)
+                            ? `text-rose-600 dark:text-rose-400${
+                                hasResError && activeNav !== "nodes"
+                                  ? " cursor-pointer hover:underline underline-offset-2"
+                                  : ""
+                              }`
+                            : resEnabled && hasSysProxyIssue
+                              ? "text-amber-600 dark:text-amber-400"
+                              : "text-muted-foreground"
                         }`}
-                      />
-                      <span className="text-xs font-semibold truncate">家宽锁定</span>
+                      >
+                        {resEnabled
+                          ? hasEngineError
+                            ? "内核未运行"
+                            : hasResError
+                              ? "节点连接异常"
+                              : hasSysProxyIssue
+                                ? "流量未接管"
+                                : `${enabledSeriesCount} 个模板生效`
+                          : "已关闭"}
+                      </div>
                     </div>
-                    <Switch
-                      checked={!!status?.config.enabled}
-                      onCheckedChange={handleToggleMaster}
-                      aria-label="家宽锁定"
-                    />
-                  </div>
-                  <div
-                    className={`pl-4 text-[10.5px] truncate ${
-                      status?.config.enabled && (hasEngineError || hasResError)
-                        ? "text-rose-600 dark:text-rose-400"
-                        : status?.config.enabled && hasSysProxyIssue
-                          ? "text-amber-600 dark:text-amber-400"
-                          : "text-muted-foreground"
-                    }`}
-                  >
-                    {status?.config.enabled
-                      ? hasEngineError
-                        ? "内核未运行"
-                        : hasResError
-                          ? "节点连接异常"
-                          : hasSysProxyIssue
-                            ? "流量未接管"
-                            : `${enabledSeriesCount} 个模板生效`
-                      : "已关闭"}
-                  </div>
-                </div>
+                  );
+                })()}
               </CardContent>
             </Card>
           </div>
@@ -3422,8 +3530,16 @@ export default function App() {
                   const sysProxyWant = clash?.set_system_proxy ?? true;
                   const sysProxyActive = Boolean(status?.system_proxy_managed);
                   const sysPort = status?.system_proxy_port || status?.config.dispatcher_port || 21900;
+                  const sysHoverDesc = hasSysProxyIssue
+                    ? sysProxyWarnings.map((w) => w.message).join("\n")
+                    : undefined;
                   return (
-                    <div className="space-y-0.5 pb-2">
+                    <div
+                      className="space-y-0.5 pb-2"
+                      data-tip={hasSysProxyIssue ? "系统代理尚未接管" : undefined}
+                      data-tip-desc={sysHoverDesc || undefined}
+                      data-tip-side={hasSysProxyIssue ? "top" : undefined}
+                    >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <span
@@ -3437,12 +3553,14 @@ export default function App() {
                           />
                           <span className="text-xs font-semibold truncate">系统代理</span>
                         </div>
-                        <Switch
-                          checked={sysProxyWant}
-                          disabled={savingSettings}
-                          onCheckedChange={handleToggleSystemProxy}
-                          aria-label="系统代理"
-                        />
+                        <span data-no-tip="true" className="inline-flex shrink-0">
+                          <Switch
+                            checked={sysProxyWant}
+                            disabled={savingSettings}
+                            onCheckedChange={handleToggleSystemProxy}
+                            aria-label="系统代理"
+                          />
+                        </span>
                       </div>
                       <div className="pl-4 font-mono text-[10.5px] truncate text-muted-foreground">
                         {!sysProxyWant
@@ -3461,12 +3579,20 @@ export default function App() {
 
                 {/* Inbound 2: TUN Virtual Adapter */}
                 {(() => {
-                  const hasTunWarn = healthWarnings.some((w) => w.scope === "tun");
+                  const hasTunWarn = tunWarnings.length > 0;
                   const tunChecked = Boolean(
                     status?.privileged && status?.config.tun_enabled && !hasTunWarn
                   );
+                  const tunHoverDesc = hasTunWarn
+                    ? tunWarnings.map((w) => w.message).join("\n")
+                    : undefined;
                   return (
-                    <div className="space-y-0.5 pt-2">
+                    <div
+                      className="space-y-0.5 pt-2"
+                      data-tip={hasTunWarn ? "TUN 虚拟网卡启动失败" : undefined}
+                      data-tip-desc={tunHoverDesc || undefined}
+                      data-tip-side={hasTunWarn ? "top" : undefined}
+                    >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <span
@@ -3486,12 +3612,14 @@ export default function App() {
                           />
                           <span className="text-xs font-semibold truncate">TUN 网卡</span>
                         </div>
-                        <Switch
-                          checked={tunChecked}
-                          disabled={privPending || togglingTun}
-                          onCheckedChange={handleToggleTun}
-                          aria-label="TUN 网卡"
-                        />
+                        <span data-no-tip="true" className="inline-flex shrink-0">
+                          <Switch
+                            checked={tunChecked}
+                            disabled={privPending || togglingTun}
+                            onCheckedChange={handleToggleTun}
+                            aria-label="TUN 网卡"
+                          />
+                        </span>
                       </div>
                       <div
                         className={`pl-4 text-[10.5px] truncate ${
@@ -3893,42 +4021,40 @@ export default function App() {
             </button>
           </div>
         )}
-        {!statusErr && primaryHealthWarn && (() => {
-          const isErr = primaryHealthWarn.level === "error";
-          const actionLabel = getHealthActionLabel(primaryHealthWarn);
-          const extraCount = healthWarnings.length > 1 ? healthWarnings.length - 1 : 0;
-          return (
-            <div
-              className={`flex shrink-0 items-center justify-between gap-3 border-b px-6 py-1.5 text-xs ${
-                isErr
-                  ? "border-rose-500/20 bg-rose-500/[0.06] text-rose-700 dark:text-rose-400"
-                  : "border-amber-500/20 bg-amber-500/[0.06] text-amber-700 dark:text-amber-400"
-              }`}
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    isErr ? "bg-rose-500" : "bg-amber-500"
-                  }`}
-                />
-                <span className="leading-snug">
-                  {primaryHealthWarn.message}
-                  {extraCount > 0 ? `（另有 ${extraCount} 项提示）` : ""}
-                </span>
+        {!statusErr &&
+          bannerHealthWarnings.map((warn) => {
+            const isErr = warn.level === "error";
+            const actionLabel = getHealthActionLabel(warn);
+            return (
+              <div
+                key={warn.id}
+                className={`flex shrink-0 items-center justify-between gap-3 border-b px-6 py-1.5 text-xs ${
+                  isErr
+                    ? "border-rose-500/20 bg-rose-500/[0.06] text-rose-700 dark:text-rose-400"
+                    : "border-amber-500/20 bg-amber-500/[0.06] text-amber-700 dark:text-amber-400"
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      isErr ? "bg-rose-500" : "bg-amber-500"
+                    }`}
+                  />
+                  <span className="leading-snug">{warn.message}</span>
+                </div>
+                {actionLabel && (
+                  <button
+                    type="button"
+                    disabled={privPending || savingSettings || optimizingTransit || reloadingDaemon}
+                    onClick={() => handleHealthWarningAction(warn)}
+                    className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 transition-opacity cursor-pointer disabled:opacity-50"
+                  >
+                    {actionLabel}
+                  </button>
+                )}
               </div>
-              {actionLabel && (
-                <button
-                  type="button"
-                  disabled={privPending || savingSettings || optimizingTransit || reloadingDaemon}
-                  onClick={() => handleHealthWarningAction(primaryHealthWarn)}
-                  className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80 transition-opacity cursor-pointer disabled:opacity-50"
-                >
-                  {actionLabel}
-                </button>
-              )}
-            </div>
-          );
-        })()}
+            );
+          })}
         {env?.shell_proxy_warning && (
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/20 bg-amber-500/[0.04] px-6 py-1.5 text-xs text-amber-700 dark:text-amber-400">
             <div className="flex min-w-0 items-center gap-2">
@@ -4179,7 +4305,7 @@ export default function App() {
                         </Badge>
                         <span className="truncate">
                           {status?.clash_quarantined_count
-                            ? `已隔离 ${status.clash_quarantined_count} 异常 · ${clashNodes.length} 节点`
+                            ? `已隔离 ${status.clash_quarantined_count} 异常 / ${clashNodes.length} 节点`
                             : `${clashNodes.length} 节点`}
                         </span>
                       </div>
@@ -6469,7 +6595,7 @@ export default function App() {
                       <div className="flex items-center justify-between gap-2 px-3 py-2">
                         <div className="flex items-center gap-2">
                           <span className="text-muted-foreground">当前版本</span>
-                          <code className="font-mono font-semibold">v{status?.version || "2.3.11"}</code>
+                          <code className="font-mono font-semibold">v{status?.version || "2.3.12"}</code>
                           {updateInfo?.has_update && updateInfo.latest_version && (
                             <Badge variant="success" className="px-1.5 py-0 font-mono text-[10px]">
                               可升级 v{updateInfo.latest_version}

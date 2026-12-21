@@ -29,7 +29,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "2.3.11"
+const DaemonVersion = "2.3.12"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -680,7 +680,7 @@ func (s *Server) switchToWarmClashBackup(failedNodeID string) (model.ClashNode, 
 	})
 	if err == nil {
 		s.sb.SyncClashSelection(updated.Clash.SelectedNodeID, updated.Clash.AutoNodeID, updated.Clash.Nodes)
-		s.sb.CloseClashConnections()
+		s.sb.CloseClashSelectorConnections(failedNodeID)
 		s.disp.ClosePassthroughConnections()
 		s.monitor.ClearClashRuntimeError()
 		return *picked, true
@@ -780,7 +780,7 @@ func (s *Server) optimizeAutoClash(ctx context.Context, force bool) (map[string]
 		if switched {
 			s.monitor.ClearClashRuntimeError()
 			if incumbentFailedProbe || (activeID != "" && quarantined[activeID]) {
-				s.sb.CloseClashConnections()
+				s.sb.CloseClashSelectorConnections(activeID)
 				s.disp.ClosePassthroughConnections()
 			}
 		}
@@ -2810,7 +2810,11 @@ func (s *Server) handleClashToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ActiveSubID != nil || req.SelectedNodeID != nil || req.Mode != nil || req.Enabled != nil {
 		s.monitor.ClearAllRuntimeErrors()
-		s.sb.CloseClashConnections()
+		if req.SelectedNodeID != nil && req.ActiveSubID == nil && req.Mode == nil && req.Enabled == nil {
+			s.sb.CloseClashSelectorConnections("")
+		} else {
+			s.sb.CloseClashConnections()
+		}
 		s.disp.ClosePassthroughConnections()
 	}
 	if req.ActiveSubID != nil {

@@ -26,6 +26,7 @@ const GAP_PX = 7;
 
 function findTipTarget(node: EventTarget | null): HTMLElement | null {
   if (!(node instanceof Element)) return null;
+  if (node.closest("[data-no-tip]")) return null;
   let cur: Element | null = node;
   while (cur && cur !== document.body) {
     if (cur instanceof HTMLElement) {
@@ -256,14 +257,14 @@ export function GlobalTooltipLayer() {
         top: `${coords.top}px`,
         visibility: coords.ready ? "visible" : "hidden",
       }}
-      className="pointer-events-none fixed z-[95] max-w-[288px] select-none rounded-lg border border-border bg-popover px-3 py-2 text-popover-foreground shadow-[0_6px_20px_-4px_rgba(0,0,0,0.14)] dark:border-zinc-700/80 dark:shadow-[0_8px_24px_-4px_rgba(0,0,0,0.55)]"
+      className="pointer-events-none fixed z-[95] max-w-[320px] select-none rounded-lg border border-border bg-popover px-3 py-2 text-popover-foreground shadow-[0_6px_20px_-4px_rgba(0,0,0,0.14)] dark:border-zinc-700/80 dark:shadow-[0_8px_24px_-4px_rgba(0,0,0,0.55)]"
     >
       {active.desc ? (
         <div className="space-y-1">
           <div className="text-xs font-semibold leading-snug text-foreground">
             {active.title}
           </div>
-          <div className="break-words text-[11px] font-normal leading-[1.45] text-muted-foreground">
+          <div className="break-words whitespace-pre-line text-[11px] font-normal leading-[1.5] text-muted-foreground">
             {active.desc}
           </div>
         </div>
