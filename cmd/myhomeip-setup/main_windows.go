@@ -26,7 +26,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-var setupVersion = "3.0.0"
+var setupVersion = "3.0.1"
 
 //go:embed payload/*
 var embeddedPayloadFS embed.FS

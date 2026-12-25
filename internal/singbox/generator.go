@@ -459,6 +459,58 @@ func isValidExecutableFile(p string) bool {
 	return (st.Mode() & 0o111) != 0
 }
 
+var (
+	kernelVerCacheMu sync.Mutex
+	kernelVerCache   = map[string]string{}
+)
+
+// ProbeKernelBinaryVersion returns the normalized version (e.g. "1.0.1" or "1.13.19") of a kernel binary,
+// caching the result keyed by file path, size, and modification timestamp so repeated status polls incur zero process spawns.
+func ProbeKernelBinaryVersion(binPath string) string {
+	clean := strings.TrimSpace(binPath)
+	if !isValidExecutableFile(clean) {
+		return ""
+	}
+	st, err := os.Stat(clean)
+	if err != nil {
+		return ""
+	}
+	cacheKey := fmt.Sprintf("%s|%d|%d", clean, st.Size(), st.ModTime().UnixNano())
+	kernelVerCacheMu.Lock()
+	if cached, ok := kernelVerCache[cacheKey]; ok {
+		kernelVerCacheMu.Unlock()
+		return cached
+	}
+	kernelVerCacheMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, clean, "version")
+	netenv.HideSubprocessWindow(cmd)
+	out, err := cmd.Output()
+	ver := ""
+	if err == nil && len(out) > 0 {
+		firstLine := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+		lower := strings.ToLower(firstLine)
+		for _, pfx := range []string{"traffic-box version ", "sing-box version ", "traffic-box ", "sing-box ", "version "} {
+			if strings.HasPrefix(lower, pfx) {
+				firstLine = strings.TrimSpace(firstLine[len(pfx):])
+				break
+			}
+		}
+		if fields := strings.Fields(firstLine); len(fields) > 0 {
+			ver = strings.TrimPrefix(strings.TrimSpace(fields[0]), "v")
+		}
+	}
+
+	if ver != "" {
+		kernelVerCacheMu.Lock()
+		kernelVerCache[cacheKey] = ver
+		kernelVerCacheMu.Unlock()
+	}
+	return ver
+}
+
 // FindKernelBinary locates the executable for a specific proxy kernel ("traffic-box" or "sing-box"),
 // prioritizing the sibling directory of hintPath (e.g. /Applications/MyHomeIP.app/Contents/MacOS or Windows installDir).
 func FindKernelBinary(coreName, hintPath string) string {
@@ -472,6 +524,13 @@ func FindKernelBinary(coreName, hintPath string) string {
 	}
 
 	var candidates []string
+	if core == model.EngineCoreTrafficBox {
+		if envBin := strings.TrimSpace(os.Getenv("TRAFFIC_BOX_BIN")); envBin != "" {
+			candidates = append(candidates, envBin)
+		}
+	} else if envBin := strings.TrimSpace(os.Getenv("SING_BOX_BIN")); envBin != "" {
+		candidates = append(candidates, envBin)
+	}
 	if hint := strings.TrimSpace(hintPath); hint != "" {
 		if strings.EqualFold(filepath.Base(hint), binName) {
 			candidates = append(candidates, hint)
@@ -2787,6 +2846,38 @@ func (m *Manager) purgeStaleTunGatewayRoutesLocked() {
 		}
 		if err := exec.Command("/sbin/route", "-n", "delete", "-host", ip.String(), "198.51.100.1").Run(); err != nil {
 			_ = exec.Command("/sbin/route", "-n", "delete", "-net", ip.String(), "-netmask", "255.255.255.255", "198.51.100.1").Run()
+		}
+	}
+
+	// Self-heal any stale synthetic TUN DNS server (198.51.100.*) left on a physical macOS service after an abrupt crash.
+	if listOut, lErr := exec.Command("/usr/sbin/networksetup", "-listallnetworkservices").Output(); lErr == nil {
+		for _, rawSvc := range strings.Split(string(listOut), "\n") {
+			svc := strings.TrimSpace(rawSvc)
+			if svc == "" || strings.HasPrefix(svc, "*") || strings.HasPrefix(svc, "An asterisk") {
+				continue
+			}
+			dnsOut, dErr := exec.Command("/usr/sbin/networksetup", "-getdnsservers", svc).Output()
+			if dErr != nil {
+				continue
+			}
+			text := strings.TrimSpace(string(dnsOut))
+			if text == "" || strings.Contains(text, "There aren't any DNS Servers") || !strings.Contains(text, "198.51.100.") {
+				continue
+			}
+			var keep []string
+			for _, ln := range strings.Split(text, "\n") {
+				ipStr := strings.TrimSpace(ln)
+				if ipStr != "" && !strings.HasPrefix(ipStr, "198.51.100.") {
+					keep = append(keep, ipStr)
+				}
+			}
+			args := []string{"-setdnsservers", svc}
+			if len(keep) == 0 {
+				args = append(args, "Empty")
+			} else {
+				args = append(args, keep...)
+			}
+			_ = exec.Command("/usr/sbin/networksetup", args...).Run()
 		}
 	}
 }

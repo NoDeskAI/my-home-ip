@@ -280,7 +280,7 @@ func TestDualKernelModelAndHotSwitchE2E(t *testing.T) {
 		}
 	}
 
-	// 1. Default kernel must be traffic-box v1.0.0
+	// 1. Default kernel must be traffic-box v1.0.x
 	st1 := apiCall(http.MethodGet, "/api/status", nil)
 	if st1["engine_core"] != "traffic-box" {
 		t.Fatalf("expected default engine_core=traffic-box, got %v", st1["engine_core"])
@@ -291,9 +291,12 @@ func TestDualKernelModelAndHotSwitchE2E(t *testing.T) {
 	verifyProxyDataPlane("traffic-box-initial")
 	_ = apiCall(http.MethodGet, "/api/monitor", nil)
 	st1After := apiCall(http.MethodGet, "/api/status", nil)
-	if mem, _ := st1After["engine_memory_bytes"].(float64); mem <= 0 {
-		t.Fatalf("expected non-zero real RSS memory from traffic-box, got %v", st1After["engine_memory_bytes"])
+	mem, _ := st1After["engine_memory_bytes"].(float64)
+	if mem <= 0 || mem > 35*1024*1024 {
+		t.Fatalf("expected realistic physical footprint (0 < mem <= 35 MiB) from traffic-box, got %v (%v)", mem, st1After["engine_memory_text"])
 	}
+	t.Logf("traffic-box v%v real physical footprint: %.0f bytes (%v), sing-box version: v%v",
+		st1After["traffic_box_version"], mem, st1After["engine_memory_text"], st1After["sing_box_version"])
 
 	// 2. Hot-switch at runtime to sing-box
 	_ = apiCall(http.MethodPost, "/api/settings", map[string]any{"engine_core": "sing-box"})
@@ -313,8 +316,14 @@ func TestDualKernelModelAndHotSwitchE2E(t *testing.T) {
 	if st3["engine_core"] != "traffic-box" {
 		t.Fatalf("expected hot-switched engine_core=traffic-box, got %v", st3["engine_core"])
 	}
-	if ver, _ := st3["engine_version"].(string); ver != "1.0.0" {
-		t.Fatalf("expected traffic-box engine_version=1.0.0, got %q", ver)
+	if ver, _ := st3["engine_version"].(string); !strings.HasPrefix(ver, "1.0.") {
+		t.Fatalf("expected traffic-box engine_version=1.0.x, got %q", ver)
+	}
+	if tbVer, _ := st3["traffic_box_version"].(string); !strings.HasPrefix(tbVer, "1.0.") {
+		t.Fatalf("expected traffic_box_version=1.0.x, got %q", tbVer)
+	}
+	if sbVer, _ := st3["sing_box_version"].(string); sbVer == "" {
+		t.Fatalf("expected non-empty sing_box_version, got %q", sbVer)
 	}
 	verifyProxyDataPlane("traffic-box-switched-back")
 }

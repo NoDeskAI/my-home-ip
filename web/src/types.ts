@@ -346,6 +346,8 @@ export interface StatusResponse {
   singbox_running: boolean;
   engine_core?: EngineCore;
   engine_version?: string;
+  traffic_box_version?: string;
+  sing_box_version?: string;
   engine_memory_bytes?: number;
   engine_memory_text?: string;
   traffic_box_available?: boolean;

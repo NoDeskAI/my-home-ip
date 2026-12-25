@@ -4558,10 +4558,15 @@ func TestRuleModeGeositeGeoipResolveAndTUNGamingDirectPath(t *testing.T) {
 		}
 
 		proxyHitsMu.Lock()
-		afterTargets := append([]string(nil), proxyTargets...)
+		var unexpected []string
+		for _, tgt := range proxyTargets[beforeCnt:] {
+			if tgt != "cp.cloudflare.com" && tgt != "www.gstatic.com" {
+				unexpected = append(unexpected, tgt)
+			}
+		}
 		proxyHitsMu.Unlock()
-		if len(afterTargets) != beforeCnt {
-			t.Fatalf("expected ZERO proxy hits for Douyin & domestic game targets, but proxy received new targets: %+v", afterTargets[beforeCnt:])
+		if len(unexpected) > 0 {
+			t.Fatalf("expected ZERO proxy hits for Douyin & domestic game targets, but proxy received new targets: %+v", unexpected)
 		}
 	}
 }

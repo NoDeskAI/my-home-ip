@@ -29,7 +29,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "3.0.0"
+const DaemonVersion = "3.0.1"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -1175,11 +1175,19 @@ func (s *Server) handlePing(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) engineTelemetry(cfg model.AppConfig) (effectiveCore, activeCore, activeVer string, memBytes int64, memText string, tbAvail, sbAvail bool) {
+func (s *Server) engineTelemetry(cfg model.AppConfig) (effectiveCore, activeCore, activeVer, tbVer, sbVer string, memBytes int64, memText string, tbAvail, sbAvail bool) {
 	hint := s.sb.HintBinPath()
 	curBin := s.sb.BinPath()
-	tbAvail = singbox.FindKernelBinary(model.EngineCoreTrafficBox, hint) != ""
-	sbAvail = singbox.FindKernelBinary(model.EngineCoreSingBox, hint) != ""
+	tbBin := singbox.FindKernelBinary(model.EngineCoreTrafficBox, hint)
+	sbBin := singbox.FindKernelBinary(model.EngineCoreSingBox, hint)
+	tbAvail = tbBin != ""
+	sbAvail = sbBin != ""
+	if tbAvail {
+		tbVer = singbox.ProbeKernelBinaryVersion(tbBin)
+	}
+	if sbAvail {
+		sbVer = singbox.ProbeKernelBinaryVersion(sbBin)
+	}
 	effectiveCore, _ = singbox.EffectiveAvailableCore(cfg, hint, curBin)
 	activeCore = effectiveCore
 	if s.sb.Running() {
@@ -1187,12 +1195,26 @@ func (s *Server) engineTelemetry(cfg model.AppConfig) (effectiveCore, activeCore
 			activeCore = rc
 		}
 		activeVer = s.sb.ActiveVersion()
+		if activeVer != "" {
+			if activeCore == model.EngineCoreTrafficBox {
+				tbVer = activeVer
+			} else if activeCore == model.EngineCoreSingBox {
+				sbVer = activeVer
+			}
+		}
 		memBytes = s.sb.MemoryBytes()
 		if memBytes <= 0 && s.monitor != nil {
 			memBytes = s.monitor.Snapshot().MemoryBytes
 		}
 		if memBytes > 0 {
 			memText = model.FormatByteSize(memBytes)
+		}
+	}
+	if activeVer == "" {
+		if activeCore == model.EngineCoreTrafficBox {
+			activeVer = tbVer
+		} else {
+			activeVer = sbVer
 		}
 	}
 	return
@@ -1231,7 +1253,7 @@ func (s *Server) handleTrayState(w http.ResponseWriter, r *http.Request) {
 	if dispPort <= 0 {
 		dispPort = 21900
 	}
-	_, activeCore, activeVer, _, _, tbAvail, sbAvail := s.engineTelemetry(cfg)
+	_, activeCore, activeVer, tbVer, sbVer, _, _, tbAvail, sbAvail := s.engineTelemetry(cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                    true,
 		"version":               DaemonVersion,
@@ -1240,6 +1262,8 @@ func (s *Server) handleTrayState(w http.ResponseWriter, r *http.Request) {
 		"dispatcher_port":       dispPort,
 		"engine_core":           activeCore,
 		"engine_version":        activeVer,
+		"traffic_box_version":   tbVer,
+		"sing_box_version":      sbVer,
 		"traffic_box_available": tbAvail,
 		"sing_box_available":    sbAvail,
 		"res_enabled":           cfg.Enabled,
@@ -1483,7 +1507,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	sbRunning := s.sb.Running()
 	lastErr := s.getLastError()
 	resRuntimeErrs, clashRuntimeErr := s.monitor.ActiveRuntimeErrors(time.Now().Unix())
-	effCore, activeCore, activeVer, memBytes, memText, tbAvail, sbAvail := s.engineTelemetry(cfg)
+	effCore, activeCore, activeVer, tbVer, sbVer, memBytes, memText, tbAvail, sbAvail := s.engineTelemetry(cfg)
 	scrubbed := scrubConfigPasswords(cfg)
 	scrubbed.EngineCore = effCore
 	scrubbed.DirectDNSMode = model.EffectiveDirectDNSMode(cfg)
@@ -1504,6 +1528,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"singbox_running":        sbRunning,
 		"engine_core":            activeCore,
 		"engine_version":         activeVer,
+		"traffic_box_version":    tbVer,
+		"sing_box_version":       sbVer,
 		"engine_memory_bytes":    memBytes,
 		"engine_memory_text":     memText,
 		"traffic_box_available":  tbAvail,
@@ -3822,11 +3848,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		cfg := s.store.Snapshot()
 		model.NormalizeAppTransit(&cfg)
-		effCore, _, _, _, _, tbAvail, sbAvail := s.engineTelemetry(cfg)
+		effCore, _, _, tbVer, sbVer, _, _, tbAvail, sbAvail := s.engineTelemetry(cfg)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                        true,
 			"auto_start":                s.isAutoStartEnabled(),
 			"engine_core":               effCore,
+			"traffic_box_version":       tbVer,
+			"sing_box_version":          sbVer,
 			"traffic_box_available":     tbAvail,
 			"sing_box_available":        sbAvail,
 			"bypass_entries":            model.EffectiveBypassEntries(cfg),
@@ -4039,11 +4067,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			s.triggerAutoTransitAsync()
 		}
 		model.NormalizeAppTransit(&updatedCfg)
-		effCore, _, _, _, _, tbAvail, sbAvail := s.engineTelemetry(updatedCfg)
+		effCore, _, _, tbVer, sbVer, _, _, tbAvail, sbAvail := s.engineTelemetry(updatedCfg)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                        true,
 			"auto_start":                s.isAutoStartEnabled(),
 			"engine_core":               effCore,
+			"traffic_box_version":       tbVer,
+			"sing_box_version":          sbVer,
 			"traffic_box_available":     tbAvail,
 			"sing_box_available":        sbAvail,
 			"bypass_entries":            model.EffectiveBypassEntries(updatedCfg),

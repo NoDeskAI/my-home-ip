@@ -388,6 +388,8 @@
         NSInteger seriesCount = [st[@"enabled_series_count"] respondsToSelector:@selector(integerValue)] ? [st[@"enabled_series_count"] integerValue] : 0;
         NSInteger dispPort = [st[@"dispatcher_port"] respondsToSelector:@selector(integerValue)] ? [st[@"dispatcher_port"] integerValue] : 21900;
         NSString *engineCore = [st[@"engine_core"] isKindOfClass:[NSString class]] ? st[@"engine_core"] : @"traffic-box";
+        NSString *tbVer = [st[@"traffic_box_version"] isKindOfClass:[NSString class]] ? st[@"traffic_box_version"] : @"";
+        NSString *sbVer = [st[@"sing_box_version"] isKindOfClass:[NSString class]] ? st[@"sing_box_version"] : @"";
         BOOL tbAvail = st[@"traffic_box_available"] ? [st[@"traffic_box_available"] boolValue] : YES;
         BOOL sbAvail = st[@"sing_box_available"] ? [st[@"sing_box_available"] boolValue] : YES;
 
@@ -467,9 +469,11 @@
         NSMenuItem *coreRoot = [[NSMenuItem alloc] initWithTitle:@"代理内核" action:nil keyEquivalent:@""];
         NSMenu *coreSub = [[NSMenu alloc] init];
         coreSub.autoenablesItems = NO;
+        NSString *tbTitle = tbVer.length > 0 ? [NSString stringWithFormat:@"traffic-box v%@", tbVer] : @"traffic-box";
+        NSString *sbTitle = sbVer.length > 0 ? [NSString stringWithFormat:@"sing-box v%@", sbVer] : @"sing-box";
         NSArray<NSDictionary *> *cores = @[
-            @{@"id": @"traffic-box", @"title": @"traffic-box", @"avail": @(tbAvail)},
-            @{@"id": @"sing-box", @"title": @"sing-box", @"avail": @(sbAvail)}
+            @{@"id": @"traffic-box", @"title": tbTitle, @"avail": @(tbAvail)},
+            @{@"id": @"sing-box", @"title": sbTitle, @"avail": @(sbAvail)}
         ];
         for (NSDictionary *entry in cores) {
             NSMenuItem *ci = [[NSMenuItem alloc] initWithTitle:entry[@"title"] action:@selector(traySelectEngineCore:) keyEquivalent:@""];

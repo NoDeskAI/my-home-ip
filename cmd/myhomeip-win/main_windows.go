@@ -25,7 +25,7 @@ import (
 	"my-home-ip/internal/procmap"
 )
 
-var appVersion = "3.0.0"
+var appVersion = "3.0.1"
 
 const (
 	wmDestroy        = 0x0002
@@ -1439,6 +1439,8 @@ type trayLiveState struct {
 	Privileged          bool   `json:"privileged"`
 	DispatcherPort      int    `json:"dispatcher_port"`
 	EngineCore          string `json:"engine_core"`
+	TrafficBoxVersion   string `json:"traffic_box_version"`
+	SingBoxVersion      string `json:"sing_box_version"`
 	TrafficBoxAvailable bool   `json:"traffic_box_available"`
 	SingBoxAvailable    bool   `json:"sing_box_available"`
 	ResEnabled          bool   `json:"res_enabled"`
@@ -1649,7 +1651,11 @@ func (st *trayAppState) showContextMenu() {
 		if curCore == "traffic-box" {
 			tbFlag |= mfChecked
 		}
-		appendTo(hCoreSub, tbFlag, cmdCoreTrafficBox, "traffic-box")
+		tbLabel := "traffic-box"
+		if live.TrafficBoxVersion != "" {
+			tbLabel = "traffic-box v" + live.TrafficBoxVersion
+		}
+		appendTo(hCoreSub, tbFlag, cmdCoreTrafficBox, tbLabel)
 
 		sbFlag := baseFlag
 		if hasLive && !live.SingBoxAvailable && live.TrafficBoxAvailable {
@@ -1658,7 +1664,11 @@ func (st *trayAppState) showContextMenu() {
 		if curCore == "sing-box" {
 			sbFlag |= mfChecked
 		}
-		appendTo(hCoreSub, sbFlag, cmdCoreSingBox, "sing-box")
+		sbLabel := "sing-box"
+		if live.SingBoxVersion != "" {
+			sbLabel = "sing-box v" + live.SingBoxVersion
+		}
+		appendTo(hCoreSub, sbFlag, cmdCoreSingBox, sbLabel)
 		appendTo(hMenu, mfString|mfPopup, hCoreSub, "代理内核")
 	}
 
