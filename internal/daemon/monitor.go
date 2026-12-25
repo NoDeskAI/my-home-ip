@@ -1009,7 +1009,7 @@ func (s *Server) sampleMonitorTick() {
 		if !(strings.HasSuffix(lp, ".app") || strings.HasSuffix(lp, ".exe")) {
 			continue
 		}
-		if strings.Contains(lp, "myhomeip") || strings.Contains(lp, "sing-box") ||
+		if strings.Contains(lp, "myhomeip") || strings.Contains(lp, "sing-box") || strings.Contains(lp, "traffic-box") ||
 			(winSysRoot != "" && strings.HasPrefix(lp, winSysRoot)) ||
 			strings.HasPrefix(lp, "/system/library/") || strings.HasPrefix(lp, "/usr/") ||
 			strings.HasPrefix(lp, "/sbin/") || strings.HasPrefix(lp, "/bin/") {

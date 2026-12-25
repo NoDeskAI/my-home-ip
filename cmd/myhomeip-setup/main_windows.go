@@ -26,7 +26,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-var setupVersion = "2.3.13"
+var setupVersion = "3.0.0"
 
 //go:embed payload/*
 var embeddedPayloadFS embed.FS
@@ -117,7 +117,7 @@ func stopRunningProcesses(installDir string) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	for _, img := range []string{"MyHomeIP.exe", "myhomeipd.exe", "sing-box.exe"} {
+	for _, img := range []string{"MyHomeIP.exe", "myhomeipd.exe", "sing-box.exe", "traffic-box.exe"} {
 		cmd := exec.Command("taskkill.exe", "/IM", img, "/F")
 		netenv.HideSubprocessWindow(cmd)
 		_ = cmd.Run()
@@ -125,15 +125,18 @@ func stopRunningProcesses(installDir string) {
 	if installDir != "" {
 		sbTarget := filepath.Join(installDir, "sing-box.exe")
 		singbox.ReapOrphanedSingBox(sbTarget, 0)
-		if _, sErr := os.Stat(sbTarget); sErr == nil {
-			unlockDeadline := time.Now().Add(1200 * time.Millisecond)
-			for time.Now().Before(unlockDeadline) {
-				f, oErr := os.OpenFile(sbTarget, os.O_WRONLY, 0)
-				if oErr == nil {
-					_ = f.Close()
-					break
+		for _, kName := range []string{"sing-box.exe", "traffic-box.exe"} {
+			kTarget := filepath.Join(installDir, kName)
+			if _, sErr := os.Stat(kTarget); sErr == nil {
+				unlockDeadline := time.Now().Add(1200 * time.Millisecond)
+				for time.Now().Before(unlockDeadline) {
+					f, oErr := os.OpenFile(kTarget, os.O_WRONLY, 0)
+					if oErr == nil {
+						_ = f.Close()
+						break
+					}
+					time.Sleep(100 * time.Millisecond)
 				}
-				time.Sleep(100 * time.Millisecond)
 			}
 		}
 	} else {

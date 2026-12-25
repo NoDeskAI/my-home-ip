@@ -229,7 +229,7 @@ func ListInstalledApps(userHome string) []DiscoveredApp {
 
 	skipNames := []string{
 		"unins", "setup", "update", "crashpad", "crashreporter",
-		"squirrel", "helper", "vc_redist", "dxsetup", "myhomeip", "sing-box",
+		"squirrel", "helper", "vc_redist", "dxsetup", "myhomeip", "sing-box", "traffic-box",
 		"createdump", "nacl64",
 	}
 	isNoiseExe := func(baseLower string) bool {
@@ -542,7 +542,7 @@ func isWindowsVirtualNonPhysicalName(name string) bool {
 	}
 	for _, kw := range []string{
 		"loopback", "wintun", "tun", "tap", "utun", "meta", "mihomo", "clash",
-		"sing-box", "vpn", "wireguard", "tailscale", "zerotier", "anyconnect",
+		"sing-box", "traffic-box", "trafficbox", "vpn", "wireguard", "tailscale", "zerotier", "anyconnect",
 		"forti", "sangfor", "easyconnect", "corplink", "feilian", "vethernet",
 		"wsl", "hyper-v", "vmware", "virtualbox", "teredo", "isatap", "bluetooth",
 	} {
@@ -562,7 +562,7 @@ func isWindowsCandidateVPNInterface(name string, flags net.Flags) (bool, string)
 		return false, ""
 	}
 	// Exclude hypervisor, WSL, and other proxy TUN adapters
-	for _, nonVPN := range []string{"vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "meta", "mihomo", "clash", "sing-box", "bluetooth"} {
+	for _, nonVPN := range []string{"vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "meta", "mihomo", "clash", "sing-box", "traffic-box", "trafficbox", "bluetooth"} {
 		if strings.Contains(l, nonVPN) {
 			return false, ""
 		}

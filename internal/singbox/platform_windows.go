@@ -372,7 +372,7 @@ func ReapOrphanedSingBox(binPath string, keepPID int) int {
 		pid := int(pe.ProcessID)
 		if pid > 4 && pid != selfPID && (keepPID <= 0 || pid != keepPID) {
 			exeShort := strings.ToLower(syscall.UTF16ToString(pe.ExeFile[:]))
-			if strings.Contains(exeShort, "sing-box") {
+			if strings.Contains(exeShort, "sing-box") || strings.Contains(exeShort, "traffic-box") {
 				hProc, oErr := syscall.OpenProcess(
 					processQueryLimitedInformation|processTerminate|processSynchronize,
 					false,

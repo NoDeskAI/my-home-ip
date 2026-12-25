@@ -33,6 +33,9 @@ const (
 
 	SeriesFailModeStrict        = "strict"         // Default: block traffic if primary & backup residential nodes both fail (never leak IP)
 	SeriesFailModeFallbackProxy = "fallback_proxy" // Optional: fall back to general Clash proxy if primary & backup residential nodes both fail
+
+	EngineCoreTrafficBox = "traffic-box" // Default in v3.0+: pure-Rust zero-GC proxy & TUN kernel
+	EngineCoreSingBox    = "sing-box"    // Compatible SagerNet/sing-box kernel
 )
 
 // EffectiveSeriesFailMode returns the normalized failure policy for a residential template ("strict" by default).
@@ -180,6 +183,7 @@ type AppConfig struct {
 	ListenAddr             string             `json:"listen_addr"`
 	DispatcherPort         int                `json:"dispatcher_port"`
 	NextLocalPort          int                `json:"next_local_port"`
+	EngineCore             string             `json:"engine_core,omitempty"`
 	DirectDNSMode          string             `json:"direct_dns_mode,omitempty"`
 	ResidentialTransitMode string             `json:"residential_transit_mode,omitempty"`
 	ResidentialTransitURI  string             `json:"residential_transit_uri,omitempty"`
@@ -192,6 +196,30 @@ type AppConfig struct {
 	Series                 []Series           `json:"series"`
 	Clash                  ClashConfig        `json:"clash"`
 	Update                 UpdateConfig       `json:"update,omitempty"`
+}
+
+// EffectiveEngineCore returns the normalized proxy kernel selection ("traffic-box" by default, or "sing-box").
+func EffectiveEngineCore(cfg AppConfig) string {
+	switch strings.ToLower(strings.TrimSpace(cfg.EngineCore)) {
+	case EngineCoreSingBox:
+		return EngineCoreSingBox
+	case EngineCoreTrafficBox:
+		return EngineCoreTrafficBox
+	default:
+		return EngineCoreTrafficBox
+	}
+}
+
+// ParseEngineCore validates a user-supplied engine_core setting ("traffic-box" or "sing-box").
+func ParseEngineCore(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", EngineCoreTrafficBox:
+		return EngineCoreTrafficBox, true
+	case EngineCoreSingBox:
+		return EngineCoreSingBox, true
+	default:
+		return "", false
+	}
 }
 
 // EffectiveDirectDNSMode returns the normalized direct DNS mode ("auto", "doh", or "system").

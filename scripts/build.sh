@@ -41,7 +41,32 @@ clang -O2 -fobjc-arc "$MIN_MACOS_FLAG" -Werror=unguarded-availability-new \
   "$ROOT_DIR/macos-ui/MyHomeIPApp.m" \
   -o "$MACOS_DIR/MyHomeIP"
 
-echo "[5/5] Bundling sing-box kernel & ad-hoc signing..."
+echo "[5/5] Bundling traffic-box & sing-box kernels + ad-hoc signing..."
+TRAFFICBOX_SRC="${TRAFFIC_BOX_BIN:-}"
+if [[ -z "$TRAFFICBOX_SRC" ]]; then
+  for candidate in \
+    "$ROOT_DIR/../traffic-box/target/release/traffic-box" \
+    "/Applications/MyHomeIP.app/Contents/MacOS/traffic-box" \
+    "/opt/homebrew/bin/traffic-box" \
+    "/usr/local/bin/traffic-box"; do
+    if [[ -x "$candidate" ]]; then
+      TRAFFICBOX_SRC="$candidate"
+      break
+    fi
+  done
+fi
+
+if [[ -n "$TRAFFICBOX_SRC" && -x "$TRAFFICBOX_SRC" ]]; then
+  cp "$TRAFFICBOX_SRC" "$MACOS_DIR/traffic-box"
+  chmod +x "$MACOS_DIR/traffic-box"
+  if command -v xcrun >/dev/null 2>&1; then
+    xcrun vtool -set-build-version macos 14.0 15.0 -replace -output "$MACOS_DIR/traffic-box" "$MACOS_DIR/traffic-box" 2>/dev/null || true
+  fi
+else
+  echo "Error: traffic-box binary not found on build host (set TRAFFIC_BOX_BIN or build ../traffic-box)" >&2
+  exit 1
+fi
+
 SINGBOX_SRC=""
 for candidate in "/opt/homebrew/bin/sing-box" "/usr/local/bin/sing-box" "/Applications/MyHomeIP.app/Contents/MacOS/sing-box"; do
   if [[ -x "$candidate" ]]; then
@@ -61,6 +86,9 @@ else
 fi
 
 codesign --force --sign - "$MACOS_DIR/myhomeipd"
+if [[ -f "$MACOS_DIR/traffic-box" ]]; then
+  codesign --force --sign - "$MACOS_DIR/traffic-box"
+fi
 if [[ -f "$MACOS_DIR/sing-box" ]]; then
   codesign --force --sign - "$MACOS_DIR/sing-box"
 fi

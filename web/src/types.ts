@@ -1,5 +1,6 @@
 export type TransitMode = "auto" | "clash" | "direct" | "custom";
 export type DirectDNSMode = "auto" | "doh" | "system";
+export type EngineCore = "traffic-box" | "sing-box";
 
 export interface ResidentialProxy {
   id: string;
@@ -343,6 +344,12 @@ export interface StatusResponse {
   privileged: boolean;
   auto_start?: boolean;
   singbox_running: boolean;
+  engine_core?: EngineCore;
+  engine_version?: string;
+  engine_memory_bytes?: number;
+  engine_memory_text?: string;
+  traffic_box_available?: boolean;
+  sing_box_available?: boolean;
   pf_active: boolean;
   tun_active: boolean;
   system_proxy_managed: boolean;
@@ -364,6 +371,7 @@ export interface StatusResponse {
     listen_addr: string;
     dispatcher_port: number;
     next_local_port: number;
+    engine_core?: EngineCore;
     direct_dns_mode?: DirectDNSMode;
     residential_transit_mode?: TransitMode;
     residential_transit_uri?: string;

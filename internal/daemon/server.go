@@ -29,7 +29,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "2.3.13"
+const DaemonVersion = "3.0.0"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -83,7 +83,7 @@ type Server struct {
 
 func NewServer(store *model.Store, singboxBin, userHome string) *Server {
 	priv := netenv.IsPrivileged()
-	sb := singbox.NewManager(singbox.FindBinary(singboxBin), store.Dir(), priv)
+	sb := singbox.NewManagerWithHint(singbox.FindBinary(singboxBin), singboxBin, store.Dir(), priv)
 	uid, gid := store.Owner()
 	sb.SetOwner(uid, gid)
 	disp := intercept.NewDispatcher()
@@ -1175,6 +1175,29 @@ func (s *Server) handlePing(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) engineTelemetry(cfg model.AppConfig) (effectiveCore, activeCore, activeVer string, memBytes int64, memText string, tbAvail, sbAvail bool) {
+	hint := s.sb.HintBinPath()
+	curBin := s.sb.BinPath()
+	tbAvail = singbox.FindKernelBinary(model.EngineCoreTrafficBox, hint) != ""
+	sbAvail = singbox.FindKernelBinary(model.EngineCoreSingBox, hint) != ""
+	effectiveCore, _ = singbox.EffectiveAvailableCore(cfg, hint, curBin)
+	activeCore = effectiveCore
+	if s.sb.Running() {
+		if rc := s.sb.ActiveCore(); rc != "" {
+			activeCore = rc
+		}
+		activeVer = s.sb.ActiveVersion()
+		memBytes = s.sb.MemoryBytes()
+		if memBytes <= 0 && s.monitor != nil {
+			memBytes = s.monitor.Snapshot().MemoryBytes
+		}
+		if memBytes > 0 {
+			memText = model.FormatByteSize(memBytes)
+		}
+	}
+	return
+}
+
 func (s *Server) handleTrayState(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1208,21 +1231,26 @@ func (s *Server) handleTrayState(w http.ResponseWriter, r *http.Request) {
 	if dispPort <= 0 {
 		dispPort = 21900
 	}
+	_, activeCore, activeVer, _, _, tbAvail, sbAvail := s.engineTelemetry(cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                   true,
-		"version":              DaemonVersion,
-		"privileged":           s.privileged,
-		"auto_start":           s.isAutoStartEnabled(),
-		"dispatcher_port":      dispPort,
-		"res_enabled":          cfg.Enabled,
-		"enabled_series_count": enabledSeries,
-		"tun_enabled":          cfg.TunEnabled,
-		"tun_active":           tunActive,
-		"clash_enabled":        cfg.Clash.Enabled,
-		"clash_mode":           cfg.Clash.Mode,
-		"clash_node_count":     len(cfg.Clash.Nodes),
-		"clash_active_node":    activeNode,
-		"set_system_proxy":     cfg.Clash.SetSystemProxy,
+		"ok":                    true,
+		"version":               DaemonVersion,
+		"privileged":            s.privileged,
+		"auto_start":            s.isAutoStartEnabled(),
+		"dispatcher_port":       dispPort,
+		"engine_core":           activeCore,
+		"engine_version":        activeVer,
+		"traffic_box_available": tbAvail,
+		"sing_box_available":    sbAvail,
+		"res_enabled":           cfg.Enabled,
+		"enabled_series_count":  enabledSeries,
+		"tun_enabled":           cfg.TunEnabled,
+		"tun_active":            tunActive,
+		"clash_enabled":         cfg.Clash.Enabled,
+		"clash_mode":            cfg.Clash.Mode,
+		"clash_node_count":      len(cfg.Clash.Nodes),
+		"clash_active_node":     activeNode,
+		"set_system_proxy":      cfg.Clash.SetSystemProxy,
 	})
 }
 
@@ -1455,7 +1483,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	sbRunning := s.sb.Running()
 	lastErr := s.getLastError()
 	resRuntimeErrs, clashRuntimeErr := s.monitor.ActiveRuntimeErrors(time.Now().Unix())
+	effCore, activeCore, activeVer, memBytes, memText, tbAvail, sbAvail := s.engineTelemetry(cfg)
 	scrubbed := scrubConfigPasswords(cfg)
+	scrubbed.EngineCore = effCore
 	scrubbed.DirectDNSMode = model.EffectiveDirectDNSMode(cfg)
 	for i := range scrubbed.Proxies {
 		if scrubbed.Proxies[i].LastError == "" {
@@ -1472,6 +1502,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"privileged":             s.privileged,
 		"auto_start":             s.isAutoStartEnabled(),
 		"singbox_running":        sbRunning,
+		"engine_core":            activeCore,
+		"engine_version":         activeVer,
+		"engine_memory_bytes":    memBytes,
+		"engine_memory_text":     memText,
+		"traffic_box_available":  tbAvail,
+		"sing_box_available":     sbAvail,
 		"pf_active":              s.pf.Active(),
 		"tun_active":             tunActive,
 		"system_proxy_managed":   sysManaged,
@@ -3786,9 +3822,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		cfg := s.store.Snapshot()
 		model.NormalizeAppTransit(&cfg)
+		effCore, _, _, _, _, tbAvail, sbAvail := s.engineTelemetry(cfg)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                        true,
 			"auto_start":                s.isAutoStartEnabled(),
+			"engine_core":               effCore,
+			"traffic_box_available":     tbAvail,
+			"sing_box_available":        sbAvail,
 			"bypass_entries":            model.EffectiveBypassEntries(cfg),
 			"bypass_customized":         cfg.BypassCustomized,
 			"default_bypass_entries":    model.DefaultBypassEntries,
@@ -3812,6 +3852,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			AddBypassApp           *model.SeriesApp   `json:"add_bypass_app"`
 			RemoveBypassApp        *string            `json:"remove_bypass_app"`
 			SetSystemProxy         *bool              `json:"set_system_proxy"`
+			EngineCore             *string            `json:"engine_core"`
 			DirectDNSMode          *string            `json:"direct_dns_mode"`
 			ResidentialTransitMode *string            `json:"residential_transit_mode"`
 			ResidentialTransitURI  *string            `json:"residential_transit_uri"`
@@ -3896,6 +3937,20 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				cfg.Clash.SetSystemProxy = *req.SetSystemProxy
 			}
 
+			if req.EngineCore != nil {
+				normCore, ok := model.ParseEngineCore(*req.EngineCore)
+				if !ok {
+					return fmt.Errorf("无效的代理内核: %s", *req.EngineCore)
+				}
+				hint := s.sb.HintBinPath()
+				tbAvail := singbox.FindKernelBinary(model.EngineCoreTrafficBox, hint) != ""
+				sbAvail := singbox.FindKernelBinary(model.EngineCoreSingBox, hint) != ""
+				if (tbAvail || sbAvail) && singbox.FindKernelBinary(normCore, hint) == "" {
+					return fmt.Errorf("本机未找到 %s 内核可执行文件", normCore)
+				}
+				cfg.EngineCore = normCore
+			}
+
 			if req.DirectDNSMode != nil {
 				normDNSMode, ok := model.ParseDirectDNSMode(*req.DirectDNSMode)
 				if !ok {
@@ -3958,7 +4013,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		needReconcile := req.ResetBypass || req.BypassEntries != nil || req.BypassText != nil ||
 			req.AddBypass != nil || req.RemoveBypass != nil ||
 			req.BypassApps != nil || req.AddBypassApp != nil || req.RemoveBypassApp != nil ||
-			req.SetSystemProxy != nil || req.DirectDNSMode != nil ||
+			req.SetSystemProxy != nil || req.EngineCore != nil || req.DirectDNSMode != nil ||
 			req.ResidentialTransitMode != nil || req.ResidentialTransitURI != nil
 		if needReconcile {
 			if err := s.Reconcile(); err != nil {
@@ -3984,9 +4039,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			s.triggerAutoTransitAsync()
 		}
 		model.NormalizeAppTransit(&updatedCfg)
+		effCore, _, _, _, _, tbAvail, sbAvail := s.engineTelemetry(updatedCfg)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                        true,
 			"auto_start":                s.isAutoStartEnabled(),
+			"engine_core":               effCore,
+			"traffic_box_available":     tbAvail,
+			"sing_box_available":        sbAvail,
 			"bypass_entries":            model.EffectiveBypassEntries(updatedCfg),
 			"bypass_customized":         updatedCfg.BypassCustomized,
 			"bypass_apps":               model.NormalizeBypassApps(updatedCfg.BypassApps),

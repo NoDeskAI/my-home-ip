@@ -45,12 +45,12 @@ func BaseName(p string) string {
 }
 
 // IsInternalEngineProcess reports whether a process name or executable path belongs to MyHomeIP's
-// own daemon or sing-box kernel (e.g. myhomeipd, myhomeipd.exe, sing-box, sing-box.exe) across macOS and Windows.
+// own daemon or proxy kernel (myhomeipd, sing-box, traffic-box) across macOS and Windows.
 func IsInternalEngineProcess(nameOrPath string) bool {
 	base := strings.ToLower(strings.TrimSpace(BaseName(nameOrPath)))
 	base = strings.TrimSuffix(base, ".exe")
 	switch base {
-	case "myhomeipd", "sing-box":
+	case "myhomeipd", "sing-box", "traffic-box":
 		return true
 	default:
 		return false

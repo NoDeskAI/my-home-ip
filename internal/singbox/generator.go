@@ -86,39 +86,60 @@ var defaultFakeIPFilterDomains = []string{
 }
 
 type Manager struct {
-	mu                sync.Mutex
-	binPath           string
-	workDir           string
-	cfgPath           string
-	logPath           string
-	cmd               *exec.Cmd
-	procDone          chan struct{}
-	lastHash          string
-	lastSelectID      string
-	lastClashTarget   string
-	lastResTransits   map[string]string
-	clashAPIPort      int
-	clashAPISecret    string
-	clashHTTPClient   *http.Client
+	mu                  sync.Mutex
+	binPath             string
+	hintBinPath         string
+	activeCore          string
+	activeVersion       string
+	workDir             string
+	cfgPath             string
+	logPath             string
+	cmd                 *exec.Cmd
+	procDone            chan struct{}
+	lastHash            string
+	lastSelectID        string
+	lastClashTarget     string
+	lastResTransits     map[string]string
+	clashAPIPort        int
+	clashAPISecret      string
+	clashHTTPClient     *http.Client
 	privileged          bool
 	activeTUN           bool
 	tunIfName           string
 	preferredWinTUNName string
 	tunSubnet           string
 	tunFallbackWarn     string
-	ownerUID          int
-	ownerGID          int
-	carryTrafficBytes int64
-	lastKernelBytes   int64
-	logMu             sync.Mutex
-	logReadOffset     int64
+	ownerUID            int
+	ownerGID            int
+	carryTrafficBytes   int64
+	lastKernelBytes     int64
+	lastMemoryBytes     int64
+	logMu               sync.Mutex
+	logReadOffset       int64
+}
+
+func inferCoreNameFromPath(binPath string) string {
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(binPath)))
+	if strings.Contains(base, "traffic-box") {
+		return model.EngineCoreTrafficBox
+	}
+	if base != "" {
+		return model.EngineCoreSingBox
+	}
+	return ""
 }
 
 func NewManager(binPath, workDir string, privileged bool) *Manager {
+	return NewManagerWithHint(binPath, binPath, workDir, privileged)
+}
+
+func NewManagerWithHint(binPath, hintBinPath, workDir string, privileged bool) *Manager {
 	secBuf := make([]byte, 16)
 	_, _ = rand.Read(secBuf)
 	return &Manager{
 		binPath:        binPath,
+		hintBinPath:    hintBinPath,
+		activeCore:     inferCoreNameFromPath(binPath),
 		workDir:        workDir,
 		cfgPath:        filepath.Join(workDir, "sing-box-runtime.json"),
 		logPath:        filepath.Join(workDir, "sing-box.log"),
@@ -189,8 +210,8 @@ func pickFreeLoopbackPortPair(preferred int, reserved map[int]bool) int {
 	return preferred
 }
 
-// IsSameDirSingBoxExecutable reports whether candidatePath points to sing-box (including Windows
-// renamed sing-box.exe.old* in-memory binaries) inside targetDir, normalizing mixed slashes and case.
+// IsSameDirSingBoxExecutable reports whether candidatePath points to sing-box or traffic-box
+// (including Windows renamed .exe.old* in-memory binaries) inside targetDir, normalizing mixed slashes and case.
 func IsSameDirSingBoxExecutable(candidatePath, targetDir string) bool {
 	cand := strings.TrimSpace(strings.ReplaceAll(candidatePath, `\`, "/"))
 	dir := strings.TrimSpace(strings.ReplaceAll(targetDir, `\`, "/"))
@@ -211,7 +232,11 @@ func IsSameDirSingBoxExecutable(candidatePath, targetDir string) bool {
 	return candBase == "sing-box.exe" ||
 		candBase == "sing-box" ||
 		strings.HasPrefix(candBase, "sing-box.exe.old") ||
-		strings.HasPrefix(candBase, "sing-box.old")
+		strings.HasPrefix(candBase, "sing-box.old") ||
+		candBase == "traffic-box.exe" ||
+		candBase == "traffic-box" ||
+		strings.HasPrefix(candBase, "traffic-box.exe.old") ||
+		strings.HasPrefix(candBase, "traffic-box.old")
 }
 
 // IsSameDirDaemonExecutable reports whether candidatePath points to myhomeipd (including Windows
@@ -385,7 +410,130 @@ func (m *Manager) SetOwner(uid, gid int) {
 }
 
 func (m *Manager) BinPath() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.binPath
+}
+
+func (m *Manager) HintBinPath() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hintBinPath
+}
+
+func (m *Manager) ActiveCore() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeCore != "" {
+		return m.activeCore
+	}
+	if inferred := inferCoreNameFromPath(m.binPath); inferred != "" {
+		return inferred
+	}
+	return model.EngineCoreTrafficBox
+}
+
+func (m *Manager) ActiveVersion() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activeVersion
+}
+
+func (m *Manager) MemoryBytes() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastMemoryBytes
+}
+
+func isValidExecutableFile(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return (st.Mode() & 0o111) != 0
+}
+
+// FindKernelBinary locates the executable for a specific proxy kernel ("traffic-box" or "sing-box"),
+// prioritizing the sibling directory of hintPath (e.g. /Applications/MyHomeIP.app/Contents/MacOS or Windows installDir).
+func FindKernelBinary(coreName, hintPath string) string {
+	core := model.EngineCoreTrafficBox
+	if strings.EqualFold(strings.TrimSpace(coreName), model.EngineCoreSingBox) {
+		core = model.EngineCoreSingBox
+	}
+	binName := core
+	if runtime.GOOS == "windows" {
+		binName = core + ".exe"
+	}
+
+	var candidates []string
+	if hint := strings.TrimSpace(hintPath); hint != "" {
+		if strings.EqualFold(filepath.Base(hint), binName) {
+			candidates = append(candidates, hint)
+		}
+		if dir := filepath.Dir(hint); dir != "" && dir != "." {
+			candidates = append(candidates, filepath.Join(dir, binName))
+		}
+	}
+	if exe, err := os.Executable(); err == nil {
+		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
+			exe = resolved
+		}
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), binName))
+	}
+	if runtime.GOOS == "windows" {
+		candidates = append(candidates, binName)
+	} else {
+		candidates = append(candidates,
+			filepath.Join("/Applications/MyHomeIP.app/Contents/MacOS", binName),
+			filepath.Join("/opt/homebrew/bin", binName),
+			filepath.Join("/usr/local/bin", binName),
+		)
+	}
+	for _, c := range candidates {
+		if isValidExecutableFile(c) {
+			return c
+		}
+	}
+	if p, err := exec.LookPath(binName); err == nil && isValidExecutableFile(p) {
+		return p
+	}
+	return ""
+}
+
+// EffectiveAvailableCore determines which proxy kernel ("traffic-box" or "sing-box") and binary path
+// will be used for cfg, honoring explicit user selection while smoothly falling back when engine_core is unset.
+func EffectiveAvailableCore(cfg model.AppConfig, hintPath, currentBinPath string) (string, string) {
+	raw := strings.ToLower(strings.TrimSpace(cfg.EngineCore))
+	if raw == model.EngineCoreSingBox {
+		return model.EngineCoreSingBox, FindKernelBinary(model.EngineCoreSingBox, hintPath)
+	}
+	if raw == model.EngineCoreTrafficBox {
+		return model.EngineCoreTrafficBox, FindKernelBinary(model.EngineCoreTrafficBox, hintPath)
+	}
+	// Automatic default (engine_core unset): honor custom non-standard mock binary in unit tests if valid,
+	// otherwise prefer bundled traffic-box and fall back to sing-box when traffic-box is not installed.
+	for _, custom := range []string{strings.TrimSpace(hintPath), strings.TrimSpace(currentBinPath)} {
+		if custom == "" || !isValidExecutableFile(custom) {
+			continue
+		}
+		base := strings.ToLower(filepath.Base(custom))
+		if !strings.HasPrefix(base, "sing-box") && !strings.HasPrefix(base, "traffic-box") {
+			return inferCoreNameFromPath(custom), custom
+		}
+	}
+	if tb := FindKernelBinary(model.EngineCoreTrafficBox, hintPath); tb != "" {
+		return model.EngineCoreTrafficBox, tb
+	}
+	if sb := FindKernelBinary(model.EngineCoreSingBox, hintPath); sb != "" {
+		return model.EngineCoreSingBox, sb
+	}
+	return model.EngineCoreTrafficBox, ""
 }
 
 func (m *Manager) fixOwnerLocked(path string) {
@@ -399,44 +547,13 @@ func (m *Manager) fixOwnerLocked(path string) {
 }
 
 func FindBinary(explicit string) string {
-	if runtime.GOOS == "windows" {
-		candidates := []string{explicit}
-		if exe, err := os.Executable(); err == nil {
-			candidates = append(candidates, filepath.Join(filepath.Dir(exe), "sing-box.exe"))
-		}
-		candidates = append(candidates, "sing-box.exe")
-		for _, c := range candidates {
-			if c == "" {
-				continue
-			}
-			if st, err := os.Stat(c); err == nil && !st.IsDir() {
-				return c
-			}
-		}
-		if p, err := exec.LookPath("sing-box.exe"); err == nil {
-			return p
-		}
-		return ""
+	if isValidExecutableFile(explicit) {
+		return explicit
 	}
-
-	candidates := []string{explicit}
-	if exe, err := os.Executable(); err == nil {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "sing-box"))
+	if tb := FindKernelBinary(model.EngineCoreTrafficBox, explicit); tb != "" {
+		return tb
 	}
-	candidates = append(candidates,
-		"/Applications/MyHomeIP.app/Contents/MacOS/sing-box",
-		"/opt/homebrew/bin/sing-box",
-		"/usr/local/bin/sing-box",
-	)
-	for _, c := range candidates {
-		if c == "" {
-			continue
-		}
-		if st, err := os.Stat(c); err == nil && !st.IsDir() && (st.Mode()&0o111) != 0 {
-			return c
-		}
-	}
-	return ""
+	return FindKernelBinary(model.EngineCoreSingBox, explicit)
 }
 
 func (m *Manager) isCmdAliveLocked() bool {
@@ -769,6 +886,8 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 	// Combines baseline daemon names, macOS SystemExtensions, built-in VPN daemons, and kernel-discovered
 	// tunnel socket owners (`env.TunnelProcessPaths`) so unknown/custom corporate VPNs never loop into utun99.
 	baseDaemonNames := []string{
+		"traffic-box",
+		"sing-box",
 		"verge-mihomo",
 		"mihomo",
 		"clash",
@@ -851,6 +970,7 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 
 	if runtime.GOOS == "windows" {
 		winDaemonNames := []string{
+			"traffic-box.exe",
 			"sing-box.exe",
 			"verge-mihomo.exe",
 			"mihomo.exe",
@@ -2330,7 +2450,9 @@ func isNonRotatableSingBoxStartErr(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return strings.HasPrefix(msg, "sing-box 配置校验失败:") || strings.HasPrefix(msg, "启动 sing-box 失败:")
+	return strings.Contains(msg, "配置校验失败:") ||
+		strings.HasPrefix(msg, "启动 sing-box 失败:") ||
+		strings.HasPrefix(msg, "启动 traffic-box 失败:")
 }
 
 func (m *Manager) probeOwnClashAPILocked(timeout time.Duration) bool {
@@ -2339,8 +2461,23 @@ func (m *Manager) probeOwnClashAPILocked(timeout time.Duration) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	code, _, err := m.clashAPIRequestWithPortSecret(ctx, m.clashAPIPort, m.clashAPISecret, http.MethodGet, "/version", nil)
-	return err == nil && code == http.StatusOK
+	code, data, err := m.clashAPIRequestWithPortSecret(ctx, m.clashAPIPort, m.clashAPISecret, http.MethodGet, "/version", nil)
+	if err != nil || code != http.StatusOK {
+		return false
+	}
+	var parsed struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(data, &parsed) == nil && strings.TrimSpace(parsed.Version) != "" {
+		v := strings.TrimSpace(parsed.Version)
+		for _, pfx := range []string{"traffic-box ", "sing-box ", "v"} {
+			if strings.HasPrefix(strings.ToLower(v), pfx) {
+				v = strings.TrimSpace(v[len(pfx):])
+			}
+		}
+		m.activeVersion = v
+	}
+	return true
 }
 
 func (m *Manager) startAndVerifyLocked(raw []byte, newHash string, cfg model.AppConfig, env netenv.EnvironmentSnapshot, withTUN bool, tunName string) error {
@@ -2348,17 +2485,24 @@ func (m *Manager) startAndVerifyLocked(raw []byte, newHash string, cfg model.App
 }
 
 func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cfg model.AppConfig, env netenv.EnvironmentSnapshot, withTUN bool, tunName string, fastFailSlowTUN bool) error {
+	desiredCore, desiredBin := EffectiveAvailableCore(cfg, m.hintBinPath, m.binPath)
+	if desiredBin == "" {
+		return fmt.Errorf("未找到 %s 可执行文件", desiredCore)
+	}
 	if err := os.WriteFile(m.cfgPath, raw, 0o600); err != nil {
 		return err
 	}
 	m.fixOwnerLocked(m.cfgPath)
-	checkCmd := exec.Command(m.binPath, "--disable-color", "check", "-c", m.cfgPath)
+	checkCmd := exec.Command(desiredBin, "--disable-color", "check", "-c", m.cfgPath)
 	netenv.HideSubprocessWindow(checkCmd)
 	if out, err := checkCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("sing-box 配置校验失败: %s (%w)", strings.TrimSpace(stripANSI(string(out))), err)
+		return fmt.Errorf("%s 配置校验失败: %s (%w)", desiredCore, strings.TrimSpace(stripANSI(string(out))), err)
 	}
 
 	m.stopLocked()
+	m.binPath = desiredBin
+	m.activeCore = desiredCore
+	m.activeVersion = ""
 	m.purgeStaleTunGatewayRoutesLocked()
 	if withTUN {
 		CleanupStaleMyHomeIPWinTunAdapters()
@@ -2379,7 +2523,7 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
-		return fmt.Errorf("启动 sing-box 失败: %w", err)
+		return fmt.Errorf("启动 %s 失败: %w", desiredCore, err)
 	}
 	_ = logFile.Close()
 	bindProcessToDaemonJob(cmd.Process)
@@ -2460,16 +2604,23 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.binPath == "" {
-		return errors.New("未找到 sing-box 可执行文件")
-	}
 	if len(cfg.Proxies) == 0 && len(cfg.Clash.Nodes) == 0 {
+		desiredCore, desiredBin := EffectiveAvailableCore(cfg, m.hintBinPath, m.binPath)
+		if desiredBin != "" {
+			m.binPath = desiredBin
+			m.activeCore = desiredCore
+		}
 		m.stopLocked()
 		m.purgeStaleTunGatewayRoutesLocked()
 		m.lastHash = ""
 		m.activeTUN = false
 		m.tunFallbackWarn = ""
 		return nil
+	}
+
+	desiredCore, desiredBin := EffectiveAvailableCore(cfg, m.hintBinPath, m.binPath)
+	if desiredBin == "" {
+		return fmt.Errorf("未找到 %s 可执行文件", desiredCore)
 	}
 
 	reserved := map[int]bool{
@@ -2513,7 +2664,7 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 	if err != nil {
 		return err
 	}
-	newHash := string(raw) + "|" + env.PhysicalIPv4
+	newHash := desiredCore + "|" + desiredBin + "|" + string(raw) + "|" + env.PhysicalIPv4
 	if newHash == m.lastHash && alive {
 		if len(cfg.Clash.Nodes) > 0 {
 			expectedTarget := resolveClashSelectorTarget(cfg.Clash.SelectedNodeID, cfg.Clash.AutoNodeID, cfg.Clash.Nodes)
@@ -2544,7 +2695,7 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 			if mErr != nil {
 				break
 			}
-			candHash := string(candRaw) + "|" + env.PhysicalIPv4
+			candHash := desiredCore + "|" + desiredBin + "|" + string(candRaw) + "|" + env.PhysicalIPv4
 			attemptStart := time.Now()
 			err = m.startAndVerifyWithOptionsLocked(candRaw, candHash, cfg, env, true, candName, false)
 			if err == nil {
@@ -2574,7 +2725,7 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 		if bErr == nil {
 			rawNoTUN, mErr := json.MarshalIndent(sbNoTUN, "", "  ")
 			if mErr == nil {
-				fbHash := string(rawNoTUN) + "|" + env.PhysicalIPv4
+				fbHash := desiredCore + "|" + desiredBin + "|" + string(rawNoTUN) + "|" + env.PhysicalIPv4
 				if fbErr := m.startAndVerifyLocked(rawNoTUN, fbHash, cfg, env, false, ""); fbErr == nil {
 					m.tunFallbackWarn = "TUN 模式开启失败，已自动关闭（" + tunErrText + "）"
 					return &TUNStartError{Err: err}
@@ -4576,6 +4727,9 @@ func (m *Manager) ActiveConnectionsSnapshot() (ConnectionsSnapshot, bool) {
 		m.carryTrafficBytes += m.lastKernelBytes
 	}
 	m.lastKernelBytes = cur
+	if parsed.Memory > 0 {
+		m.lastMemoryBytes = parsed.Memory
+	}
 	m.mu.Unlock()
 	return ConnectionsSnapshot{
 		Connections:   parsed.Connections,

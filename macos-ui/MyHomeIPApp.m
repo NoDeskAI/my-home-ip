@@ -157,6 +157,7 @@
     NSString *macOSDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
     NSString *myhomeipdPath = [macOSDir stringByAppendingPathComponent:@"myhomeipd"];
     NSString *singboxPath = [macOSDir stringByAppendingPathComponent:@"sing-box"];
+    NSString *trafficBoxPath = [macOSDir stringByAppendingPathComponent:@"traffic-box"];
     if (![[NSFileManager defaultManager] isExecutableFileAtPath:myhomeipdPath]) {
         return;
     }
@@ -168,6 +169,8 @@
     ]];
     if ([[NSFileManager defaultManager] isExecutableFileAtPath:singboxPath]) {
         [args addObjectsFromArray:@[@"--singbox-bin", singboxPath]];
+    } else if ([[NSFileManager defaultManager] isExecutableFileAtPath:trafficBoxPath]) {
+        [args addObjectsFromArray:@[@"--singbox-bin", trafficBoxPath]];
     }
     task.arguments = args;
     [task launchAndReturnError:nil];
@@ -353,6 +356,11 @@
     [self postDaemonJSON:@"/api/toggle" bodyObj:@{@"enabled": @(next)}];
 }
 
+- (void)traySelectEngineCore:(NSMenuItem *)sender {
+    NSString *core = [sender.representedObject isKindOfClass:[NSString class]] ? sender.representedObject : @"traffic-box";
+    [self postDaemonJSON:@"/api/settings" bodyObj:@{@"engine_core": core}];
+}
+
 - (void)trayCopyShellProxyCmd:(NSMenuItem *)sender {
     NSInteger port = [sender.representedObject respondsToSelector:@selector(integerValue)] ? [sender.representedObject integerValue] : 21900;
     if (port <= 0) port = 21900;
@@ -379,6 +387,9 @@
         BOOL resEnabled = [st[@"res_enabled"] boolValue];
         NSInteger seriesCount = [st[@"enabled_series_count"] respondsToSelector:@selector(integerValue)] ? [st[@"enabled_series_count"] integerValue] : 0;
         NSInteger dispPort = [st[@"dispatcher_port"] respondsToSelector:@selector(integerValue)] ? [st[@"dispatcher_port"] integerValue] : 21900;
+        NSString *engineCore = [st[@"engine_core"] isKindOfClass:[NSString class]] ? st[@"engine_core"] : @"traffic-box";
+        BOOL tbAvail = st[@"traffic_box_available"] ? [st[@"traffic_box_available"] boolValue] : YES;
+        BOOL sbAvail = st[@"sing_box_available"] ? [st[@"sing_box_available"] boolValue] : YES;
 
         NSMenu *menu = [[NSMenu alloc] init];
         menu.autoenablesItems = NO;
@@ -452,6 +463,24 @@
         resItem.enabled = hasState;
         resItem.state = resEnabled ? NSControlStateValueOn : NSControlStateValueOff;
         [menu addItem:resItem];
+
+        NSMenuItem *coreRoot = [[NSMenuItem alloc] initWithTitle:@"代理内核" action:nil keyEquivalent:@""];
+        NSMenu *coreSub = [[NSMenu alloc] init];
+        coreSub.autoenablesItems = NO;
+        NSArray<NSDictionary *> *cores = @[
+            @{@"id": @"traffic-box", @"title": @"traffic-box", @"avail": @(tbAvail)},
+            @{@"id": @"sing-box", @"title": @"sing-box", @"avail": @(sbAvail)}
+        ];
+        for (NSDictionary *entry in cores) {
+            NSMenuItem *ci = [[NSMenuItem alloc] initWithTitle:entry[@"title"] action:@selector(traySelectEngineCore:) keyEquivalent:@""];
+            ci.target = self;
+            ci.enabled = hasState && [entry[@"avail"] boolValue];
+            ci.representedObject = entry[@"id"];
+            ci.state = [engineCore isEqualToString:entry[@"id"]] ? NSControlStateValueOn : NSControlStateValueOff;
+            [coreSub addItem:ci];
+        }
+        coreRoot.submenu = coreSub;
+        [menu addItem:coreRoot];
 
         [menu addItem:[NSMenuItem separatorItem]];
 

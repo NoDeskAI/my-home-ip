@@ -57,9 +57,12 @@ func preparePlatformStartup(elevateHandoff bool, configDir, userHome, singboxBin
 		if netenv.IsPrivileged() && (elevateHandoff || netenv.IsWindowsElevatedDaemonTaskRegistered(exe)) {
 			sbPath := strings.TrimSpace(singboxBin)
 			if sbPath == "" {
-				cand := filepath.Join(dir, "sing-box.exe")
-				if _, sErr := os.Stat(cand); sErr == nil {
-					sbPath = cand
+				for _, kName := range []string{"sing-box.exe", "traffic-box.exe"} {
+					cand := filepath.Join(dir, kName)
+					if _, sErr := os.Stat(cand); sErr == nil {
+						sbPath = cand
+						break
+					}
 				}
 			}
 			if regErr := netenv.RegisterWindowsElevatedDaemonTask(exe, configDir, userHome, sbPath); regErr != nil {

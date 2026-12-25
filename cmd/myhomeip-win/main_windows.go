@@ -25,7 +25,7 @@ import (
 	"my-home-ip/internal/procmap"
 )
 
-var appVersion = "2.3.13"
+var appVersion = "3.0.0"
 
 const (
 	wmDestroy        = 0x0002
@@ -103,6 +103,8 @@ const (
 	cmdModeDirect     = 1010
 	cmdToggleRes      = 1011
 	cmdCopyProxyCmd   = 1012
+	cmdCoreTrafficBox = 1013
+	cmdCoreSingBox    = 1014
 
 	seeMaskNoCloseProcess = 0x00000040
 	winErrorAccessDenied  = 5
@@ -379,10 +381,14 @@ func cleanupOrRecoverOldFiles(dir string) {
 		name := e.Name()
 		lower := strings.ToLower(name)
 		oldIdx := strings.Index(lower, ".exe.old")
+		extLen := 4
+		if oldIdx <= 0 {
+			oldIdx = strings.Index(lower, ".dll.old")
+		}
 		if oldIdx <= 0 {
 			continue
 		}
-		baseExe := name[:oldIdx+4] // e.g. "myhomeipd.exe"
+		baseExe := name[:oldIdx+extLen] // e.g. "myhomeipd.exe" or "wintun.dll"
 		basePath := filepath.Join(dir, baseExe)
 		oldPath := filepath.Join(dir, name)
 		if st, sErr := os.Stat(basePath); sErr != nil || st.IsDir() || st.Size() == 0 {
@@ -511,6 +517,8 @@ func (st *trayAppState) ensureDaemonRunningMode(allowDuringSwitch bool, preferEl
 	singboxExe := filepath.Join(st.exeDir, "sing-box.exe")
 	if _, err := os.Stat(singboxExe); err == nil {
 		args = append(args, "--singbox-bin", singboxExe)
+	} else if tbExe := filepath.Join(st.exeDir, "traffic-box.exe"); func() bool { _, e := os.Stat(tbExe); return e == nil }() {
+		args = append(args, "--singbox-bin", tbExe)
 	}
 	cmd := exec.Command(daemonExe, args...)
 	netenv.HideSubprocessWindow(cmd)
@@ -1199,6 +1207,8 @@ func (st *trayAppState) setDaemonPrivilege(wantEnable bool, notifyWeb bool) {
 			singboxExe := filepath.Join(st.exeDir, "sing-box.exe")
 			if _, sErr := os.Stat(singboxExe); sErr == nil {
 				argParts = append(argParts, "--singbox-bin", syscall.EscapeArg(singboxExe))
+			} else if tbExe := filepath.Join(st.exeDir, "traffic-box.exe"); func() bool { _, e := os.Stat(tbExe); return e == nil }() {
+				argParts = append(argParts, "--singbox-bin", syscall.EscapeArg(tbExe))
 			}
 			paramStr := strings.Join(argParts, " ")
 
@@ -1425,17 +1435,20 @@ func (st *trayAppState) removeTrayIcon() {
 }
 
 type trayLiveState struct {
-	OK                 bool   `json:"ok"`
-	Privileged         bool   `json:"privileged"`
-	DispatcherPort     int    `json:"dispatcher_port"`
-	ResEnabled         bool   `json:"res_enabled"`
-	EnabledSeriesCount int    `json:"enabled_series_count"`
-	TunEnabled         bool   `json:"tun_enabled"`
-	TunActive          bool   `json:"tun_active"`
-	ClashEnabled       bool   `json:"clash_enabled"`
-	ClashMode          string `json:"clash_mode"`
-	ClashActiveNode    string `json:"clash_active_node"`
-	SetSystemProxy     bool   `json:"set_system_proxy"`
+	OK                  bool   `json:"ok"`
+	Privileged          bool   `json:"privileged"`
+	DispatcherPort      int    `json:"dispatcher_port"`
+	EngineCore          string `json:"engine_core"`
+	TrafficBoxAvailable bool   `json:"traffic_box_available"`
+	SingBoxAvailable    bool   `json:"sing_box_available"`
+	ResEnabled          bool   `json:"res_enabled"`
+	EnabledSeriesCount  int    `json:"enabled_series_count"`
+	TunEnabled          bool   `json:"tun_enabled"`
+	TunActive           bool   `json:"tun_active"`
+	ClashEnabled        bool   `json:"clash_enabled"`
+	ClashMode           string `json:"clash_mode"`
+	ClashActiveNode     string `json:"clash_active_node"`
+	SetSystemProxy      bool   `json:"set_system_proxy"`
 }
 
 func (st *trayAppState) fetchTrayStateFast() (trayLiveState, bool) {
@@ -1622,6 +1635,32 @@ func (st *trayAppState) showContextMenu() {
 		resFlags |= mfChecked
 	}
 	appendTo(hMenu, resFlags, cmdToggleRes, "家宽模板锁定")
+
+	hCoreSub, _, _ := procCreatePopupMenu.Call()
+	if hCoreSub != 0 {
+		curCore := live.EngineCore
+		if curCore == "" {
+			curCore = "traffic-box"
+		}
+		tbFlag := baseFlag
+		if hasLive && !live.TrafficBoxAvailable && live.SingBoxAvailable {
+			tbFlag |= mfGrayed
+		}
+		if curCore == "traffic-box" {
+			tbFlag |= mfChecked
+		}
+		appendTo(hCoreSub, tbFlag, cmdCoreTrafficBox, "traffic-box")
+
+		sbFlag := baseFlag
+		if hasLive && !live.SingBoxAvailable && live.TrafficBoxAvailable {
+			sbFlag |= mfGrayed
+		}
+		if curCore == "sing-box" {
+			sbFlag |= mfChecked
+		}
+		appendTo(hCoreSub, sbFlag, cmdCoreSingBox, "sing-box")
+		appendTo(hMenu, mfString|mfPopup, hCoreSub, "代理内核")
+	}
 
 	appendTo(hMenu, mfSeparator, 0, "")
 
@@ -1889,6 +1928,10 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			if live, ok := app.fetchTrayStateFast(); ok {
 				app.postDaemonActionAsync("/api/toggle", map[string]any{"enabled": !live.ResEnabled})
 			}
+		case cmdCoreTrafficBox:
+			app.postDaemonActionAsync("/api/settings", map[string]any{"engine_core": "traffic-box"})
+		case cmdCoreSingBox:
+			app.postDaemonActionAsync("/api/settings", map[string]any{"engine_core": "sing-box"})
 		case cmdCopyProxyCmd:
 			port := 21900
 			if live, ok := app.fetchTrayStateFast(); ok && live.DispatcherPort > 0 {
@@ -2007,7 +2050,7 @@ func runUninstall(exePath, exeDir, stage2Dir string) {
 		}
 	}
 	_ = netenv.UnregisterWindowsElevatedDaemonTask()
-	for _, img := range []string{"MyHomeIP.exe", "myhomeipd.exe", "sing-box.exe"} {
+	for _, img := range []string{"MyHomeIP.exe", "myhomeipd.exe", "sing-box.exe", "traffic-box.exe"} {
 		k := exec.Command("taskkill.exe", "/IM", img, "/F")
 		netenv.HideSubprocessWindow(k)
 		_ = k.Run()
@@ -2065,6 +2108,8 @@ func main() {
 			singboxExe := filepath.Join(exeDir, "sing-box.exe")
 			if _, sErr := os.Stat(singboxExe); sErr == nil {
 				args = append(args, "--singbox-bin", singboxExe)
+			} else if tbExe := filepath.Join(exeDir, "traffic-box.exe"); func() bool { _, e := os.Stat(tbExe); return e == nil }() {
+				args = append(args, "--singbox-bin", tbExe)
 			}
 			cmd := exec.Command(daemonExe, args...)
 			netenv.HideSubprocessWindow(cmd)

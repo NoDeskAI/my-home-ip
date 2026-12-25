@@ -9,7 +9,9 @@ if [[ -z "$VERSION" ]]; then
 fi
 
 SINGBOX_VERSION="${SINGBOX_VERSION:-1.13.19}"
+WINTUN_VERSION="${WINTUN_VERSION:-0.14.1}"
 CACHE_DIR="$ROOT_DIR/.cache/sing-box-windows-$SINGBOX_VERSION"
+WINTUN_CACHE_DIR="$ROOT_DIR/.cache/wintun-$WINTUN_VERSION"
 STAGE_ROOT="$(mktemp -d /tmp/myhomeip-win-stage.XXXXXX)"
 PNG_TMP="$(mktemp -d /tmp/myhomeip-win-icons.XXXXXX)"
 ICON_GEN_BIN="$(mktemp /tmp/myhomeip-genicon-win.XXXXXX)"
@@ -24,7 +26,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$ROOT_DIR/dist" "$CACHE_DIR" "$STAGE_ROOT/MyHomeIP"
+mkdir -p "$ROOT_DIR/dist" "$CACHE_DIR" "$WINTUN_CACHE_DIR" "$STAGE_ROOT/MyHomeIP"
 
 if [[ "${SKIP_WEB_BUILD:-0}" != "1" ]]; then
   echo "[1/6] Building Shadcn UI frontend..."
@@ -49,7 +51,34 @@ python3 "$ROOT_DIR/scripts/gen-win-syso.py" \
   --daemon-syso "$WIN_SYSO_DAEMON" \
   --setup-syso "$WIN_SYSO_SETUP"
 
-echo "[3/6] Preparing official sing-box v${SINGBOX_VERSION} (windows-amd64 with embedded WinTun)..."
+echo "[3/6] Preparing traffic-box.exe, official sing-box v${SINGBOX_VERSION}, and signed wintun.dll v${WINTUN_VERSION}..."
+TRAFFICBOX_WIN_SRC="${TRAFFIC_BOX_WIN_BIN:-}"
+if [[ -z "$TRAFFICBOX_WIN_SRC" ]]; then
+  for candidate in \
+    "$ROOT_DIR/../traffic-box/target/x86_64-pc-windows-gnu/release/traffic-box.exe" \
+    "$ROOT_DIR/../traffic-box/target/x86_64-pc-windows-msvc/release/traffic-box.exe" \
+    "$ROOT_DIR/.cache/traffic-box-windows/traffic-box.exe"; do
+    if [[ -f "$candidate" ]]; then
+      TRAFFICBOX_WIN_SRC="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$TRAFFICBOX_WIN_SRC" || ! -f "$TRAFFICBOX_WIN_SRC" ]]; then
+  echo "Error: traffic-box.exe not found (set TRAFFIC_BOX_WIN_BIN or build ../traffic-box for x86_64-pc-windows-gnu)" >&2
+  exit 1
+fi
+cp "$TRAFFICBOX_WIN_SRC" "$STAGE_ROOT/MyHomeIP/traffic-box.exe"
+
+if [[ ! -f "$WINTUN_CACHE_DIR/wintun.dll" ]]; then
+  WT_ARCHIVE="$WINTUN_CACHE_DIR/wintun-${WINTUN_VERSION}.zip"
+  rm -f "$WT_ARCHIVE"
+  curl -fL "https://www.wintun.net/builds/wintun-${WINTUN_VERSION}.zip" -o "$WT_ARCHIVE"
+  unzip -q -j "$WT_ARCHIVE" "wintun/bin/amd64/wintun.dll" -d "$WINTUN_CACHE_DIR"
+  rm -f "$WT_ARCHIVE"
+fi
+cp "$WINTUN_CACHE_DIR/wintun.dll" "$STAGE_ROOT/MyHomeIP/wintun.dll"
+
 if [[ ! -f "$CACHE_DIR/sing-box.exe" ]]; then
   SB_ARCHIVE="$CACHE_DIR/sing-box-${SINGBOX_VERSION}-windows-amd64.zip"
   rm -f "$SB_ARCHIVE"

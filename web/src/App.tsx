@@ -78,6 +78,7 @@ import type {
   ClashRuleType,
   ClashSubscription,
   DirectDNSMode,
+  EngineCore,
   HealthWarning,
   InstalledApp,
   MonitorResponse,
@@ -2441,7 +2442,7 @@ export default function App() {
     }
   };
 
-  const currentUpdateVer = updateInfo?.current_version || status?.version || "2.3.12";
+  const currentUpdateVer = updateInfo?.current_version || status?.version || "3.0.0";
   const availableReleases = updateInfo?.releases || [];
   const hasCurrentInReleases = useMemo(
     () => availableReleases.some((r) => r.version === currentUpdateVer),
@@ -2594,6 +2595,11 @@ export default function App() {
   const bypassApps = useMemo(() => status?.config.bypass_apps || [], [status?.config.bypass_apps]);
   const autoTransitIntervalMin = status?.config.auto_transit_interval_min || 10;
   const directDNSMode: DirectDNSMode = status?.config.direct_dns_mode || "auto";
+  const engineCore: EngineCore =
+    status?.engine_core === "sing-box" ||
+    (!status?.engine_core && status?.config.engine_core === "sing-box")
+      ? "sing-box"
+      : "traffic-box";
 
   const normalizeBypassAppKey = useCallback((rawPath: string): string => {
     const trimmed = rawPath.trim().replace(/^['"]+|['"]+$/g, "");
@@ -2905,6 +2911,20 @@ export default function App() {
     }
   };
 
+  const handleChangeEngineCore = async (core: EngineCore) => {
+    if (core === engineCore) return;
+    setSavingSettings(true);
+    try {
+      await api("/api/settings", "POST", { engine_core: core });
+      await Promise.all([refreshStatus(), refreshMonitor()]);
+      showMsg(`代理内核已切换为 ${core}`, "success");
+    } catch (e) {
+      showMsg(e instanceof Error ? e.message : "切换代理内核失败", "destructive");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
   const handleChangeDirectDNSMode = async (mode: DirectDNSMode) => {
     if (mode === directDNSMode) return;
     setSavingSettings(true);
@@ -3192,7 +3212,7 @@ export default function App() {
                 data-tip-desc="点击查看更新说明并一键完成升级"
                 className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 hover:bg-emerald-500/25 dark:text-emerald-400 transition-colors cursor-pointer"
               >
-                <span>v{status?.version || "2.3.12"}</span>
+                <span>v{status?.version || "3.0.0"}</span>
                 <ArrowUp className="h-2.5 w-2.5 stroke-[2.5]" />
               </button>
             ) : (
@@ -3204,7 +3224,7 @@ export default function App() {
                 data-tip-desc="点击检查 GitHub Release 新版本"
                 className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:bg-muted/80 hover:text-foreground transition-colors cursor-pointer"
               >
-                v{status?.version || "2.3.12"}
+                v{status?.version || "3.0.0"}
               </button>
             )}
           </div>
@@ -6444,6 +6464,44 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center justify-between gap-2 px-3 py-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-muted-foreground">代理内核</span>
+                          {status?.singbox_running && (status.engine_version || status.engine_memory_text) && (
+                            <span className="truncate font-mono text-[10px] text-muted-foreground">
+                              {[
+                                status.engine_version ? `v${status.engine_version}` : "",
+                                status.engine_memory_text || "",
+                              ]
+                                .filter(Boolean)
+                                .join(" / ")}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center rounded-md bg-muted p-0.5 shrink-0">
+                          {(
+                            [
+                              ["traffic-box", status?.traffic_box_available !== false],
+                              ["sing-box", status?.sing_box_available !== false],
+                            ] as [EngineCore, boolean][]
+                          ).map(([core, avail]) => (
+                            <button
+                              key={core}
+                              type="button"
+                              disabled={savingSettings || (!avail && engineCore !== core)}
+                              onClick={() => void handleChangeEngineCore(core)}
+                              className={`rounded px-2 py-0.5 font-mono text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                                engineCore === core
+                                  ? "bg-background text-foreground shadow-sm"
+                                  : "text-muted-foreground hover:text-foreground"
+                              }`}
+                            >
+                              {core}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 px-3 py-2">
                         <span
                           className="text-muted-foreground"
                           data-tip={
@@ -6616,7 +6674,7 @@ export default function App() {
                       <div className="flex items-center justify-between gap-2 px-3 py-2">
                         <div className="flex items-center gap-2">
                           <span className="text-muted-foreground">当前版本</span>
-                          <code className="font-mono font-semibold">v{status?.version || "2.3.12"}</code>
+                          <code className="font-mono font-semibold">v{status?.version || "3.0.0"}</code>
                           {updateInfo?.has_update && updateInfo.latest_version && (
                             <Badge variant="success" className="px-1.5 py-0 font-mono text-[10px]">
                               可升级 v{updateInfo.latest_version}
