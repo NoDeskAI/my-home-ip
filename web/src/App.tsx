@@ -2442,7 +2442,7 @@ export default function App() {
     }
   };
 
-  const currentUpdateVer = updateInfo?.current_version || status?.version || "3.0.1";
+  const currentUpdateVer = updateInfo?.current_version || status?.version || "3.0.2";
   const availableReleases = updateInfo?.releases || [];
   const hasCurrentInReleases = useMemo(
     () => availableReleases.some((r) => r.version === currentUpdateVer),
@@ -3212,7 +3212,7 @@ export default function App() {
                 data-tip-desc="点击查看更新说明并一键完成升级"
                 className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 hover:bg-emerald-500/25 dark:text-emerald-400 transition-colors cursor-pointer"
               >
-                <span>v{status?.version || "3.0.1"}</span>
+                <span>v{status?.version || "3.0.2"}</span>
                 <ArrowUp className="h-2.5 w-2.5 stroke-[2.5]" />
               </button>
             ) : (
@@ -3224,7 +3224,7 @@ export default function App() {
                 data-tip-desc="点击检查 GitHub Release 新版本"
                 className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:bg-muted/80 hover:text-foreground transition-colors cursor-pointer"
               >
-                v{status?.version || "3.0.1"}
+                v{status?.version || "3.0.2"}
               </button>
             )}
           </div>
@@ -6691,7 +6691,7 @@ export default function App() {
                       <div className="flex items-center justify-between gap-2 px-3 py-2">
                         <div className="flex items-center gap-2">
                           <span className="text-muted-foreground">当前版本</span>
-                          <code className="font-mono font-semibold">v{status?.version || "3.0.1"}</code>
+                          <code className="font-mono font-semibold">v{status?.version || "3.0.2"}</code>
                           {updateInfo?.has_update && updateInfo.latest_version && (
                             <Badge variant="success" className="px-1.5 py-0 font-mono text-[10px]">
                               可升级 v{updateInfo.latest_version}
