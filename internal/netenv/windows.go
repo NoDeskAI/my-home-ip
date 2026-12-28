@@ -796,8 +796,10 @@ func detectSubnetsAndVPNTunnelsWindows(rows []mibIPForwardRow, physIfIdx int, ot
 	if len(vpnRoutes) > 0 {
 		names := make([]string, 0, len(vpnRoutes))
 		ownerByName := map[string]string{}
+		idxByName := map[string]int{}
 		for idx, n := range vpnNameByIdx {
 			ownerByName[n] = vpnOwnerByIdx[idx]
+			idxByName[n] = idx
 		}
 		for n := range vpnRoutes {
 			names = append(names, n)
@@ -805,9 +807,10 @@ func detectSubnetsAndVPNTunnelsWindows(rows []mibIPForwardRow, physIfIdx int, ot
 		sort.Strings(names)
 		for _, n := range names {
 			tunnels = append(tunnels, VPNTunnelInfo{
-				Interface: n,
-				OwnerName: ownerByName[n],
-				Routes:    vpnRoutes[n],
+				Interface:  n,
+				OwnerName:  ownerByName[n],
+				Routes:     vpnRoutes[n],
+				DNSServers: detectPhysicalDNSWindows(idxByName[n], n),
 			})
 		}
 	}

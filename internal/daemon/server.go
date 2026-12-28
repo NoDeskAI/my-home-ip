@@ -29,7 +29,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "3.0.4"
+const DaemonVersion = "3.0.5"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -368,17 +368,31 @@ func (s *Server) optimizeAutoTransitAll(ctx context.Context, targetProxyID strin
 		physNIC = defaultPhysNICFallback()
 	}
 
+	_, probeBin := singbox.EffectiveAvailableCore(snap, s.sb.HintBinPath(), s.sb.BinPath())
+	if probeBin == "" {
+		probeBin = s.sb.BinPath()
+	}
+	if probeBin == "" {
+		probeBin = singbox.FindBinary("")
+	}
+
 	var results []map[string]any
 	var lastErr error
 	for _, p := range targets {
+		if ctx.Err() != nil {
+			return results, ctx.Err()
+		}
 		probeTarget := p
 		if force {
 			// Manual re-optimization picks the strictly lowest latency candidate without hysteresis lock
 			probeTarget.AutoTransitNodeID = ""
 		}
 		now := time.Now().Format("15:04:05")
-		dec, err := singbox.EvaluateOptimalClashTransit(ctx, s.sb.BinPath(), physNIC, probeTarget, snap.Clash.Nodes)
+		dec, err := singbox.EvaluateOptimalClashTransit(ctx, probeBin, physNIC, probeTarget, snap.Clash.Nodes)
 		if err != nil || !dec.Success {
+			if ctx.Err() != nil {
+				return results, ctx.Err()
+			}
 			errMsg := ""
 			if err != nil {
 				errMsg = err.Error()
@@ -1671,7 +1685,7 @@ func (s *Server) ingestGeneralHistoryFromKernel(conns []singbox.KernelConnection
 		if strings.HasPrefix(leaf, "sni-bridge-") || strings.HasPrefix(leaf, "out-res-") || strings.HasPrefix(leaf, "dns-") {
 			continue
 		}
-		if strings.HasPrefix(c.Metadata.Type, "mixed/in-res-") || c.Metadata.DestinationPort == "53" {
+		if isKernelResInboundMetaType(c.Metadata.Type) || c.Metadata.DestinationPort == "53" {
 			continue
 		}
 

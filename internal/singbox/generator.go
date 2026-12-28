@@ -113,6 +113,7 @@ type Manager struct {
 	preferredWinTUNName string
 	tunSubnet           string
 	tunFallbackWarn     string
+	wfpGuard            netenv.TUNLeakGuard
 	ownerUID            int
 	ownerGID            int
 	carryTrafficBytes   int64
@@ -1446,6 +1447,14 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 				"port":    []int{53},
 				"action":  "hijack-dns",
 			})
+			if useFakeIP {
+				// Reject opportunistic RFC 7858 DNS-over-TLS (port 853) on tun-myhomeip so clients fall back to port-53 Fake-IP hijack.
+				routeRules = append(routeRules, map[string]any{
+					"inbound": []string{"tun-myhomeip"},
+					"port":    []int{853},
+					"action":  "reject",
+				})
+			}
 		} else {
 			// Pinned-App-only TUN mode: answer OS DNS queries sent to the synthetic TUN peer IP (198.51.100.2:53)
 			// without globally hijacking unconfigured apps' direct queries to external DNS servers.
@@ -1884,11 +1893,12 @@ func BuildConfigWithWorkDir(cfg model.AppConfig, env netenv.EnvironmentSnapshot,
 			},
 		}, dnsRules...)
 
-		// On Windows (when no corporate Split-Tunnel VPN adapter is active and general Clash / Series Domain TUN
+		// On Windows (when no corporate Split-DNS VPN adapter is active and general Clash / Series Domain TUN
 		// routing is enabled), enable sing-tun's dynamic WFP strict_route filters ("block ipv4 dns", "block ipv6 dns",
 		// "block ipv6" on non-TUN interfaces while permitting sing-box.exe and tun-myhomeip) so Windows Dnscache SMHNR
 		// cannot leak parallel plaintext DNS queries out physical Wi-Fi/Ethernet (192.168.x.1:53 / fe80::...:53) to GFW.
-		strictRoute := runtime.GOOS == "windows" && len(env.VPNTunnels) == 0 && (clashNeedTUN || len(domGroups) > 0)
+		// Pure L3 virtual LANs without custom DNS (such as Radmin VPN / ZeroTier) keep strict_route enabled.
+		strictRoute := runtime.GOOS == "windows" && !netenv.HasSplitDNSVPNTunnels(env.VPNTunnels) && (clashNeedTUN || len(domGroups) > 0)
 		inbounds = append([]map[string]any{
 			{
 				"type":                  "tun",
@@ -2730,9 +2740,68 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 	}
 
 	if withTUN {
+		if runtime.GOOS == "windows" && strings.TrimSpace(tunName) != "" {
+			m.activateWindowsTUNLeakGuardLocked(strings.TrimSpace(tunName), desiredBin, cfg, env)
+		}
 		netenv.FlushSystemDNSCache()
 	}
 	return nil
+}
+
+func (m *Manager) closeWFPGuardLocked() {
+	m.stateMu.Lock()
+	g := m.wfpGuard
+	m.wfpGuard = nil
+	m.stateMu.Unlock()
+	if g != nil {
+		_ = g.Close()
+	}
+}
+
+func (m *Manager) activateWindowsTUNLeakGuardLocked(tunName, desiredBin string, cfg model.AppConfig, env netenv.EnvironmentSnapshot) {
+	m.closeWFPGuardLocked()
+	needGlobalGuard := (cfg.Clash.Enabled && len(cfg.Clash.Nodes) > 0 && cfg.TunEnabled) || len(model.EffectiveDomainRules(cfg)) > 0
+	if !needGlobalGuard || !m.privileged || !netenv.IsPrivileged() {
+		return
+	}
+
+	var allowedPaths []string
+	if desiredBin != "" {
+		allowedPaths = append(allowedPaths, desiredBin)
+		binDir := filepath.Dir(desiredBin)
+		for _, sib := range []string{"myhomeipd.exe", "traffic-box.exe", "sing-box.exe"} {
+			allowedPaths = append(allowedPaths, filepath.Join(binDir, sib))
+		}
+	}
+	allowedPaths = append(allowedPaths, env.TunnelProcessPaths...)
+	var allowedIfaces, allowedDNS []string
+	for _, vt := range env.VPNTunnels {
+		if vt.OwnerPath != "" {
+			allowedPaths = append(allowedPaths, vt.OwnerPath)
+		}
+		if len(vt.DNSServers) > 0 || len(vt.DNSDomains) > 0 {
+			if vt.Interface != "" {
+				allowedIfaces = append(allowedIfaces, vt.Interface)
+			}
+			allowedDNS = append(allowedDNS, vt.DNSServers...)
+		}
+	}
+	for _, ba := range cfg.BypassApps {
+		if strings.TrimSpace(ba.AppPath) != "" {
+			allowedPaths = append(allowedPaths, ba.AppPath)
+		}
+	}
+
+	if guard, err := netenv.OpenTUNLeakGuard(netenv.TUNLeakGuardOptions{
+		TUNInterfaceName:  tunName,
+		AllowedAppPaths:   allowedPaths,
+		AllowedInterfaces: allowedIfaces,
+		AllowedDNSServers: allowedDNS,
+	}); err == nil && guard != nil {
+		m.stateMu.Lock()
+		m.wfpGuard = guard
+		m.stateMu.Unlock()
+	}
 }
 
 func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sniBridgePort int) error {
@@ -2911,6 +2980,7 @@ func (m *Manager) Stop() {
 }
 
 func (m *Manager) stopLocked() {
+	m.closeWFPGuardLocked()
 	m.stateMu.Lock()
 	cmd := m.cmd
 	done := m.procDone
@@ -4429,6 +4499,10 @@ func ParseSingBoxOutboundErrorLine(line string) (OutboundErrorEvent, bool) {
 	if !strings.Contains(line, "ERROR ") {
 		return OutboundErrorEvent{}, false
 	}
+	if strings.Contains(line, "inbound/in-delay-probe") {
+		// Ignore background latency sweep failures against non-traffic nodes so speed tests never trigger false failovers.
+		return OutboundErrorEvent{}, false
+	}
 	const marker = "using outbound/"
 	mIdx := strings.Index(line, marker)
 	if mIdx < 0 {
@@ -4459,17 +4533,19 @@ func ParseSingBoxOutboundErrorLine(line string) (OutboundErrorEvent, bool) {
 
 	summary := "上游代理连接失败"
 	switch {
-	case strings.Contains(lr, "reset by peer") || strings.Contains(lr, "eof") || strings.Contains(lr, "forcibly closed"):
+	case strings.Contains(lr, "reset by peer") || strings.Contains(lr, "eof") || strings.Contains(lr, "forcibly closed") || strings.Contains(reason, "强迫关闭") || strings.Contains(reason, "连接被重置"):
 		summary = "连接被重置或前置拦截了目标端口"
 	case strings.Contains(lr, "407") || strings.Contains(lr, "auth") || strings.Contains(lr, "username") || strings.Contains(lr, "password"):
 		summary = "代理认证失败或账号已失效"
 	case strings.Contains(lr, "unexpected http response status") || strings.Contains(lr, "status: 502") || strings.Contains(lr, "status: 503") || strings.Contains(lr, "status: 504"):
 		summary = "节点网关返回 HTTP 502/503 异常，当前节点不可用"
-	case strings.Contains(lr, "refused"):
+	case strings.Contains(lr, "websocket handshake failed") || strings.Contains(lr, "handshake failed"):
+		summary = "节点协议握手失败，当前节点不可用"
+	case strings.Contains(lr, "refused") || strings.Contains(reason, "拒绝"):
 		summary = "目标代理服务器拒绝连接"
 	case strings.Contains(lr, "no such host") || strings.Contains(lr, "lookup "):
 		summary = "代理服务器域名解析失败"
-	case strings.Contains(lr, "timeout") || strings.Contains(lr, "timed out") || strings.Contains(lr, "deadline exceeded"):
+	case strings.Contains(lr, "timeout") || strings.Contains(lr, "timed out") || strings.Contains(lr, "deadline exceeded") || strings.Contains(lr, "deadline has elapsed") || strings.Contains(reason, "超时"):
 		summary = "连接代理服务器超时"
 	}
 	return OutboundErrorEvent{
@@ -4656,13 +4732,22 @@ func EvaluateOptimalClashTransit(ctx context.Context, binPath, physNIC string, p
 		_ = proc.Wait()
 	}()
 
-	waitDeadline := time.Now().Add(1200 * time.Millisecond)
+	waitDeadline := time.Now().Add(3500 * time.Millisecond)
+	lastPort := strconv.Itoa(wired[len(wired)-1].port)
+	firstPort := strconv.Itoa(wired[0].port)
 	for time.Now().Before(waitDeadline) {
-		if c, dErr := net.DialTimeout("tcp4", "127.0.0.1:"+strconv.Itoa(wired[0].port), 80*time.Millisecond); dErr == nil {
-			_ = c.Close()
-			break
+		cFirst, errFirst := net.DialTimeout("tcp4", "127.0.0.1:"+firstPort, 80*time.Millisecond)
+		if errFirst == nil {
+			_ = cFirst.Close()
+			if lastPort == firstPort {
+				break
+			}
+			if cLast, errLast := net.DialTimeout("tcp4", "127.0.0.1:"+lastPort, 80*time.Millisecond); errLast == nil {
+				_ = cLast.Close()
+				break
+			}
 		}
-		time.Sleep(40 * time.Millisecond)
+		time.Sleep(45 * time.Millisecond)
 	}
 
 	type sample struct {

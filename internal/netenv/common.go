@@ -61,6 +61,38 @@ type DiscoveredApp struct {
 	Path string
 }
 
+// HasSplitDNSVPNTunnels reports whether any active VPN tunnel configures its own DNS servers
+// or search domains (requiring Split-DNS exemptions). Pure L3 virtual LAN adapters without DNS
+// (such as Radmin VPN, ZeroTier, or Hamachi) return false so strict DNS/IPv6 leak protection stays active.
+func HasSplitDNSVPNTunnels(tunnels []VPNTunnelInfo) bool {
+	for _, vt := range tunnels {
+		for _, s := range vt.DNSServers {
+			if strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+		for _, d := range vt.DNSDomains {
+			if strings.TrimSpace(d) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TUNLeakGuardOptions configures dynamic OS-level DNS & IPv6 leak protection while an IPv4 TUN adapter is active.
+type TUNLeakGuardOptions struct {
+	TUNInterfaceName  string
+	AllowedAppPaths   []string
+	AllowedInterfaces []string
+	AllowedDNSServers []string
+}
+
+// TUNLeakGuard holds an active dynamic OS firewall/WFP session that prevents non-TUN DNS and IPv6 leaks.
+type TUNLeakGuard interface {
+	Close() error
+}
+
 func readUTF16ZAt(buf []byte, off int) string {
 	if off < 0 || off+2 > len(buf) {
 		return ""

@@ -242,6 +242,20 @@ func stripKernelProcUser(raw string) string {
 	return clean
 }
 
+// isKernelTUNMetaType recognizes TUN inbound connection metadata across both sing-box ("tun/tun-myhomeip")
+// and traffic-box ("tun-myhomeip (TUN)").
+func isKernelTUNMetaType(metaType string) bool {
+	low := strings.ToLower(strings.TrimSpace(metaType))
+	return strings.HasPrefix(low, "tun/") || strings.HasPrefix(low, "tun-") || strings.Contains(low, "(tun)")
+}
+
+// isKernelResInboundMetaType recognizes internal residential mixed/SOCKS5 inbound hops across both
+// sing-box ("mixed/in-res-<id>") and traffic-box ("in-res-<id> (SOCKS5)" / "in-res-<id> (HTTP)").
+func isKernelResInboundMetaType(metaType string) bool {
+	low := strings.ToLower(strings.TrimSpace(metaType))
+	return strings.HasPrefix(low, "mixed/in-res-") || strings.HasPrefix(low, "in-res-")
+}
+
 func (s *Server) sampleMonitorTick() {
 	now := time.Now()
 	nowMs := now.UnixMilli()
@@ -394,35 +408,54 @@ func (s *Server) sampleMonitorTick() {
 	var emergencyHealClashReason string
 	stalledClashHandshakes := 0
 
+	autoTransitProxiesByNode := map[string][]string{}
+	for _, p := range cfg.Proxies {
+		if model.EffectiveTransitMode(p) == model.TransitModeAuto && strings.TrimSpace(p.AutoTransitNodeID) != "" {
+			nid := strings.TrimSpace(p.AutoTransitNodeID)
+			autoTransitProxiesByNode[nid] = append(autoTransitProxiesByNode[nid], p.ID)
+		}
+	}
+
+	recordResProxyFail := func(pid, summary string) {
+		h := m.resHealth[pid]
+		if h == nil {
+			h = &runtimeOutboundHealth{}
+			m.resHealth[pid] = h
+		}
+		if nowUnix-h.lastFailUnix > 45 {
+			h.failStreak = 0
+		}
+		h.failStreak++
+		h.lastFailUnix = nowUnix
+		h.summary = summary
+		if h.failStreak >= 2 {
+			s.disp.MarkProxyUnhealthy(pid, 60*time.Second)
+			if nowUnix-h.lastHealUnix >= 25 {
+				if p, exists := proxyByID[pid]; exists && model.EffectiveTransitMode(p) == model.TransitModeAuto {
+					h.lastHealUnix = nowUnix
+					emergencyHealProxyIDs = append(emergencyHealProxyIDs, pid)
+				}
+			}
+		}
+	}
+
 	for _, ev := range logErrEvents {
 		if strings.HasPrefix(ev.OutboundTag, "out-") && !strings.HasPrefix(ev.OutboundTag, "out-ser-") {
 			pid := strings.TrimPrefix(ev.OutboundTag, "out-")
-			h := m.resHealth[pid]
-			if h == nil {
-				h = &runtimeOutboundHealth{}
-				m.resHealth[pid] = h
-			}
-			if nowUnix-h.lastFailUnix > 45 {
-				h.failStreak = 0
-			}
-			h.failStreak++
-			h.lastFailUnix = nowUnix
-			h.summary = ev.Summary
-			if h.failStreak >= 2 {
-				s.disp.MarkProxyUnhealthy(pid, 60*time.Second)
-				if nowUnix-h.lastHealUnix >= 25 {
-					if p, exists := proxyByID[pid]; exists && model.EffectiveTransitMode(p) == model.TransitModeAuto {
-						h.lastHealUnix = nowUnix
-						emergencyHealProxyIDs = append(emergencyHealProxyIDs, pid)
-					}
-				}
-			}
+			recordResProxyFail(pid, ev.Summary)
 		} else if strings.HasPrefix(ev.OutboundTag, "clash-") || strings.HasPrefix(ev.OutboundTag, "cnode-") {
 			evNodeID := ""
 			if strings.HasPrefix(ev.OutboundTag, "cnode-") {
 				evNodeID = nodeIDByTag[ev.OutboundTag]
+				// If an active residential proxy uses this Clash node as its independent AutoTransit hop,
+				// attribute the transit dial failure so triggerAutoTransitAsync immediately switches transit!
+				if evNodeID != "" {
+					for _, pid := range autoTransitProxiesByNode[evNodeID] {
+						recordResProxyFail(pid, ev.Summary)
+					}
+				}
 				if activeClashID != "" && evNodeID != "" && evNodeID != activeClashID {
-					// Ignore probe/transit errors belonging to a non-active Clash node
+					// Do not disturb general Clash auto-node selection for a non-active Clash node
 					continue
 				}
 			}
@@ -533,7 +566,7 @@ func (s *Server) sampleMonitorTick() {
 				}
 			}
 
-			isTunMeta := strings.HasPrefix(c.Metadata.Type, "tun/")
+			isTunMeta := isKernelTUNMetaType(c.Metadata.Type)
 			matchType := "domain"
 			resolvedResPort := false
 			if isTunMeta {
@@ -750,7 +783,7 @@ func (s *Server) sampleMonitorTick() {
 		}
 
 		inboundLabel := fmt.Sprintf("系统代理 :%d", cfg.DispatcherPort)
-		if strings.HasPrefix(c.Metadata.Type, "tun/") {
+		if isKernelTUNMetaType(c.Metadata.Type) {
 			inboundLabel = "TUN (" + s.sb.TUNInterfaceName() + ")"
 		}
 		clientHop := srcApp

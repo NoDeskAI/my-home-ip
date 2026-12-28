@@ -1,0 +1,181 @@
+name: Dual-Platform Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v3.0.5)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish macOS + Windows Release
+    runs-on: macos-14
+    env:
+      KERNEL_BASE_TAG: "v3.0.4"
+      SINGBOX_VERSION: "1.13.19"
+      WINTUN_VERSION: "0.14.1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Verify version consistency
+        id: ver
+        run: |
+          set -euo pipefail
+          CODE_VER="$(sed -n 's/^const DaemonVersion = "\(.*\)"/\1/p' internal/daemon/server.go | head -n 1)"
+          if [[ -z "$CODE_VER" ]]; then
+            echo "Failed to parse DaemonVersion" >&2
+            exit 1
+          fi
+          TAG_NAME="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ "$TAG_NAME" != "v${CODE_VER}" ]]; then
+            echo "Tag ($TAG_NAME) does not match DaemonVersion (v${CODE_VER})" >&2
+            exit 1
+          fi
+          echo "version=${CODE_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Stage verified dual-platform kernels (traffic-box, sing-box, wintun.dll)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          STAGE_DL="$(mktemp -d)"
+          gh release download "${KERNEL_BASE_TAG}" \
+            -p "MyHomeIP-${KERNEL_BASE_TAG}-macos-arm64.zip" \
+            -p "MyHomeIP-${KERNEL_BASE_TAG}-windows-amd64.zip" \
+            -p "SHA256SUMS.txt" \
+            -D "$STAGE_DL"
+
+          (
+            cd "$STAGE_DL"
+            grep -E "MyHomeIP-${KERNEL_BASE_TAG}-(macos-arm64|windows-amd64)\.zip$" SHA256SUMS.txt | shasum -a 256 -c -
+          )
+
+          MAC_EX="$(mktemp -d)"
+          WIN_EX="$(mktemp -d)"
+          /usr/bin/ditto -x -k "$STAGE_DL/MyHomeIP-${KERNEL_BASE_TAG}-macos-arm64.zip" "$MAC_EX"
+          unzip -q "$STAGE_DL/MyHomeIP-${KERNEL_BASE_TAG}-windows-amd64.zip" -d "$WIN_EX"
+
+          mkdir -p "$RUNNER_TEMP/kernels" \
+            ".cache/traffic-box-windows" \
+            ".cache/sing-box-windows-${SINGBOX_VERSION}" \
+            ".cache/wintun-${WINTUN_VERSION}"
+
+          cp "$MAC_EX/MyHomeIP.app/Contents/MacOS/traffic-box" "$RUNNER_TEMP/kernels/traffic-box"
+          chmod +x "$RUNNER_TEMP/kernels/traffic-box"
+
+          sudo mkdir -p /usr/local/bin
+          sudo cp "$MAC_EX/MyHomeIP.app/Contents/MacOS/sing-box" /usr/local/bin/sing-box
+          sudo chmod +x /usr/local/bin/sing-box
+
+          cp "$WIN_EX/MyHomeIP/traffic-box.exe" ".cache/traffic-box-windows/traffic-box.exe"
+          cp "$WIN_EX/MyHomeIP/sing-box.exe" ".cache/sing-box-windows-${SINGBOX_VERSION}/sing-box.exe"
+          cp "$WIN_EX/MyHomeIP/wintun.dll" ".cache/wintun-${WINTUN_VERSION}/wintun.dll"
+
+          rm -rf "$STAGE_DL" "$MAC_EX" "$WIN_EX"
+
+      - name: Run unit tests (macOS)
+        run: |
+          go test ./internal/netenv ./internal/daemon
+
+      - name: Build frontend & macOS arm64 bundles (.app, .zip, .dmg)
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.version }}"
+          (cd web && npm ci)
+          TRAFFIC_BOX_BIN="$RUNNER_TEMP/kernels/traffic-box" bash scripts/build.sh
+
+          MAC_ZIP="dist/MyHomeIP-v${VERSION}-macos-arm64.zip"
+          MAC_DMG="dist/MyHomeIP-v${VERSION}-macos-arm64.dmg"
+          rm -f "$MAC_ZIP" "$MAC_DMG"
+
+          /usr/bin/ditto -c -k --keepParent dist/MyHomeIP.app "$MAC_ZIP"
+
+          DMG_STAGE="$(mktemp -d)"
+          /usr/bin/ditto dist/MyHomeIP.app "$DMG_STAGE/MyHomeIP.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "MyHomeIP" -srcfolder "$DMG_STAGE" -ov -format UDZO "$MAC_DMG"
+          rm -rf "$DMG_STAGE"
+
+      - name: Cross-compile Windows amd64 installer & portable archive
+        run: |
+          set -euo pipefail
+          SKIP_WEB_BUILD=1 \
+            TRAFFIC_BOX_WIN_BIN="$PWD/.cache/traffic-box-windows/traffic-box.exe" \
+            bash scripts/build-windows.sh
+
+      - name: Verify all 4 dual-platform artifacts & generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.version }}"
+          cd dist
+          FILES=(
+            "MyHomeIP-v${VERSION}-macos-arm64.dmg"
+            "MyHomeIP-v${VERSION}-macos-arm64.zip"
+            "MyHomeIP-v${VERSION}-windows-amd64-setup.exe"
+            "MyHomeIP-v${VERSION}-windows-amd64.zip"
+          )
+          for f in "${FILES[@]}"; do
+            if [[ ! -s "$f" ]]; then
+              echo "Error: missing required release artifact $f" >&2
+              exit 1
+            fi
+          done
+          shasum -a 256 "${FILES[@]}" > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.version }}"
+          TAG="${{ steps.ver.outputs.tag }}"
+          NOTES_FILE="$(mktemp)"
+          cat <<'EOF' > "$NOTES_FILE"
+          ### Windows & macOS 双平台稳定性与防泄漏根治
+
+          - **Windows 原生动态 WFP 防泄漏守卫**：在 TUN 全局/域名接管激活时启用 `FWPM_SESSION_FLAG_DYNAMIC` 动态过滤（进程退出由内核自动清理零残留），阻断非 TUN 网卡明文 `53`/`853` DNS 抢答污染与公网/站点本地 IPv6 旁路泄漏，同时放行核心进程、强制直连应用与企业 Split-DNS，双内核（`traffic-box` / `sing-box`）一致生效。
+          - **纯三层虚拟组网网卡（Radmin VPN 等）兼容**：精准识别无 DNS 下发的虚拟局域网网卡，保留内网网段直通的同时不再误关闭 `strict_route`，并在 Fake-IP TUN 模式下拦截 `853`（DoT）绕行回退至 Fake-IP。
+          - **家宽独立前置故障实时自愈**：当家宽节点的独立智能前置（`AutoTransit`）连接异常时立即归因并触发后台重新优选，过滤 `in-delay-probe` 测速噪音，兼容中文 Windows 系统错误与 `traffic-box` 握手超时日志。
+          - **双内核连接监控入口准确识别**：兼容 `traffic-box` 与 `sing-box` 的 TUN 及家宽混合入站元数据格式，修复连接监控中 TUN 流量误显示为系统代理的问题。
+          EOF
+
+          ASSETS=(
+            "dist/MyHomeIP-v${VERSION}-macos-arm64.dmg"
+            "dist/MyHomeIP-v${VERSION}-macos-arm64.zip"
+            "dist/MyHomeIP-v${VERSION}-windows-amd64-setup.exe"
+            "dist/MyHomeIP-v${VERSION}-windows-amd64.zip"
+            "dist/SHA256SUMS.txt"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" --title "MyHomeIP ${TAG}" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" "${ASSETS[@]}" --title "MyHomeIP ${TAG}" --notes-file "$NOTES_FILE"
+          fi
+          rm -f "$NOTES_FILE"
