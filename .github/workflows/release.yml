@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v3.0.6)"
+        description: "Release tag (e.g. v3.0.7)"
         required: true
         type: string
 
@@ -19,7 +19,9 @@ jobs:
     name: Build & Publish macOS + Windows Release
     runs-on: macos-latest
     env:
-      KERNEL_BASE_TAG: "v3.0.5"
+      KERNEL_BASE_TAG: "v3.0.6"
+      TRAFFIC_BOX_REPO: "Xy718/traffic-box"
+      TRAFFIC_BOX_TAG: "v1.0.5"
       SINGBOX_VERSION: "1.13.19"
       WINTUN_VERSION: "0.14.1"
     steps:
@@ -83,18 +85,45 @@ jobs:
             ".cache/sing-box-windows-${SINGBOX_VERSION}" \
             ".cache/wintun-${WINTUN_VERSION}"
 
-          cp "$MAC_EX/MyHomeIP.app/Contents/MacOS/traffic-box" "$RUNNER_TEMP/kernels/traffic-box"
+          TB_DL="$(mktemp -d)"
+          if gh release download "${TRAFFIC_BOX_TAG}" -R "${TRAFFIC_BOX_REPO}" \
+            -p "traffic-box-${TRAFFIC_BOX_TAG}-macos-arm64" \
+            -p "traffic-box-${TRAFFIC_BOX_TAG}-windows-amd64.exe" \
+            -p "SHA256SUMS.txt" \
+            -D "$TB_DL" 2>/dev/null; then
+            (
+              cd "$TB_DL"
+              shasum -a 256 -c SHA256SUMS.txt
+            )
+            cp "$TB_DL/traffic-box-${TRAFFIC_BOX_TAG}-macos-arm64" "$RUNNER_TEMP/kernels/traffic-box"
+            cp "$TB_DL/traffic-box-${TRAFFIC_BOX_TAG}-windows-amd64.exe" ".cache/traffic-box-windows/traffic-box.exe"
+          else
+            echo "Building traffic-box ${TRAFFIC_BOX_TAG} directly from ${TRAFFIC_BOX_REPO}@${TRAFFIC_BOX_TAG}..."
+            if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+              brew install mingw-w64
+            fi
+            rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu
+            git clone --depth 1 --branch "${TRAFFIC_BOX_TAG}" "https://github.com/${TRAFFIC_BOX_REPO}.git" "$TB_DL/src"
+            (
+              cd "$TB_DL/src"
+              MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --target aarch64-apple-darwin -p traffic-box
+              cargo build --release --target x86_64-pc-windows-gnu -p traffic-box
+            )
+            cp "$TB_DL/src/target/aarch64-apple-darwin/release/traffic-box" "$RUNNER_TEMP/kernels/traffic-box"
+            cp "$TB_DL/src/target/x86_64-pc-windows-gnu/release/traffic-box.exe" ".cache/traffic-box-windows/traffic-box.exe"
+          fi
+
           chmod +x "$RUNNER_TEMP/kernels/traffic-box"
+          "$RUNNER_TEMP/kernels/traffic-box" version
 
           sudo mkdir -p /usr/local/bin
           sudo cp "$MAC_EX/MyHomeIP.app/Contents/MacOS/sing-box" /usr/local/bin/sing-box
           sudo chmod +x /usr/local/bin/sing-box
 
-          cp "$WIN_EX/MyHomeIP/traffic-box.exe" ".cache/traffic-box-windows/traffic-box.exe"
           cp "$WIN_EX/MyHomeIP/sing-box.exe" ".cache/sing-box-windows-${SINGBOX_VERSION}/sing-box.exe"
           cp "$WIN_EX/MyHomeIP/wintun.dll" ".cache/wintun-${WINTUN_VERSION}/wintun.dll"
 
-          rm -rf "$STAGE_DL" "$MAC_EX" "$WIN_EX"
+          rm -rf "$STAGE_DL" "$TB_DL" "$MAC_EX" "$WIN_EX"
 
       - name: Run unit tests (macOS)
         run: |
@@ -156,11 +185,12 @@ jobs:
           TAG="${{ steps.ver.outputs.tag }}"
           NOTES_FILE="$(mktemp)"
           cat <<'EOF' > "$NOTES_FILE"
-          ### 家宽模板唯一化与重复冲突保护
+          ### 内置 `traffic-box v1.0.5` 内存根因治理（常驻内存从 1.2 GB 压降至 ~32 MB）
 
-          - **预设快捷栏与弹窗状态感知**：顶部预设栏与编辑弹窗自动识别已添加的同系模板（兼容旧版 `xxx 系列` 与新版 `xxx 模板` 命名），已存在时标记为勾选状态并点击直接打开编辑，避免重复新建。
-          - **模板唯一性与冲突拦截**：前后端统一拦截同名/同系模板、同一应用重复绑定多个模板、以及域名集合已被已有模板完全包含或被前序启用模板静默覆盖的配置，同时完整兼容不同预设间共享的第三方验证/支付域名。
-          - **历史重复克隆模板自动收敛**：启动加载配置时自动合并同一规范名、同一主备家宽出口与防泄漏策略下的历史重复模板，保留原模板 ID 与命中统计并无损合并域名与应用集合。
+          - **TUN `smoltcp` TCP 缓冲收敛与半关闭/被拒连接即时 `RST` 回收**：将本地虚拟 TUN 单连接缓冲区由 `512 KB + 双 256 槽通道` 收敛至 `48 KB + 16 槽背压通道`；对被拒绝（如 853 DoT）、拨号失败及取消的 TCP 流改用 `RST` 即时释放（并提供无状态零分配 `RST+ACK` 快路径与已知 Fake-IP 零等待直拨），彻底消除半关闭 `FinWait` 僵尸套接字滞留 300 秒导致的 GB 级内存堆积。
+          - **`.srs` 规则集单栈 DFS 解码与 `RegexSet` 合并**：将 `geosite-noncn.srs` 等规则集内 150+ 条独立 `Regex` 合并为单一有界 `RegexSet`，并用单缓冲迭代 DFS 替代 LOUDS 字典树 BFS 解码、去除重复域名数组拷贝，大幅降低多线程正则 DFA 缓存膨胀。
+          - **Hysteria2 / TUIC 空闲 QUIC 节点自动回收**：引入活跃流引用计数的保活与空闲回收器，被选中的活跃节点持续保活，而 `clash-auto` 测速唤醒的未选中 QUIC 节点在无流空闲 20 秒后自动关闭释放全部窗口内存。
+          - **Fake-IP 容量环异步防抖落盘与 DoH 连接池复用**：将 `FakeIpStore` 收敛为 8192 容量环并改为 15 秒异步防抖落盘（消除高频同步克隆整表），同时共享全局 `rustls` 根证书库、复用加密 DoH Keep-Alive TLS 长连接并补充 30 秒空记录负缓存。
           EOF
 
           ASSETS=(
