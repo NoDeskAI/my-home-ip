@@ -29,7 +29,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "3.0.5"
+const DaemonVersion = "3.0.6"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -2645,25 +2645,23 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 		failMode := model.EffectiveSeriesFailMode(req.FailMode)
 
 		var savedID string
+		var validationErr error
 		_, err := s.store.Update(func(cfg *model.AppConfig) error {
+			existingIdx := -1
 			if req.ID != "" {
 				for i := range cfg.Series {
 					if cfg.Series[i].ID == req.ID {
-						cfg.Series[i].Name = name
-						cfg.Series[i].ProxyID = req.ProxyID
-						cfg.Series[i].BackupProxyID = backupProxyID
-						cfg.Series[i].FailMode = failMode
-						cfg.Series[i].Enabled = enabled
-						cfg.Series[i].Apps = apps
-						cfg.Series[i].Domains = domains
-						savedID = req.ID
-						return nil
+						existingIdx = i
+						break
 					}
 				}
 			}
-			savedID = model.NewID("ser")
-			cfg.Series = append(cfg.Series, model.Series{
-				ID:            savedID,
+			candID := ""
+			if existingIdx >= 0 {
+				candID = req.ID
+			}
+			candidate := model.Series{
+				ID:            candID,
 				Name:          name,
 				ProxyID:       req.ProxyID,
 				BackupProxyID: backupProxyID,
@@ -2671,9 +2669,35 @@ func (s *Server) handleSeries(w http.ResponseWriter, r *http.Request) {
 				Enabled:       enabled,
 				Apps:          apps,
 				Domains:       domains,
-			})
+			}
+			isSimpleDisable := existingIdx >= 0 && cfg.Series[existingIdx].Enabled && !enabled &&
+				model.CanonicalSeriesIdentityName(cfg.Series[existingIdx].Name) == model.CanonicalSeriesIdentityName(name)
+			if !isSimpleDisable {
+				if verr := model.ValidateSeriesConflict(cfg.Series, candidate); verr != nil {
+					validationErr = verr
+					return verr
+				}
+			}
+			if existingIdx >= 0 {
+				cfg.Series[existingIdx].Name = name
+				cfg.Series[existingIdx].ProxyID = req.ProxyID
+				cfg.Series[existingIdx].BackupProxyID = backupProxyID
+				cfg.Series[existingIdx].FailMode = failMode
+				cfg.Series[existingIdx].Enabled = enabled
+				cfg.Series[existingIdx].Apps = apps
+				cfg.Series[existingIdx].Domains = domains
+				savedID = req.ID
+				return nil
+			}
+			savedID = model.NewID("ser")
+			candidate.ID = savedID
+			cfg.Series = append(cfg.Series, candidate)
 			return nil
 		})
+		if validationErr != nil {
+			writeErr(w, http.StatusBadRequest, validationErr)
+			return
+		}
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return

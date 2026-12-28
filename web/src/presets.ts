@@ -505,3 +505,124 @@ export function findMissingPresetDomains(
   }
   return { preset: matchedPreset, missing };
 }
+
+export function canonicalSeriesName(raw: string): string {
+  const collapsed = raw.trim().replace(/\s+/g, " ").toLowerCase();
+  if (!collapsed) return "";
+  for (const suffix of [" 系列", " 模板", "系列", "模板"]) {
+    if (collapsed.endsWith(suffix)) {
+      const base = collapsed.slice(0, -suffix.length).trim();
+      if (base) return base;
+    }
+  }
+  return collapsed;
+}
+
+export function normalizeAppPathKey(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/^["']+|["']+$/g, "");
+  if (!trimmed || trimmed === ".") return "";
+  const isWin =
+    trimmed.includes("\\") || /^[a-zA-Z]:/.test(trimmed) || /\.exe$/i.test(trimmed);
+  if (isWin) {
+    const norm = trimmed.replace(/\//g, "\\").replace(/\\+$/, "");
+    if (/^[a-zA-Z]:$/.test(norm)) return "";
+    return norm.toLowerCase();
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+export function findOwnerSeriesForApp(
+  seriesList: Series[],
+  appPath: string,
+  excludeSeriesId?: string | null
+): Series | null {
+  const key = normalizeAppPathKey(appPath);
+  if (!key) return null;
+  for (const s of seriesList) {
+    if (excludeSeriesId && s.id === excludeSeriesId) continue;
+    if ((s.apps || []).some((a) => normalizeAppPathKey(a.app_path) === key)) {
+      return s;
+    }
+  }
+  return null;
+}
+
+function isDomainRuleCoveredByOther(rule: string, otherNormDomains: string[]): boolean {
+  if (otherNormDomains.includes(rule)) return true;
+  const otherSuffixes: string[] = [];
+  const otherKeywords: string[] = [];
+  const otherFull = new Set<string>();
+  for (const d of otherNormDomains) {
+    if (d.startsWith("full:")) {
+      otherFull.add(d.slice(5));
+    } else if (d.startsWith("keyword:")) {
+      otherKeywords.push(d.slice(8));
+    } else {
+      otherSuffixes.push(d);
+    }
+  }
+  if (rule.startsWith("keyword:")) {
+    return otherKeywords.includes(rule.slice(8));
+  }
+  if (rule.startsWith("full:")) {
+    const host = rule.slice(5);
+    if (otherFull.has(host)) return true;
+    if (otherSuffixes.some((s) => host === s || host.endsWith(`.${s}`))) return true;
+    if (otherKeywords.some((kw) => host.includes(kw))) return true;
+    return false;
+  }
+  if (otherSuffixes.some((s) => rule === s || rule.endsWith(`.${s}`))) return true;
+  if (otherKeywords.some((kw) => rule.includes(kw))) return true;
+  return false;
+}
+
+export function findSeriesConflict(
+  seriesList: Series[],
+  candidate: {
+    id?: string | null;
+    name: string;
+    enabled?: boolean;
+    apps: SeriesApp[];
+    domains: string[];
+  }
+): string | null {
+  const candCanon = canonicalSeriesName(candidate.name);
+  const candDomains = parseDomainInput((candidate.domains || []).join("\n"));
+  const candEnabled = candidate.enabled ?? true;
+  let candIdx = seriesList.length;
+  if (candidate.id) {
+    const foundIdx = seriesList.findIndex((s) => s.id === candidate.id);
+    if (foundIdx >= 0) candIdx = foundIdx;
+  }
+
+  for (let i = 0; i < seriesList.length; i++) {
+    const other = seriesList[i];
+    if (candidate.id && other.id === candidate.id) continue;
+
+    if (candCanon && canonicalSeriesName(other.name) === candCanon) {
+      return `已存在同名或同系模板「${other.name}」，请直接编辑原模板`;
+    }
+
+    for (const app of candidate.apps || []) {
+      const key = normalizeAppPathKey(app.app_path);
+      if (key && (other.apps || []).some((oa) => normalizeAppPathKey(oa.app_path) === key)) {
+        return `应用「${app.app_name || app.app_path}」已关联在模板「${other.name}」中，请勿重复绑定`;
+      }
+    }
+
+    if (candDomains.length > 0) {
+      const otherDomains = parseDomainInput((other.domains || []).join("\n"));
+      if (otherDomains.length === 0) continue;
+      const otherSet = new Set(otherDomains);
+      if (candDomains.every((d) => otherSet.has(d))) {
+        return `当前域名集合已全部包含在模板「${other.name}」中，请直接编辑原模板`;
+      }
+      if (i < candIdx && other.enabled && candEnabled) {
+        if (candDomains.every((d) => isDomainRuleCoveredByOther(d, otherDomains))) {
+          return `当前域名集合已被前序模板「${other.name}」完全覆盖，请直接编辑原模板或调整域名`;
+        }
+      }
+    }
+  }
+  return null;
+}

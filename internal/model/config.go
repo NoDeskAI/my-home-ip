@@ -626,6 +626,7 @@ func (s *Store) load() error {
 		cfg.Series = []Series{}
 	}
 	MigrateLegacyRulesIntoSeries(&cfg)
+	DeduplicateRedundantSeries(&cfg)
 	cfg.BypassApps = NormalizeBypassApps(cfg.BypassApps)
 	NormalizeUpdateConfig(&cfg.Update)
 	s.cfg = cfg
@@ -840,6 +841,251 @@ func MigrateLegacyRulesIntoSeries(cfg *AppConfig) bool {
 	}
 	cfg.Rules = []AppRule{}
 	return true
+}
+
+// CanonicalSeriesIdentityName normalizes a template name for identity comparison,
+// collapsing whitespace, lowercasing, and unifying legacy "系列" / "模板" suffixes.
+func CanonicalSeriesIdentityName(raw string) string {
+	collapsed := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(raw)), " "))
+	if collapsed == "" {
+		return ""
+	}
+	base := collapsed
+	for _, suffix := range []string{" 系列", " 模板", "系列", "模板"} {
+		if strings.HasSuffix(base, suffix) {
+			trimmed := strings.TrimSpace(strings.TrimSuffix(base, suffix))
+			if trimmed != "" {
+				base = trimmed
+				break
+			}
+		}
+	}
+	return base
+}
+
+func compileSeriesDomainGroup(seriesID, seriesName string, normDomains []string) DomainRuleGroup {
+	grp := DomainRuleGroup{
+		SeriesID:   seriesID,
+		SeriesName: seriesName,
+	}
+	for _, norm := range normDomains {
+		switch {
+		case norm == "":
+			continue
+		case strings.HasPrefix(norm, "full:"):
+			body := strings.TrimPrefix(norm, "full:")
+			if ascii := DomainToASCII(body); ascii != "" {
+				grp.Full = append(grp.Full, ascii)
+			} else {
+				grp.Full = append(grp.Full, body)
+			}
+		case strings.HasPrefix(norm, "keyword:"):
+			kw := strings.TrimPrefix(norm, "keyword:")
+			grp.Keyword = append(grp.Keyword, ExpandKeywordForWire(kw)...)
+		default:
+			if ascii := DomainToASCII(norm); ascii != "" {
+				grp.Suffix = append(grp.Suffix, ascii)
+			} else {
+				grp.Suffix = append(grp.Suffix, norm)
+			}
+		}
+	}
+	return grp
+}
+
+func isDomainRuleCoveredByGroup(normRule string, grp DomainRuleGroup) bool {
+	if normRule == "" {
+		return true
+	}
+	switch {
+	case strings.HasPrefix(normRule, "keyword:"):
+		kw := strings.TrimPrefix(normRule, "keyword:")
+		expanded := ExpandKeywordForWire(kw)
+		if len(expanded) == 0 {
+			return false
+		}
+		kwSet := make(map[string]bool, len(grp.Keyword))
+		for _, existing := range grp.Keyword {
+			kwSet[existing] = true
+		}
+		for _, item := range expanded {
+			if !kwSet[item] {
+				return false
+			}
+		}
+		return true
+	case strings.HasPrefix(normRule, "full:"):
+		host := strings.TrimPrefix(normRule, "full:")
+		matched, _ := MatchDomain(host, []DomainRuleGroup{grp})
+		return matched
+	default:
+		s := normRule
+		if ascii := DomainToASCII(s); ascii != "" {
+			s = ascii
+		}
+		s = CanonicalHostFast(strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), ".")))
+		for _, d := range grp.Suffix {
+			if s == d || strings.HasSuffix(s, "."+d) {
+				return true
+			}
+		}
+		for _, kw := range grp.Keyword {
+			if strings.Contains(s, kw) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// ValidateSeriesConflict checks whether candidate conflicts with any existing residential template
+// by canonical template name, exclusive pinned application binding, or redundant/shadowed domain set.
+func ValidateSeriesConflict(seriesList []Series, candidate Series) error {
+	candCanon := CanonicalSeriesIdentityName(candidate.Name)
+	candDomains := NormalizeDomainList(candidate.Domains)
+
+	candIdx := len(seriesList)
+	if candidate.ID != "" {
+		for i, s := range seriesList {
+			if s.ID == candidate.ID {
+				candIdx = i
+				break
+			}
+		}
+	}
+
+	for i, other := range seriesList {
+		if candidate.ID != "" && other.ID == candidate.ID {
+			continue
+		}
+		if candCanon != "" && CanonicalSeriesIdentityName(other.Name) == candCanon {
+			return fmt.Errorf("已存在同名或同系模板「%s」，请直接编辑原模板", other.Name)
+		}
+
+		if len(candidate.Apps) > 0 && len(other.Apps) > 0 {
+			otherApps := make(map[string]bool, len(other.Apps))
+			for _, oa := range other.Apps {
+				if key := CrossPlatformAppKey(oa.AppPath); key != "" {
+					otherApps[key] = true
+				}
+			}
+			for _, ca := range candidate.Apps {
+				key := CrossPlatformAppKey(ca.AppPath)
+				if key != "" && otherApps[key] {
+					label := strings.TrimSpace(ca.AppName)
+					if label == "" {
+						label = CrossPlatformAppName(ca.AppPath)
+					}
+					return fmt.Errorf("应用「%s」已关联在模板「%s」中，请勿重复绑定", label, other.Name)
+				}
+			}
+		}
+
+		if len(candDomains) > 0 {
+			otherDomains := NormalizeDomainList(other.Domains)
+			if len(otherDomains) == 0 {
+				continue
+			}
+			otherSet := make(map[string]bool, len(otherDomains))
+			for _, d := range otherDomains {
+				otherSet[d] = true
+			}
+			allExactIncluded := true
+			for _, d := range candDomains {
+				if !otherSet[d] {
+					allExactIncluded = false
+					break
+				}
+			}
+			if allExactIncluded {
+				return fmt.Errorf("当前域名集合已全部包含在模板「%s」中，请直接编辑原模板", other.Name)
+			}
+
+			if i < candIdx && other.Enabled && candidate.Enabled {
+				otherGrp := compileSeriesDomainGroup(other.ID, other.Name, otherDomains)
+				allShadowed := true
+				for _, d := range candDomains {
+					if !isDomainRuleCoveredByGroup(d, otherGrp) {
+						allShadowed = false
+						break
+					}
+				}
+				if allShadowed {
+					return fmt.Errorf("当前域名集合已被前序模板「%s」完全覆盖，请直接编辑原模板或调整域名", other.Name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// DeduplicateRedundantSeries merges accidental clone templates that share the same canonical name,
+// primary/backup residential node, and failure policy while preserving the earliest template ID.
+func DeduplicateRedundantSeries(cfg *AppConfig) bool {
+	if len(cfg.Series) <= 1 {
+		return false
+	}
+	normBackup := func(s Series) string {
+		b := strings.TrimSpace(s.BackupProxyID)
+		if b == strings.TrimSpace(s.ProxyID) {
+			return ""
+		}
+		return b
+	}
+
+	kept := make([]Series, 0, len(cfg.Series))
+	changed := false
+	for _, s := range cfg.Series {
+		canon := CanonicalSeriesIdentityName(s.Name)
+		pID := strings.TrimSpace(s.ProxyID)
+		bID := normBackup(s)
+		fMode := EffectiveSeriesFailMode(s.FailMode)
+
+		merged := false
+		if canon != "" {
+			for idx := range kept {
+				k := &kept[idx]
+				if CanonicalSeriesIdentityName(k.Name) == canon &&
+					strings.TrimSpace(k.ProxyID) == pID &&
+					normBackup(*k) == bID &&
+					EffectiveSeriesFailMode(k.FailMode) == fMode {
+					seenApps := make(map[string]bool, len(k.Apps)+len(s.Apps))
+					for _, a := range k.Apps {
+						if key := CrossPlatformAppKey(a.AppPath); key != "" {
+							seenApps[key] = true
+						}
+					}
+					for _, a := range s.Apps {
+						clean := CleanCrossPlatformAppPath(a.AppPath)
+						key := CrossPlatformAppKey(clean)
+						if clean == "" || key == "" || seenApps[key] {
+							continue
+						}
+						seenApps[key] = true
+						appName := strings.TrimSpace(a.AppName)
+						if appName == "" {
+							appName = CrossPlatformAppName(clean)
+						}
+						k.Apps = append(k.Apps, SeriesApp{AppName: appName, AppPath: clean})
+					}
+					k.Domains = NormalizeDomainList(append(append([]string{}, k.Domains...), s.Domains...))
+					if s.Enabled {
+						k.Enabled = true
+					}
+					merged = true
+					changed = true
+					break
+				}
+			}
+		}
+		if !merged {
+			kept = append(kept, s)
+		}
+	}
+	if changed {
+		cfg.Series = kept
+	}
+	return changed
 }
 
 func (s *Store) saveLocked() error {

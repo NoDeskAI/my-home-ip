@@ -5,6 +5,7 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -62,7 +63,10 @@ import {
   SERIES_PRESETS,
   analyzeSeriesApps,
   findMissingPresetDomains,
+  findOwnerSeriesForApp,
+  findSeriesConflict,
   matchPresetApps,
+  normalizeAppPathKey,
   parseDomainInput,
   resolveSeriesPreset,
   type SeriesPreset,
@@ -904,6 +908,14 @@ export default function App() {
   useEffect(() => {
     seriesDialogOpenRef.current = seriesDialogOpen;
   }, [seriesDialogOpen]);
+  const seriesEditIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    seriesEditIdRef.current = seriesEditId;
+  }, [seriesEditId]);
+  const seriesListRef = useRef<Series[]>([]);
+  useEffect(() => {
+    seriesListRef.current = status?.config.series || [];
+  }, [status?.config.series]);
 
   const dismissNotify = useCallback((id: number) => {
     setNotifies((prev) => prev.filter((item) => item.id !== id));
@@ -1142,11 +1154,16 @@ export default function App() {
 
       if (target?.directSeries) {
         const s = target.directSeries;
+        const owner = findOwnerSeriesForApp(seriesListRef.current, path, s.id);
+        if (owner) {
+          showMsg(`应用「${finalName}」已关联在模板「${owner.name}」中，请勿重复绑定`, "warning");
+          return;
+        }
         const filtered = (s.apps || []).filter((a) => {
-          if (target.replacePath && a.app_path.toLowerCase() === target.replacePath.toLowerCase()) {
+          if (target.replacePath && normalizeAppPathKey(a.app_path) === normalizeAppPathKey(target.replacePath)) {
             return false;
           }
-          return a.app_path.toLowerCase() !== path.toLowerCase();
+          return normalizeAppPathKey(a.app_path) !== normalizeAppPathKey(path);
         });
         const nextApps = [...filtered, { app_name: finalName, app_path: path }];
         void (async () => {
@@ -1171,12 +1188,17 @@ export default function App() {
       }
 
       if (seriesDialogOpenRef.current) {
+        const owner = findOwnerSeriesForApp(seriesListRef.current, path, seriesEditIdRef.current);
+        if (owner) {
+          showMsg(`应用「${finalName}」已关联在模板「${owner.name}」中，请勿重复绑定`, "warning");
+          return;
+        }
         setSeriesApps((prev) => {
           const filtered = prev.filter((a) => {
-            if (target?.replacePath && a.app_path.toLowerCase() === target.replacePath.toLowerCase()) {
+            if (target?.replacePath && normalizeAppPathKey(a.app_path) === normalizeAppPathKey(target.replacePath)) {
               return false;
             }
-            return a.app_path.toLowerCase() !== path.toLowerCase();
+            return normalizeAppPathKey(a.app_path) !== normalizeAppPathKey(path);
           });
           return [...filtered, { app_name: finalName, app_path: path }];
         });
@@ -1948,7 +1970,25 @@ export default function App() {
   };
 
   // --- Series Actions ---
+  const existingSeriesByPresetKey = useMemo(() => {
+    const map = new Map<string, Series>();
+    for (const s of seriesList) {
+      const matched = resolveSeriesPreset(s.name, s.domains || []);
+      if (matched && !map.has(matched.key)) {
+        map.set(matched.key, s);
+      }
+    }
+    return map;
+  }, [seriesList]);
+
   const openNewSeriesDialog = (preset?: SeriesPreset) => {
+    if (preset) {
+      const existing = existingSeriesByPresetKey.get(preset.key);
+      if (existing) {
+        openEditSeriesDialog(existing);
+        return;
+      }
+    }
     if (proxies.length === 0) {
       setActiveNav("nodes");
       setNodeDialogOpen(true);
@@ -1964,7 +2004,11 @@ export default function App() {
     setManualAppName("");
     if (preset) {
       setSeriesName(preset.name);
-      setSeriesApps(matchPresetApps(preset, installedApps));
+      setSeriesApps(
+        matchPresetApps(preset, installedApps).filter(
+          (item) => !findOwnerSeriesForApp(seriesList, item.app_path, null)
+        )
+      );
       setSeriesDomainsText(preset.domains.join("\n"));
     } else {
       setSeriesName("");
@@ -2014,13 +2058,20 @@ export default function App() {
         .pop()
         ?.replace(/\.(app|exe|lnk)$/i, "") ||
       "App";
+    const owner = findOwnerSeriesForApp(seriesList, cleanPath, seriesEditId);
+    if (owner) {
+      showMsg(`应用「${inferredName}」已关联在模板「${owner.name}」中，请勿重复绑定`, "warning");
+      return;
+    }
     setInstalledApps((prev) =>
-      prev.some((a) => a.path.toLowerCase() === cleanPath.toLowerCase())
+      prev.some((a) => normalizeAppPathKey(a.path) === normalizeAppPathKey(cleanPath))
         ? prev
         : [{ name: inferredName, path: cleanPath }, ...prev]
     );
     setSeriesApps((prev) => {
-      const filtered = prev.filter((a) => a.app_path.toLowerCase() !== cleanPath.toLowerCase());
+      const filtered = prev.filter(
+        (a) => normalizeAppPathKey(a.app_path) !== normalizeAppPathKey(cleanPath)
+      );
       return [...filtered, { app_name: inferredName, app_path: cleanPath }];
     });
     setManualAppPath("");
@@ -2030,9 +2081,14 @@ export default function App() {
 
   const handleQuickLinkSeriesApp = async (s: Series, appItem: SeriesApp) => {
     const exists = (s.apps || []).some(
-      (a) => a.app_path.toLowerCase() === appItem.app_path.toLowerCase()
+      (a) => normalizeAppPathKey(a.app_path) === normalizeAppPathKey(appItem.app_path)
     );
     if (exists) return;
+    const owner = findOwnerSeriesForApp(seriesList, appItem.app_path, s.id);
+    if (owner) {
+      showMsg(`应用「${appItem.app_name}」已关联在模板「${owner.name}」中，请勿重复绑定`, "warning");
+      return;
+    }
     try {
       await api("/api/series", "POST", {
         id: s.id,
@@ -2078,14 +2134,26 @@ export default function App() {
   };
 
   const applyPresetToDialog = (preset: SeriesPreset) => {
+    const existing = existingSeriesByPresetKey.get(preset.key);
+    if (existing && existing.id !== seriesEditId) {
+      if (!seriesEditId) {
+        openEditSeriesDialog(existing);
+        showMsg(`已存在「${existing.name}」，已切换为编辑`, "warning");
+        return;
+      }
+      showMsg(`已存在「${existing.name}」，请勿合并重复预设`, "warning");
+      return;
+    }
     if (!seriesName.trim()) {
       setSeriesName(preset.name);
     }
-    const matched = matchPresetApps(preset, installedApps);
+    const matched = matchPresetApps(preset, installedApps).filter(
+      (item) => !findOwnerSeriesForApp(seriesList, item.app_path, seriesEditId)
+    );
     setSeriesApps((prev) => {
       const next = [...prev];
       for (const item of matched) {
-        if (!next.some((x) => x.app_path === item.app_path)) {
+        if (!next.some((x) => normalizeAppPathKey(x.app_path) === normalizeAppPathKey(item.app_path))) {
           next.push(item);
         }
       }
@@ -2106,8 +2174,13 @@ export default function App() {
         .pop()
         ?.replace(/\.(app|exe|lnk)$/i, "") ||
       "App";
+    const owner = findOwnerSeriesForApp(seriesList, seriesAppPicker, seriesEditId);
+    if (owner) {
+      showMsg(`应用「${name}」已关联在模板「${owner.name}」中，请勿重复绑定`, "warning");
+      return;
+    }
     setSeriesApps((prev) =>
-      prev.some((a) => a.app_path.toLowerCase() === seriesAppPicker.toLowerCase())
+      prev.some((a) => normalizeAppPathKey(a.app_path) === normalizeAppPathKey(seriesAppPicker))
         ? prev
         : [...prev, { app_name: name, app_path: seriesAppPicker }]
     );
@@ -2126,9 +2199,20 @@ export default function App() {
       showMsg("请至少添加 1 个应用或 1 条域名", "destructive");
       return;
     }
+    const existing = seriesEditId ? seriesList.find((x) => x.id === seriesEditId) : undefined;
+    const conflictMsg = findSeriesConflict(seriesList, {
+      id: seriesEditId,
+      name: seriesName.trim(),
+      enabled: existing ? existing.enabled : true,
+      apps: seriesApps,
+      domains: parsedSeriesDomains,
+    });
+    if (conflictMsg) {
+      showMsg(conflictMsg, "destructive");
+      return;
+    }
     setSavingSeries(true);
     try {
-      const existing = seriesEditId ? seriesList.find((x) => x.id === seriesEditId) : undefined;
       const cleanBackup =
         seriesBackupProxyId && seriesBackupProxyId !== "__none__" && seriesBackupProxyId !== seriesProxyId
           ? seriesBackupProxyId
@@ -2442,7 +2526,7 @@ export default function App() {
     }
   };
 
-  const currentUpdateVer = updateInfo?.current_version || status?.version || "3.0.5";
+  const currentUpdateVer = updateInfo?.current_version || status?.version || "3.0.6";
   const availableReleases = updateInfo?.releases || [];
   const hasCurrentInReleases = useMemo(
     () => availableReleases.some((r) => r.version === currentUpdateVer),
@@ -3212,7 +3296,7 @@ export default function App() {
                 data-tip-desc="点击查看更新说明并一键完成升级"
                 className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 hover:bg-emerald-500/25 dark:text-emerald-400 transition-colors cursor-pointer"
               >
-                <span>v{status?.version || "3.0.5"}</span>
+                <span>v{status?.version || "3.0.6"}</span>
                 <ArrowUp className="h-2.5 w-2.5 stroke-[2.5]" />
               </button>
             ) : (
@@ -3224,7 +3308,7 @@ export default function App() {
                 data-tip-desc="点击检查 GitHub Release 新版本"
                 className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:bg-muted/80 hover:text-foreground transition-colors cursor-pointer"
               >
-                v{status?.version || "3.0.5"}
+                v{status?.version || "3.0.6"}
               </button>
             )}
           </div>
@@ -4731,17 +4815,32 @@ export default function App() {
                   <Sparkles className="h-3.5 w-3.5" />
                   预设:
                 </span>
-                {SERIES_PRESETS.map((preset) => (
-                  <Button
-                    key={preset.key}
-                    size="sm"
-                    variant="secondary"
-                    className="h-6 px-2.5 text-[11px]"
-                    onClick={() => openNewSeriesDialog(preset)}
-                  >
-                    + {preset.label}
-                  </Button>
-                ))}
+                {SERIES_PRESETS.map((preset) => {
+                  const existing = existingSeriesByPresetKey.get(preset.key);
+                  return (
+                    <Button
+                      key={preset.key}
+                      size="sm"
+                      variant={existing ? "outline" : "secondary"}
+                      data-tip={existing ? `编辑「${existing.name}」` : undefined}
+                      className={
+                        existing
+                          ? "h-6 border-emerald-500/35 bg-emerald-500/10 px-2.5 text-[11px] text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                          : "h-6 px-2.5 text-[11px]"
+                      }
+                      onClick={() =>
+                        existing ? openEditSeriesDialog(existing) : openNewSeriesDialog(preset)
+                      }
+                    >
+                      {existing ? (
+                        <Check className="h-3 w-3" />
+                      ) : (
+                        <Plus className="h-3 w-3" />
+                      )}
+                      {preset.label}
+                    </Button>
+                  );
+                })}
                 {outdatedSeriesEntries.length > 0 && (
                   <Button
                     type="button"
@@ -6691,7 +6790,7 @@ export default function App() {
                       <div className="flex items-center justify-between gap-2 px-3 py-2">
                         <div className="flex items-center gap-2">
                           <span className="text-muted-foreground">当前版本</span>
-                          <code className="font-mono font-semibold">v{status?.version || "3.0.5"}</code>
+                          <code className="font-mono font-semibold">v{status?.version || "3.0.6"}</code>
                           {updateInfo?.has_update && updateInfo.latest_version && (
                             <Badge variant="success" className="px-1.5 py-0 font-mono text-[10px]">
                               可升级 v{updateInfo.latest_version}
@@ -6804,18 +6903,34 @@ export default function App() {
           <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden pr-0.5 space-y-3">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-[11px] text-muted-foreground">预设:</span>
-              {SERIES_PRESETS.map((preset) => (
-                <Button
-                  key={preset.key}
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  className="h-6 px-2 text-[11px]"
-                  onClick={() => applyPresetToDialog(preset)}
-                >
-                  {preset.label}
-                </Button>
-              ))}
+              {SERIES_PRESETS.map((preset) => {
+                const existing = existingSeriesByPresetKey.get(preset.key);
+                const isOwnedByOther = Boolean(existing && existing.id !== seriesEditId);
+                const isCurrent = Boolean(existing && existing.id === seriesEditId);
+                return (
+                  <Button
+                    key={preset.key}
+                    type="button"
+                    size="sm"
+                    variant={isCurrent ? "outline" : "secondary"}
+                    disabled={Boolean(seriesEditId && isOwnedByOther)}
+                    data-tip={
+                      isOwnedByOther && existing
+                        ? `已存在「${existing.name}」`
+                        : undefined
+                    }
+                    className={
+                      isCurrent
+                        ? "h-6 border-emerald-500/35 bg-emerald-500/10 px-2 text-[11px] text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                        : "h-6 px-2 text-[11px]"
+                    }
+                    onClick={() => applyPresetToDialog(preset)}
+                  >
+                    {existing && <Check className="h-3 w-3" />}
+                    {preset.label}
+                  </Button>
+                );
+              })}
             </div>
 
             <div className="grid grid-cols-2 gap-2.5">
@@ -6934,21 +7049,46 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
-                            const toAdd = dialogSeriesAnalysis.recommended
-                              .filter((r) => !r.linked && r.detected)
-                              .map((r) => ({
+                            const candidates = dialogSeriesAnalysis.recommended.filter(
+                              (r) => !r.linked && r.detected
+                            );
+                            const toAdd: SeriesApp[] = [];
+                            let skippedMsg = "";
+                            for (const r of candidates) {
+                              const owner = findOwnerSeriesForApp(
+                                seriesList,
+                                r.detected!.path,
+                                seriesEditId
+                              );
+                              if (owner) {
+                                skippedMsg = `应用「${r.spec.name}」已关联在模板「${owner.name}」中，已跳过`;
+                                continue;
+                              }
+                              toAdd.push({
                                 app_name: r.spec.name,
                                 app_path: r.detected!.path,
-                              }));
-                            setSeriesApps((prev) => {
-                              const next = [...prev];
-                              for (const item of toAdd) {
-                                if (!next.some((x) => x.app_path.toLowerCase() === item.app_path.toLowerCase())) {
-                                  next.push(item);
+                              });
+                            }
+                            if (skippedMsg) {
+                              showMsg(skippedMsg, "warning");
+                            }
+                            if (toAdd.length > 0) {
+                              setSeriesApps((prev) => {
+                                const next = [...prev];
+                                for (const item of toAdd) {
+                                  if (
+                                    !next.some(
+                                      (x) =>
+                                        normalizeAppPathKey(x.app_path) ===
+                                        normalizeAppPathKey(item.app_path)
+                                    )
+                                  ) {
+                                    next.push(item);
+                                  }
                                 }
-                              }
-                              return next;
-                            });
+                                return next;
+                              });
+                            }
                           }}
                           className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer"
                         >
@@ -7049,16 +7189,29 @@ export default function App() {
                                 type="button"
                                 size="sm"
                                 className="h-7 px-2.5 text-[11px]"
-                                onClick={() =>
+                                onClick={() => {
+                                  const owner = findOwnerSeriesForApp(
+                                    seriesList,
+                                    detected.path,
+                                    seriesEditId
+                                  );
+                                  if (owner) {
+                                    showMsg(
+                                      `应用「${spec.name}」已关联在模板「${owner.name}」中，请勿重复绑定`,
+                                      "warning"
+                                    );
+                                    return;
+                                  }
                                   setSeriesApps((prev) =>
                                     prev.some(
                                       (x) =>
-                                        x.app_path.toLowerCase() === detected.path.toLowerCase()
+                                        normalizeAppPathKey(x.app_path) ===
+                                        normalizeAppPathKey(detected.path)
                                     )
                                       ? prev
                                       : [...prev, { app_name: spec.name, app_path: detected.path }]
-                                  )
-                                }
+                                  );
+                                }}
                               >
                                 <Plus className="h-3 w-3" />
                                 一键关联
