@@ -28,15 +28,18 @@ clang -O2 -fobjc-arc -framework Cocoa "$ROOT_DIR/scripts/gen-icon.m" -o "$ICON_G
 "$ICON_GEN_BIN" "$RES_DIR/AppIcon.icns"
 rm -f "$ICON_GEN_BIN"
 
-echo "[3/5] Compiling Go daemon (myhomeipd)..."
+echo "[3/5] Compiling Go daemon (myhomeipd, darwin/arm64)..."
 cd "$ROOT_DIR"
-CGO_ENABLED=1 \
-  CGO_CFLAGS="$MIN_MACOS_FLAG" \
-  CGO_LDFLAGS="$MIN_MACOS_FLAG" \
+GOOS=darwin \
+  GOARCH=arm64 \
+  CGO_ENABLED=1 \
+  CC="clang -arch arm64" \
+  CGO_CFLAGS="-arch arm64 $MIN_MACOS_FLAG" \
+  CGO_LDFLAGS="-arch arm64 $MIN_MACOS_FLAG" \
   go build -trimpath -o "$MACOS_DIR/myhomeipd" ./cmd/myhomeipd
 
-echo "[4/5] Compiling native macOS Menubar UI (MyHomeIP)..."
-clang -O2 -fobjc-arc "$MIN_MACOS_FLAG" -Werror=unguarded-availability-new \
+echo "[4/5] Compiling native macOS Menubar UI (MyHomeIP, darwin/arm64)..."
+clang -arch arm64 -O2 -fobjc-arc "$MIN_MACOS_FLAG" -Werror=unguarded-availability-new \
   -framework Cocoa -framework WebKit \
   "$ROOT_DIR/macos-ui/MyHomeIPApp.m" \
   -o "$MACOS_DIR/MyHomeIP"
@@ -97,6 +100,10 @@ codesign --force --deep --sign - "$DIST_APP"
 for bin in "$MACOS_DIR/MyHomeIP" "$MACOS_DIR/myhomeipd"; do
   if ! otool -l "$bin" | grep -A 4 "LC_BUILD_VERSION" | grep -q "minos 14.0"; then
     echo "Error: $bin does not carry minos 14.0 deployment target" >&2
+    exit 1
+  fi
+  if ! lipo -archs "$bin" | grep -qw "arm64"; then
+    echo "Error: $bin does not target arm64 (got: $(lipo -archs "$bin"))" >&2
     exit 1
   fi
 done
