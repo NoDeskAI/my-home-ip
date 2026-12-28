@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"my-home-ip/internal/model"
+	"my-home-ip/internal/netenv"
 )
 
 var (
@@ -658,11 +659,7 @@ func (u *Updater) resolveAuthToken(cfg model.AppConfig) (string, string) {
 }
 
 func (u *Updater) doGitHubRequest(ctx context.Context, cfg model.AppConfig, method, targetURL, token, accept string) (*http.Response, error) {
-	tryWithProxy := func(proxyFunc func(*http.Request) (*url.URL, error)) (*http.Response, error) {
-		tr := &http.Transport{
-			Proxy:               proxyFunc,
-			TLSHandshakeTimeout: 10 * time.Second,
-		}
+	doWithTransport := func(tr *http.Transport) (*http.Response, error) {
 		client := &http.Client{
 			Transport: tr,
 			Timeout:   180 * time.Second,
@@ -692,22 +689,34 @@ func (u *Updater) doGitHubRequest(ctx context.Context, cfg model.AppConfig, meth
 		return client.Do(req)
 	}
 
+	tryWithProxy := func(proxyFunc func(*http.Request) (*url.URL, error), dialTimeout, hdrTimeout time.Duration) (*http.Response, error) {
+		tr := &http.Transport{
+			Proxy:                 proxyFunc,
+			DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
+			TLSHandshakeTimeout:   hdrTimeout,
+			ResponseHeaderTimeout: hdrTimeout,
+		}
+		return doWithTransport(tr)
+	}
+
 	// For local test servers (127.0.0.1 / localhost), always dial directly
 	if parsedU, err := url.Parse(targetURL); err == nil {
 		h := parsedU.Hostname()
 		if h == "127.0.0.1" || h == "localhost" {
-			return tryWithProxy(nil)
+			return tryWithProxy(nil, 5*time.Second, 10*time.Second)
 		}
 	}
 
-	// Prefer active local Clash proxy port when available for fast & reliable GitHub access
+	// Prefer active local Clash proxy port when the proxy kernel is genuinely running; keep per-proxy connect/header
+	// timeouts bounded (4s/5.5s) so a dead or looping proxy never starves the direct & physical-NIC fallbacks.
+	kernelAlive := u.srv == nil || u.srv.sb == nil || u.srv.sb.Running()
 	var proxyCandidates []*url.URL
-	if cfg.Clash.Enabled && len(cfg.Clash.Nodes) > 0 && cfg.Clash.ListenPort > 0 {
+	if kernelAlive && cfg.Clash.Enabled && len(cfg.Clash.Nodes) > 0 && cfg.Clash.ListenPort > 0 {
 		if pURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", cfg.Clash.ListenPort)); err == nil {
 			proxyCandidates = append(proxyCandidates, pURL)
 		}
 	}
-	if cfg.Enabled && cfg.DispatcherPort > 0 {
+	if cfg.Enabled && cfg.DispatcherPort > 0 && (kernelAlive || len(proxyCandidates) == 0) {
 		if pURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", cfg.DispatcherPort)); err == nil {
 			proxyCandidates = append(proxyCandidates, pURL)
 		}
@@ -715,22 +724,48 @@ func (u *Updater) doGitHubRequest(ctx context.Context, cfg model.AppConfig, meth
 
 	var firstProxyErr error
 	for _, pURL := range proxyCandidates {
-		for attempt := 0; attempt < 2; attempt++ {
-			resp, reqErr := tryWithProxy(http.ProxyURL(pURL))
-			if reqErr == nil {
-				return resp, nil
-			}
+		resp, reqErr := tryWithProxy(http.ProxyURL(pURL), 4*time.Second, 5500*time.Millisecond)
+		if reqErr == nil {
+			return resp, nil
+		}
+		if firstProxyErr == nil {
 			firstProxyErr = reqErr
-			if ctx.Err() != nil {
-				return nil, reqErr
+		}
+		if ctx.Err() != nil {
+			return nil, reqErr
+		}
+	}
+
+	// Fallback 1: Standard direct connection without HTTP proxy
+	resp, directErr := tryWithProxy(nil, 5*time.Second, 6500*time.Millisecond)
+	if directErr == nil {
+		return resp, nil
+	}
+
+	// Fallback 2: Physical-NIC-bound direct connection + physical-NIC-bound public DNS resolver,
+	// bypassing any wedged WinTun / TUN virtual adapter routes or unresponsive synthetic TUN DNS.
+	if ctx.Err() == nil && u.srv != nil {
+		env := netenv.Detect(21899, 21999, u.effectiveUserHome())
+		physNIC := strings.TrimSpace(env.PhysicalInterface)
+		if physNIC == "" {
+			u.srv.mu.Lock()
+			physNIC = strings.TrimSpace(u.srv.lastPhysicalNIC)
+			u.srv.mu.Unlock()
+		}
+		if physNIC != "" {
+			physDialer := netenv.NewPhysicalInterfaceDialer(physNIC, 5500*time.Millisecond, env.PhysicalDNS)
+			physTr := &http.Transport{
+				Proxy:                 nil,
+				DialContext:           physDialer.DialContext,
+				TLSHandshakeTimeout:   6500 * time.Millisecond,
+				ResponseHeaderTimeout: 7500 * time.Millisecond,
+			}
+			if physResp, physErr := doWithTransport(physTr); physErr == nil {
+				return physResp, nil
 			}
 		}
 	}
 
-	resp, directErr := tryWithProxy(nil)
-	if directErr == nil {
-		return resp, nil
-	}
 	if firstProxyErr != nil {
 		return nil, firstProxyErr
 	}

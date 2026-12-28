@@ -29,7 +29,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "3.0.3"
+const DaemonVersion = "3.0.4"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -1059,7 +1059,7 @@ func (s *Server) Reconcile() error {
 	s.sb.SyncSeriesFailovers(cfg.Series, cfg.Proxies, s.disp.UnhealthyProxySet(), clashActive)
 	s.setLastError("")
 	if tunStartErr != nil {
-		return fmt.Errorf("TUN 模式开启失败：%w", tunStartErr.Err)
+		return fmt.Errorf("TUN 模式开启失败：%w", tunStartErr)
 	}
 	return nil
 }
@@ -1468,6 +1468,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if bootCh != nil {
 		select {
 		case <-bootCh:
+		case <-time.After(450 * time.Millisecond):
 		case <-s.stopCh:
 			return
 		case <-r.Context().Done():
@@ -3692,11 +3693,12 @@ func (s *Server) fetchSubscriptionURL(ctx context.Context, rawURL string) (body,
 		return string(b), cdName, resp.Header.Get("Subscription-Userinfo"), nil
 	}
 
-	// Try direct connection first (standard residential/airport CDN); if blocked/unreachable, retry via local Clash port if available.
+	// Try direct connection first (standard residential/airport CDN); if blocked/unreachable, retry via local Clash port
+	// or physical NIC bound socket (bypassing any wedged WinTun virtual routes).
 	body, hdrName, userinfo, err = doFetch(nil)
 	if err != nil {
 		cfg := s.store.Snapshot()
-		if cfg.Clash.Enabled && len(cfg.Clash.Nodes) > 0 && cfg.Clash.ListenPort > 0 {
+		if cfg.Clash.Enabled && len(cfg.Clash.Nodes) > 0 && cfg.Clash.ListenPort > 0 && s.sb.Running() {
 			if pURL, pErr := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", cfg.Clash.ListenPort)); pErr == nil {
 				if b2, h2, u2, e2 := doFetch(http.ProxyURL(pURL)); e2 == nil {
 					return b2, h2, u2, nil
@@ -3704,11 +3706,34 @@ func (s *Server) fetchSubscriptionURL(ctx context.Context, rawURL string) (body,
 			}
 		}
 		env := netenv.Detect(21899, 21999, s.userHome)
-	if env.PhysicalInterface != "" {
-		s.mu.Lock()
-		s.lastPhysicalNIC = env.PhysicalInterface
-		s.mu.Unlock()
-	}
+		if env.PhysicalInterface != "" {
+			s.mu.Lock()
+			s.lastPhysicalNIC = env.PhysicalInterface
+			s.mu.Unlock()
+			physDialer := netenv.NewPhysicalInterfaceDialer(env.PhysicalInterface, 6*time.Second, env.PhysicalDNS)
+			physTr := &http.Transport{
+				Proxy:                 nil,
+				DialContext:           physDialer.DialContext,
+				TLSHandshakeTimeout:   8 * time.Second,
+				ResponseHeaderTimeout: 8 * time.Second,
+			}
+			client := &http.Client{Transport: physTr, Timeout: 15 * time.Second}
+			if req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil); rErr == nil {
+				req.Header.Set("User-Agent", "clash-verge/v2.0.4 mihomo/1.18.0")
+				if resp, dErr := client.Do(req); dErr == nil {
+					b2, readErr := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+					cdName := parseContentDispositionFilename(resp.Header.Get("Content-Disposition"))
+					uInfo := resp.Header.Get("Subscription-Userinfo")
+					_ = resp.Body.Close()
+					physTr.CloseIdleConnections()
+					if readErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						return string(b2), cdName, uInfo, nil
+					}
+				} else {
+					physTr.CloseIdleConnections()
+				}
+			}
+		}
 		if fbPort, _ := env.ClashFallbackPort(); fbPort > 0 {
 			if pURL, pErr := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", fbPort)); pErr == nil {
 				if b2, h2, u2, e2 := doFetch(http.ProxyURL(pURL)); e2 == nil {
@@ -4043,11 +4068,21 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			req.BypassApps != nil || req.AddBypassApp != nil || req.RemoveBypassApp != nil ||
 			req.SetSystemProxy != nil || req.EngineCore != nil || req.DirectDNSMode != nil ||
 			req.ResidentialTransitMode != nil || req.ResidentialTransitURI != nil
+		if req.EngineCore != nil {
+			s.sb.PreemptForCoreSwitch(updatedCfg.EngineCore)
+		}
 		if needReconcile {
 			if err := s.Reconcile(); err != nil {
-				s.setLastError(err.Error())
-				writeErr(w, http.StatusBadRequest, err)
-				return
+				var tunErr *singbox.TUNStartError
+				if req.EngineCore != nil && errors.As(err, &tunErr) {
+					// Keep the newly selected kernel active in non-TUN fallback mode while TUNWarning explains the fallback.
+				} else {
+					if !errors.As(err, &tunErr) {
+						s.setLastError(err.Error())
+					}
+					writeErr(w, http.StatusBadRequest, err)
+					return
+				}
 			}
 			s.monitor.ClearAllRuntimeErrors()
 			s.sb.CloseClashConnections()

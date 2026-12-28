@@ -87,10 +87,14 @@ var defaultFakeIPFilterDomains = []string{
 
 type Manager struct {
 	mu                  sync.Mutex
+	stateMu             sync.RWMutex
 	binPath             string
 	hintBinPath         string
 	activeCore          string
 	activeVersion       string
+	startingCore        string
+	preemptTargetCore   string
+	apiReady            bool
 	workDir             string
 	cfgPath             string
 	logPath             string
@@ -349,6 +353,10 @@ func IsMyHomeIPWinTunDevice(instanceID, hardwareID, friendlyName, deviceDesc str
 	if strings.HasPrefix(friendlyLower, "myhomeip") {
 		return true
 	}
+	// Legacy traffic-box v1.0.0..v1.0.3 static WinTun adapter GUID on Windows
+	if strings.Contains(instLower, "74726166-6669-6362-6f78-000120260300") {
+		return true
+	}
 	for _, cand := range knownMyHomeIPTUNNames {
 		bareGUID := strings.Trim(ComputeSingTunWindowsGUID(cand), "{}")
 		if bareGUID != "" && strings.Contains(instLower, bareGUID) {
@@ -389,14 +397,14 @@ func pickCleanWindowsTUNName(current, preferred string, activeTUNAlive bool) str
 
 // EnsureNoOrphans reaps any stale sing-box process from this installation directory when our own managed child is not running.
 func (m *Manager) EnsureNoOrphans() {
-	m.mu.Lock()
-	alive := m.isCmdAliveLocked()
+	m.stateMu.RLock()
+	alive := m.isCmdAliveStateLocked()
 	bin := m.binPath
 	var keepPID int
 	if alive && m.cmd != nil && m.cmd.Process != nil {
 		keepPID = m.cmd.Process.Pid
 	}
-	m.mu.Unlock()
+	m.stateMu.RUnlock()
 	if !alive {
 		ReapOrphanedSingBox(bin, keepPID)
 	}
@@ -410,20 +418,20 @@ func (m *Manager) SetOwner(uid, gid int) {
 }
 
 func (m *Manager) BinPath() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
 	return m.binPath
 }
 
 func (m *Manager) HintBinPath() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
 	return m.hintBinPath
 }
 
 func (m *Manager) ActiveCore() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
 	if m.activeCore != "" {
 		return m.activeCore
 	}
@@ -434,15 +442,42 @@ func (m *Manager) ActiveCore() string {
 }
 
 func (m *Manager) ActiveVersion() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
 	return m.activeVersion
 }
 
 func (m *Manager) MemoryBytes() int64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
 	return m.lastMemoryBytes
+}
+
+// PreemptForCoreSwitch interrupts any in-flight kernel startup if it is booting a different
+// engine core than targetCore, allowing an interactive kernel switch from Tray or Settings UI
+// to take effect immediately without waiting behind a slow or failing TUN initialization.
+func (m *Manager) PreemptForCoreSwitch(targetCore string) {
+	norm := strings.ToLower(strings.TrimSpace(targetCore))
+	if norm == "" {
+		return
+	}
+	m.stateMu.Lock()
+	m.preemptTargetCore = norm
+	var procToKill *os.Process
+	if m.startingCore != "" && m.startingCore != norm && !m.apiReady && m.cmd != nil && m.cmd.Process != nil {
+		procToKill = m.cmd.Process
+	}
+	m.stateMu.Unlock()
+	if procToKill != nil {
+		_ = procToKill.Kill()
+	}
+}
+
+func (m *Manager) isPreemptedForOtherCore(desiredCore string) bool {
+	m.stateMu.RLock()
+	target := m.preemptTargetCore
+	m.stateMu.RUnlock()
+	return target != "" && !strings.EqualFold(target, desiredCore)
 }
 
 func isValidExecutableFile(p string) bool {
@@ -615,7 +650,7 @@ func FindBinary(explicit string) string {
 	return FindKernelBinary(model.EngineCoreSingBox, explicit)
 }
 
-func (m *Manager) isCmdAliveLocked() bool {
+func (m *Manager) isCmdAliveStateLocked() bool {
 	if m.cmd == nil || m.cmd.Process == nil || m.procDone == nil {
 		return false
 	}
@@ -627,28 +662,34 @@ func (m *Manager) isCmdAliveLocked() bool {
 	}
 }
 
+func (m *Manager) isCmdAliveLocked() bool {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.isCmdAliveStateLocked()
+}
+
 func (m *Manager) Running() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.isCmdAliveLocked()
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.isCmdAliveStateLocked() && m.apiReady
 }
 
 func (m *Manager) TUNRunning() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.isCmdAliveLocked() && m.activeTUN
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.isCmdAliveStateLocked() && m.apiReady && m.activeTUN
 }
 
 func (m *Manager) TUNWarning() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
 	return m.tunFallbackWarn
 }
 
 func (m *Manager) ClearTUNWarning() {
-	m.mu.Lock()
+	m.stateMu.Lock()
 	m.tunFallbackWarn = ""
-	m.mu.Unlock()
+	m.stateMu.Unlock()
 }
 
 // TUNStartError indicates that starting sing-box with TUN failed while the non-TUN proxy engine
@@ -687,9 +728,9 @@ func SingBoxStartupTimeout(goos string, withTUN bool) time.Duration {
 
 // TUNInterfaceName returns the active or platform-default TUN adapter name ("utun99" on macOS, "MyHomeIP" on Windows).
 func (m *Manager) TUNInterfaceName() string {
-	m.mu.Lock()
+	m.stateMu.RLock()
 	name := strings.TrimSpace(m.tunIfName)
-	m.mu.Unlock()
+	m.stateMu.RUnlock()
 	if name != "" {
 		return name
 	}
@@ -2515,12 +2556,16 @@ func isNonRotatableSingBoxStartErr(err error) bool {
 }
 
 func (m *Manager) probeOwnClashAPILocked(timeout time.Duration) bool {
-	if m.clashAPIPort <= 0 {
+	m.stateMu.RLock()
+	port := m.clashAPIPort
+	secret := m.clashAPISecret
+	m.stateMu.RUnlock()
+	if port <= 0 {
 		return true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	code, data, err := m.clashAPIRequestWithPortSecret(ctx, m.clashAPIPort, m.clashAPISecret, http.MethodGet, "/version", nil)
+	code, data, err := m.clashAPIRequestWithPortSecret(ctx, port, secret, http.MethodGet, "/version", nil)
 	if err != nil || code != http.StatusOK {
 		return false
 	}
@@ -2534,7 +2579,9 @@ func (m *Manager) probeOwnClashAPILocked(timeout time.Duration) bool {
 				v = strings.TrimSpace(v[len(pfx):])
 			}
 		}
+		m.stateMu.Lock()
 		m.activeVersion = v
+		m.stateMu.Unlock()
 	}
 	return true
 }
@@ -2544,9 +2591,16 @@ func (m *Manager) startAndVerifyLocked(raw []byte, newHash string, cfg model.App
 }
 
 func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cfg model.AppConfig, env netenv.EnvironmentSnapshot, withTUN bool, tunName string, fastFailSlowTUN bool) error {
-	desiredCore, desiredBin := EffectiveAvailableCore(cfg, m.hintBinPath, m.binPath)
+	m.stateMu.RLock()
+	hintBin := m.hintBinPath
+	curBin := m.binPath
+	m.stateMu.RUnlock()
+	desiredCore, desiredBin := EffectiveAvailableCore(cfg, hintBin, curBin)
 	if desiredBin == "" {
 		return fmt.Errorf("未找到 %s 可执行文件", desiredCore)
+	}
+	if m.isPreemptedForOtherCore(desiredCore) {
+		return fmt.Errorf("%s 启动已取消以响应内核切换", desiredCore)
 	}
 	if err := os.WriteFile(m.cfgPath, raw, 0o600); err != nil {
 		return err
@@ -2557,11 +2611,23 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 	if out, err := checkCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s 配置校验失败: %s (%w)", desiredCore, strings.TrimSpace(stripANSI(string(out))), err)
 	}
+	if m.isPreemptedForOtherCore(desiredCore) {
+		return fmt.Errorf("%s 启动已取消以响应内核切换", desiredCore)
+	}
 
 	m.stopLocked()
+	m.stateMu.Lock()
 	m.binPath = desiredBin
 	m.activeCore = desiredCore
 	m.activeVersion = ""
+	m.apiReady = false
+	m.startingCore = desiredCore
+	m.stateMu.Unlock()
+	defer func() {
+		m.stateMu.Lock()
+		m.startingCore = ""
+		m.stateMu.Unlock()
+	}()
 	m.purgeStaleTunGatewayRoutesLocked()
 	if withTUN {
 		CleanupStaleMyHomeIPWinTunAdapters()
@@ -2575,7 +2641,7 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 	m.logReadOffset = 0
 	m.logMu.Unlock()
 	m.fixOwnerLocked(m.logPath)
-	cmd := exec.Command(m.binPath, "--disable-color", "run", "-c", m.cfgPath)
+	cmd := exec.Command(desiredBin, "--disable-color", "run", "-c", m.cfgPath)
 	netenv.HideSubprocessWindow(cmd)
 	configureSingBoxCmdPlatform(cmd)
 	cmd.Stdout = logFile
@@ -2588,8 +2654,11 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 	bindProcessToDaemonJob(cmd.Process)
 
 	doneCh := make(chan struct{})
+	m.stateMu.Lock()
 	m.cmd = cmd
 	m.procDone = doneCh
+	apiPort := m.clashAPIPort
+	m.stateMu.Unlock()
 	go func(c *exec.Cmd, done chan struct{}) {
 		_ = c.Wait()
 		close(done)
@@ -2600,14 +2669,18 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 	bootStart := time.Now()
 	deadline := bootStart.Add(SingBoxStartupTimeout(runtime.GOOS, withTUN))
 	for time.Now().Before(deadline) {
+		if m.isPreemptedForOtherCore(desiredCore) {
+			m.stopLocked()
+			return fmt.Errorf("%s 启动已取消以响应内核切换", desiredCore)
+		}
 		if !m.isCmdAliveLocked() {
 			detail := readSingBoxLogSummary(m.logPath)
 			if detail != "" {
-				return fmt.Errorf("sing-box 启动后退出: %s", detail)
+				return fmt.Errorf("%s 启动后退出: %s", desiredCore, detail)
 			}
-			return errors.New("sing-box 启动后立即退出，请检查端口或代理配置")
+			return fmt.Errorf("%s 启动后立即退出，请检查端口或代理配置", desiredCore)
 		}
-		if m.clashAPIPort > 0 {
+		if apiPort > 0 {
 			if m.probeOwnClashAPILocked(180 * time.Millisecond) {
 				ready = true
 				break
@@ -2629,14 +2702,17 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 		detail := readSingBoxLogSummary(m.logPath)
 		m.stopLocked()
 		if detail != "" {
-			return fmt.Errorf("sing-box 控制接口未就绪: %s", detail)
+			return fmt.Errorf("%s 控制接口未就绪: %s", desiredCore, detail)
 		}
-		return errors.New("sing-box 控制接口启动超时")
+		return fmt.Errorf("%s 控制接口启动超时", desiredCore)
 	}
 
 	m.lastHash = newHash
+	m.stateMu.Lock()
+	m.apiReady = true
 	m.activeTUN = withTUN
 	m.tunIfName = tunName
+	m.stateMu.Unlock()
 	if withTUN && runtime.GOOS == "windows" && strings.TrimSpace(tunName) != "" {
 		m.preferredWinTUNName = strings.TrimSpace(tunName)
 	}
@@ -2663,21 +2739,32 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.stateMu.RLock()
+	hintBin := m.hintBinPath
+	curBin := m.binPath
+	m.stateMu.RUnlock()
+	desiredCore, desiredBin := EffectiveAvailableCore(cfg, hintBin, curBin)
+	m.stateMu.Lock()
+	if strings.EqualFold(m.preemptTargetCore, desiredCore) {
+		m.preemptTargetCore = ""
+	}
+	m.stateMu.Unlock()
+
 	if len(cfg.Proxies) == 0 && len(cfg.Clash.Nodes) == 0 {
-		desiredCore, desiredBin := EffectiveAvailableCore(cfg, m.hintBinPath, m.binPath)
+		m.stopLocked()
+		m.purgeStaleTunGatewayRoutesLocked()
+		m.lastHash = ""
+		m.stateMu.Lock()
 		if desiredBin != "" {
 			m.binPath = desiredBin
 			m.activeCore = desiredCore
 		}
-		m.stopLocked()
-		m.purgeStaleTunGatewayRoutesLocked()
-		m.lastHash = ""
 		m.activeTUN = false
 		m.tunFallbackWarn = ""
+		m.stateMu.Unlock()
 		return nil
 	}
 
-	desiredCore, desiredBin := EffectiveAvailableCore(cfg, m.hintBinPath, m.binPath)
 	if desiredBin == "" {
 		return fmt.Errorf("未找到 %s 可执行文件", desiredCore)
 	}
@@ -2703,19 +2790,28 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 		alive = false
 	}
 	if !alive {
-		ReapOrphanedSingBox(m.binPath, 0)
+		ReapOrphanedSingBox(curBin, 0)
 	}
-	if !alive || reserved[m.clashAPIPort] || reserved[m.clashAPIPort+1] {
-		m.clashAPIPort = pickFreeLoopbackPortPair(m.clashAPIPort, reserved)
+	m.stateMu.RLock()
+	apiPort := m.clashAPIPort
+	apiSecret := m.clashAPISecret
+	curActiveTUN := m.activeTUN
+	curTunIfName := m.tunIfName
+	m.stateMu.RUnlock()
+	if !alive || reserved[apiPort] || reserved[apiPort+1] {
+		apiPort = pickFreeLoopbackPortPair(apiPort, reserved)
+		m.stateMu.Lock()
+		m.clashAPIPort = apiPort
+		m.stateMu.Unlock()
 	}
 
 	allowTUN := m.privileged && netenv.IsPrivileged()
-	activeTUNAlive := alive && m.activeTUN
-	tunName := pickCleanWindowsTUNName(m.tunIfName, m.preferredWinTUNName, activeTUNAlive)
+	activeTUNAlive := alive && curActiveTUN
+	tunName := pickCleanWindowsTUNName(curTunIfName, m.preferredWinTUNName, activeTUNAlive)
 	tunSubnet := SelectCleanTUNSubnet(m.tunSubnet, activeTUNAlive, isIPv4AssignedLocally)
 	m.tunSubnet = tunSubnet
 
-	sbMap, err := BuildConfigWithWorkDir(cfg, env, allowTUN, sniBridgePort, m.clashAPIPort, m.clashAPISecret, tunName+"|"+tunSubnet, m.workDir)
+	sbMap, err := BuildConfigWithWorkDir(cfg, env, allowTUN, sniBridgePort, apiPort, apiSecret, tunName+"|"+tunSubnet, m.workDir)
 	if err != nil {
 		return err
 	}
@@ -2743,10 +2839,10 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 	if wantTUNNow && runtime.GOOS == "windows" {
 		cands := BuildWindowsTUNCandidates(tunName)
 		err = m.startAndVerifyWithOptionsLocked(raw, newHash, cfg, env, true, tunName, len(cands) > 1)
-		for idx := 1; idx < len(cands) && idx <= 2 && err != nil && !isNonRotatableSingBoxStartErr(err); idx++ {
+		for idx := 1; idx < len(cands) && idx <= 2 && err != nil && !isNonRotatableSingBoxStartErr(err) && !m.isPreemptedForOtherCore(desiredCore); idx++ {
 			candName := cands[idx]
 			candSubnet := SelectCleanTUNSubnet("", false, isIPv4AssignedLocally)
-			candMap, bErr := BuildConfigWithWorkDir(cfg, env, allowTUN, sniBridgePort, m.clashAPIPort, m.clashAPISecret, candName+"|"+candSubnet, m.workDir)
+			candMap, bErr := BuildConfigWithWorkDir(cfg, env, allowTUN, sniBridgePort, apiPort, apiSecret, candName+"|"+candSubnet, m.workDir)
 			if bErr != nil {
 				break
 			}
@@ -2770,9 +2866,14 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 	}
 	if err == nil {
 		if wantTUNNow || !allowTUN {
+			m.stateMu.Lock()
 			m.tunFallbackWarn = ""
+			m.stateMu.Unlock()
 		}
 		return nil
+	}
+	if m.isPreemptedForOtherCore(desiredCore) {
+		return err
 	}
 
 	// If TUN driver/adapter genuinely failed to initialize, keep the non-TUN proxy engine online
@@ -2780,13 +2881,15 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 	// immediately reverts tun_enabled = false ("success is ON, failure is OFF").
 	if wantTUNNow {
 		tunErrText := err.Error()
-		sbNoTUN, bErr := BuildConfigWithWorkDir(cfg, env, false, sniBridgePort, m.clashAPIPort, m.clashAPISecret, "", m.workDir)
+		sbNoTUN, bErr := BuildConfigWithWorkDir(cfg, env, false, sniBridgePort, apiPort, apiSecret, "", m.workDir)
 		if bErr == nil {
 			rawNoTUN, mErr := json.MarshalIndent(sbNoTUN, "", "  ")
 			if mErr == nil {
 				fbHash := desiredCore + "|" + desiredBin + "|" + string(rawNoTUN) + "|" + env.PhysicalIPv4
 				if fbErr := m.startAndVerifyLocked(rawNoTUN, fbHash, cfg, env, false, ""); fbErr == nil {
+					m.stateMu.Lock()
 					m.tunFallbackWarn = "TUN 模式开启失败，已自动关闭（" + tunErrText + "）"
+					m.stateMu.Unlock()
 					return &TUNStartError{Err: err}
 				}
 			}
@@ -2801,19 +2904,24 @@ func (m *Manager) Stop() {
 	m.stopLocked()
 	m.purgeStaleTunGatewayRoutesLocked()
 	m.lastHash = ""
+	m.stateMu.Lock()
 	m.activeTUN = false
 	m.tunFallbackWarn = ""
+	m.stateMu.Unlock()
 }
 
 func (m *Manager) stopLocked() {
-	if m.cmd == nil || m.cmd.Process == nil {
-		m.cmd = nil
-		m.procDone = nil
-		return
-	}
-	gracefulStopProcess(m.cmd.Process, m.procDone)
+	m.stateMu.Lock()
+	cmd := m.cmd
+	done := m.procDone
 	m.cmd = nil
 	m.procDone = nil
+	m.apiReady = false
+	m.stateMu.Unlock()
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	gracefulStopProcess(cmd.Process, done)
 }
 
 // purgeStaleTunGatewayRoutesLocked deletes any stale /32 host route (such as an OpenVPN bypass route
@@ -3881,10 +3989,10 @@ func fallbackColdEstimate(coldMs int64) int64 {
 }
 
 func (m *Manager) clashAPIRequest(ctx context.Context, method, path string, body any) (int, []byte, error) {
-	m.mu.Lock()
+	m.stateMu.RLock()
 	port := m.clashAPIPort
 	secret := m.clashAPISecret
-	m.mu.Unlock()
+	m.stateMu.RUnlock()
 	return m.clashAPIRequestWithPortSecret(ctx, port, secret, method, path, body)
 }
 
@@ -3953,7 +4061,12 @@ func (m *Manager) SyncClashSelection(selectedID, autoNodeID string, nodes []mode
 }
 
 func (m *Manager) syncClashSelectionLocked(selectedID, autoNodeID string, nodes []model.ClashNode) bool {
-	if m.clashAPIPort <= 0 || m.cmd == nil || m.cmd.Process == nil {
+	m.stateMu.RLock()
+	apiPort := m.clashAPIPort
+	apiSecret := m.clashAPISecret
+	alive := m.cmd != nil && m.cmd.Process != nil
+	m.stateMu.RUnlock()
+	if apiPort <= 0 || !alive {
 		return false
 	}
 	genTarget := resolveClashSelectorTarget(selectedID, autoNodeID, nodes)
@@ -3961,12 +4074,12 @@ func (m *Manager) syncClashSelectionLocked(selectedID, autoNodeID string, nodes 
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	b, _ := json.Marshal(map[string]string{"name": genTarget})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("http://127.0.0.1:%d/proxies/clash-select", m.clashAPIPort), bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, fmt.Sprintf("http://127.0.0.1:%d/proxies/clash-select", apiPort), bytes.NewReader(b))
 	if err != nil {
 		return false
 	}
-	if m.clashAPISecret != "" {
-		req.Header.Set("Authorization", "Bearer "+m.clashAPISecret)
+	if apiSecret != "" {
+		req.Header.Set("Authorization", "Bearer "+apiSecret)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
@@ -3993,11 +4106,11 @@ func (m *Manager) SyncResidentialTransits(proxies []model.ResidentialProxy, node
 // SyncSeriesFailovers hot-switches each residential template's `out-ser-<id>` selector between primary, backup,
 // and (only when FailMode == "fallback_proxy") clash-select based on live proxy health without restarting sing-box.
 func (m *Manager) SyncSeriesFailovers(series []model.Series, proxies []model.ResidentialProxy, unhealthy map[string]bool, hasClashNodes bool) {
-	m.mu.Lock()
+	m.stateMu.RLock()
 	apiPort := m.clashAPIPort
 	apiSec := m.clashAPISecret
-	running := m.cmd != nil && m.cmd.Process != nil
-	m.mu.Unlock()
+	running := m.isCmdAliveStateLocked() && m.apiReady
+	m.stateMu.RUnlock()
 	if apiPort <= 0 || !running || len(series) == 0 {
 		return
 	}
@@ -4813,7 +4926,7 @@ func (m *Manager) ActiveConnectionsSnapshot() (ConnectionsSnapshot, bool) {
 		return ConnectionsSnapshot{}, false
 	}
 	cur := parsed.UploadTotal + parsed.DownloadTotal
-	m.mu.Lock()
+	m.stateMu.Lock()
 	if cur < m.lastKernelBytes {
 		m.carryTrafficBytes += m.lastKernelBytes
 	}
@@ -4821,7 +4934,7 @@ func (m *Manager) ActiveConnectionsSnapshot() (ConnectionsSnapshot, bool) {
 	if parsed.Memory > 0 {
 		m.lastMemoryBytes = parsed.Memory
 	}
-	m.mu.Unlock()
+	m.stateMu.Unlock()
 	return ConnectionsSnapshot{
 		Connections:   parsed.Connections,
 		UploadTotal:   parsed.UploadTotal,
@@ -4843,16 +4956,16 @@ func (m *Manager) ActiveConnections() []KernelConnection {
 // monotonically preserved across sing-box reloads.
 func (m *Manager) ResolveClashTrafficBytes() int64 {
 	if !m.Running() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
+		m.stateMu.RLock()
+		defer m.stateMu.RUnlock()
 		return m.carryTrafficBytes + m.lastKernelBytes
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
 	code, data, err := m.clashAPIRequest(ctx, http.MethodGet, "/connections", nil)
 	if err != nil || code != 200 {
-		m.mu.Lock()
-		defer m.mu.Unlock()
+		m.stateMu.RLock()
+		defer m.stateMu.RUnlock()
 		return m.carryTrafficBytes + m.lastKernelBytes
 	}
 	var parsed struct {
@@ -4860,13 +4973,13 @@ func (m *Manager) ResolveClashTrafficBytes() int64 {
 		UploadTotal   int64 `json:"uploadTotal"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		m.mu.Lock()
-		defer m.mu.Unlock()
+		m.stateMu.RLock()
+		defer m.stateMu.RUnlock()
 		return m.carryTrafficBytes + m.lastKernelBytes
 	}
 	cur := parsed.UploadTotal + parsed.DownloadTotal
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
 	if cur < m.lastKernelBytes {
 		m.carryTrafficBytes += m.lastKernelBytes
 	}
@@ -4886,10 +4999,10 @@ func (m *Manager) TestClashNodesViaAPIStream(ctx context.Context, nodes []model.
 	if !m.Running() || len(nodes) == 0 {
 		return nil, false
 	}
-	m.mu.Lock()
+	m.stateMu.RLock()
 	apiPort := m.clashAPIPort
 	secret := m.clashAPISecret
-	m.mu.Unlock()
+	m.stateMu.RUnlock()
 	if apiPort <= 0 || secret == "" {
 		return nil, false
 	}
@@ -5322,10 +5435,10 @@ func (m *Manager) EvaluateOptimalClashNode(ctx context.Context, incumbentID stri
 	if len(nodes) == 0 {
 		return OptimalClashDecision{}, errors.New("当前订阅没有可用节点")
 	}
-	m.mu.Lock()
+	m.stateMu.RLock()
 	apiPort := m.clashAPIPort
 	secret := m.clashAPISecret
-	m.mu.Unlock()
+	m.stateMu.RUnlock()
 	if apiPort <= 0 || secret == "" {
 		return OptimalClashDecision{}, errors.New("测速通道尚未就绪")
 	}

@@ -1026,3 +1026,45 @@ func ProbeDirectDoH(ctx context.Context, physNIC string) bool {
 	// QR bit must be 1 (response) and RCODE must be 0 (NOERROR)
 	return (body[2]&0x80) != 0 && (body[3]&0x0F) == 0
 }
+
+// NewPhysicalInterfaceDialer creates a net.Dialer whose TCP/UDP sockets and DNS lookups
+// are bound directly to physNIC (IP_UNICAST_IF on Windows, IP_BOUND_IF on macOS), bypassing
+// any active or wedged TUN virtual adapter routes and synthetic TUN DNS servers.
+func NewPhysicalInterfaceDialer(physNIC string, timeout time.Duration, physicalDNS []string) *net.Dialer {
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+	ctrl := bindSocketToInterfaceControl(physNIC)
+	dnsList := make([]string, 0, len(physicalDNS)+3)
+	for _, ip := range SanitizePhysicalDNS(physicalDNS) {
+		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {
+			dnsList = append(dnsList, net.JoinHostPort(ip, "53"))
+		}
+	}
+	dnsList = append(dnsList, "223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53")
+
+	var idxMu sync.Mutex
+	dnsIdx := 0
+	dnsDialer := &net.Dialer{
+		Timeout: 2500 * time.Millisecond,
+		Control: ctrl,
+	}
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			idxMu.Lock()
+			target := dnsList[dnsIdx%len(dnsList)]
+			dnsIdx++
+			idxMu.Unlock()
+			if strings.HasPrefix(network, "tcp") {
+				return dnsDialer.DialContext(ctx, "tcp4", target)
+			}
+			return dnsDialer.DialContext(ctx, "udp4", target)
+		},
+	}
+	return &net.Dialer{
+		Timeout:  timeout,
+		Control:  ctrl,
+		Resolver: resolver,
+	}
+}

@@ -6710,3 +6710,84 @@ proxies:
 		t.Fatalf("expected anytls node ranked ahead of plain socks node, got %+v", rankedCands)
 	}
 }
+
+func TestWindowsLockFreeCoreSwitchAndLegacyWinTunDetection(t *testing.T) {
+	// 1. Legacy traffic-box v1.0.0..v1.0.3 static WinTun GUID + deterministic sing-tun GUIDs must be recognized,
+	// while unrelated third-party WinTun adapters (Tailscale/Clash/WireGuard) remain untouched.
+	if !singbox.IsMyHomeIPWinTunDevice(`SWD\WINTUN\{74726166-6669-6362-6F78-000120260300}`, "Wintun", "Unknown Adapter", "Wintun Userspace Tunnel") {
+		t.Fatal("expected legacy traffic-box WinTun GUID to be recognized for stale cleanup")
+	}
+	detGUID := singbox.ComputeSingTunWindowsGUID("MyHomeIP")
+	if !singbox.IsMyHomeIPWinTunDevice(`SWD\WINTUN\`+detGUID, "Wintun", "", "Wintun Userspace Tunnel") {
+		t.Fatalf("expected deterministic MyHomeIP WinTun GUID %s to be recognized", detGUID)
+	}
+	if singbox.IsMyHomeIPWinTunDevice(`SWD\WINTUN\{11111111-2222-3333-4444-555555555555}`, "Wintun", "Tailscale", "Wintun Userspace Tunnel") {
+		t.Fatal("expected third-party Tailscale WinTun adapter NOT to be matched")
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 2. Verify Manager status/tray getters are completely lock-free while Apply() holds m.mu waiting on a slow child,
+	// and PreemptForCoreSwitch immediately interrupts the stalled startup so kernel switching never freezes.
+	binDir := t.TempDir()
+	workDir := t.TempDir()
+	tbMock := filepath.Join(binDir, "traffic-box")
+	sbMock := filepath.Join(binDir, "sing-box")
+	tbScript := "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"traffic-box version 1.0.4\"; exit 0; fi\nfor arg in \"$@\"; do if [ \"$arg\" = \"check\" ]; then exit 0; fi; done\nsleep 15\n"
+	sbScript := "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"sing-box version 1.13.19\"; exit 0; fi\nexit 0\n"
+	if err := os.WriteFile(tbMock, []byte(tbScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sbMock, []byte(sbScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TRAFFIC_BOX_BIN", tbMock)
+	t.Setenv("SING_BOX_BIN", sbMock)
+
+	mgr := singbox.NewManagerWithHint(tbMock, tbMock, workDir, false)
+	defer mgr.Stop()
+
+	cfg := model.DefaultConfig()
+	cfg.EngineCore = model.EngineCoreTrafficBox
+	cfg.Clash.Enabled = true
+	cfg.Clash.ListenPort = 0
+	cfg.Clash.Nodes = []model.ClashNode{
+		{ID: "cnode-1", Name: "HK-1", Protocol: "socks", Server: "127.0.0.1", Port: 1080},
+	}
+	env := netenv.EnvironmentSnapshot{PhysicalInterface: "en0"}
+
+	applyDone := make(chan error, 1)
+	go func() {
+		applyDone <- mgr.Apply(cfg, env, 0)
+	}()
+
+	time.Sleep(250 * time.Millisecond)
+
+	getterStart := time.Now()
+	_ = mgr.Running()
+	_ = mgr.TUNRunning()
+	_ = mgr.TUNWarning()
+	_ = mgr.BinPath()
+	_ = mgr.HintBinPath()
+	_ = mgr.ActiveCore()
+	_ = mgr.ActiveVersion()
+	_ = mgr.MemoryBytes()
+	_ = mgr.ResolveClashTrafficBytes()
+	_ = mgr.ResolveActiveClashName(cfg.Clash.Nodes)
+	if elapsed := time.Since(getterStart); elapsed > 150*time.Millisecond {
+		t.Fatalf("expected lock-free Manager getters to finish under 150ms while Apply holds m.mu, took %v", elapsed)
+	}
+
+	preemptStart := time.Now()
+	mgr.PreemptForCoreSwitch(model.EngineCoreSingBox)
+	select {
+	case <-applyDone:
+		if elapsed := time.Since(preemptStart); elapsed > 1200*time.Millisecond {
+			t.Fatalf("expected PreemptForCoreSwitch to release Apply within 1.2s, took %v", elapsed)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed out waiting for PreemptForCoreSwitch to unblock stalled Manager.Apply")
+	}
+}
