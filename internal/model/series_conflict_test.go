@@ -149,7 +149,7 @@ func TestDeduplicateRedundantSeriesOnLoad(t *testing.T) {
 	raw := `{
   "enabled": true,
   "proxies": [
-    {"id": "res_1", "name": "US-LA", "protocol": "socks5", "server": "205.179.215.38", "port": 7129}
+    {"id": "res_1", "name": "US-LA", "protocol": "socks5", "server": "198.51.100.38", "port": 10800}
   ],
   "series": [
     {

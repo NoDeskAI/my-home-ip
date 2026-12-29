@@ -1,10 +1,13 @@
 package internal
 
 import (
+	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"my-home-ip/internal/model"
@@ -21,8 +24,8 @@ func TestStrictRouteKeptForPureL3VPNAndValidatedByBothKernels(t *testing.T) {
 			ID:          "res-us-1",
 			Name:        "US Home",
 			Protocol:    "socks5",
-			Server:      "205.179.215.38",
-			Port:        7129,
+			Server:      "198.51.100.38",
+			Port:        10800,
 			LocalPort:   24912,
 			TransitMode: model.TransitModeAuto,
 		},
@@ -149,5 +152,89 @@ func TestParseOutboundErrorFilteringAndLocalizedMessages(t *testing.T) {
 	evTO, ok := singbox.ParseSingBoxOutboundErrorLine(tbTimeoutLine)
 	if !ok || evTO.OutboundTag != "out-res-063659acdb80" || evTO.Summary != "连接代理服务器超时" {
 		t.Fatalf("unexpected traffic-box timeout parse result: ok=%v ev=%+v", ok, evTO)
+	}
+}
+
+func TestDualPlatformKernelNeutralErrorsAndVPNExcludeCoexistence(t *testing.T) {
+	ctx := context.Background()
+	dummyProxy := model.ResidentialProxy{ID: "res-1", Name: "US", Protocol: "socks5", Server: "198.51.100.20", Port: 1080}
+	dummyNodes := []model.ClashNode{{ID: "c1", Name: "JP", Protocol: "socks", Server: "198.51.100.21", Port: 1080}}
+
+	// 1. All probe/match entrypoints must report kernel-neutral errors (never hardcoded "sing-box") when binPath is empty.
+	if _, err := singbox.AutoMatchTransit(ctx, "", "", dummyProxy, nil); err == nil || strings.Contains(err.Error(), "sing-box") {
+		t.Fatalf("expected kernel-neutral error from AutoMatchTransit, got %v", err)
+	}
+	if _, err := singbox.TestClashNodesStream(ctx, "", "", dummyNodes, nil); err == nil || strings.Contains(err.Error(), "sing-box") {
+		t.Fatalf("expected kernel-neutral error from TestClashNodesStream, got %v", err)
+	}
+	if _, err := singbox.EvaluateOptimalClashTransit(ctx, "", "", dummyProxy, dummyNodes); err == nil || strings.Contains(err.Error(), "sing-box") {
+		t.Fatalf("expected kernel-neutral error from EvaluateOptimalClashTransit, got %v", err)
+	}
+
+	// 2. FallbackPhysicalInterface must preserve explicit Windows/macOS interface aliases and never return "en0" on Windows.
+	if got := singbox.FallbackPhysicalInterface("WLAN 2"); got != "WLAN 2" {
+		t.Fatalf("expected explicit Windows alias WLAN 2 preserved, got %q", got)
+	}
+	if fb := singbox.FallbackPhysicalInterface(""); runtime.GOOS == "windows" && fb == "en0" {
+		t.Fatalf("FallbackPhysicalInterface(\"\") must never return macOS en0 on Windows")
+	}
+
+	// 3. Large 29-subnet VPN + LAN exclusion config (400+ split CIDRs) must pass config check on every available kernel.
+	cfg := model.DefaultConfig()
+	cfg.Enabled = true
+	cfg.TunEnabled = true
+	cfg.Clash.Enabled = true
+	cfg.Clash.Mode = "rule"
+	cfg.Clash.ListenPort = 24930
+	cfg.Clash.Nodes = []model.ClashNode{
+		{
+			ID:       "cnode-hk",
+			Name:     "HK-1",
+			Protocol: "socks",
+			Server:   "198.51.100.88",
+			Port:     1080,
+			Outbound: map[string]any{"type": "socks", "server": "198.51.100.88", "server_port": 1080},
+		},
+	}
+	workDir := t.TempDir()
+	vpnExcludes := []string{
+		"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
+		"198.51.200.1/32", "198.51.200.9/32", "198.51.200.17/32", "198.51.200.33/32", "198.51.200.65/32",
+		"203.0.113.5/32", "203.0.113.12/32", "203.0.113.29/32", "203.0.113.44/32", "203.0.113.81/32",
+		"203.0.113.128/26", "203.0.113.192/27", "192.0.2.16/28", "192.0.2.64/27", "192.0.2.128/26",
+	}
+	env := netenv.EnvironmentSnapshot{
+		PhysicalInterface: "en0",
+		LocalSubnets:      vpnExcludes,
+		VPNTunnels: []netenv.VPNTunnelInfo{
+			{
+				Interface:  "utun5",
+				OwnerName:  "OpenVPN Connect",
+				Routes:     []string{"10.8.0.0/24", "172.22.0.0/16", "203.0.113.128/26"},
+				DNSServers: []string{"10.8.0.1"},
+				DNSDomains: []string{"corp.example.internal"},
+			},
+		},
+	}
+	sbMap, err := singbox.BuildConfigWithWorkDir(cfg, env, true, 24931, 24933, "sec-vpn", "utun99|198.51.100.1/30", workDir)
+	if err != nil {
+		t.Fatalf("BuildConfigWithWorkDir(29 VPN excludes) failed: %v", err)
+	}
+	rawJSON, err := json.MarshalIndent(sbMap, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(workDir, "vpn-coexist.json")
+	if err := os.WriteFile(cfgFile, rawJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, core := range []string{model.EngineCoreTrafficBox, model.EngineCoreSingBox} {
+		bin := singbox.FindKernelBinary(core, "")
+		if bin == "" {
+			continue
+		}
+		if out, cErr := exec.Command(bin, "--disable-color", "check", "-c", cfgFile).CombinedOutput(); cErr != nil {
+			t.Fatalf("%s check failed on multi-route VPN coexistence config: %s (%v)", core, string(out), cErr)
+		}
 	}
 }

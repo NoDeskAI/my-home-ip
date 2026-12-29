@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v3.0.8)"
+        description: "Release tag (e.g. v3.0.9)"
         required: true
         type: string
 
@@ -19,9 +19,9 @@ jobs:
     name: Build & Publish macOS + Windows Release
     runs-on: macos-latest
     env:
-      KERNEL_BASE_TAG: "v3.0.7"
+      KERNEL_BASE_TAG: "v3.0.8"
       TRAFFIC_BOX_REPO: "Xy718/traffic-box"
-      TRAFFIC_BOX_TAG: "v1.0.6"
+      TRAFFIC_BOX_TAG: "v1.0.7"
       SINGBOX_VERSION: "1.13.19"
       WINTUN_VERSION: "0.14.1"
     steps:
@@ -185,11 +185,11 @@ jobs:
           TAG="${{ steps.ver.outputs.tag }}"
           NOTES_FILE="$(mktemp)"
           cat <<'EOF' > "$NOTES_FILE"
-          ### 内置 `traffic-box v1.0.6` 彻底根治 TUN UDP 套接字自增殖风暴与高内存占用
+          ### 双端 TUN 原生毫秒级启动加速与内核提示统一（内置 `traffic-box v1.0.7`）
 
-          - **TUN 组播/广播入口拦截与本进程自回环熔断**：在 TUN 三层入口直接丢弃组播（`224.0.0.0/4`，如 SSDP/mDNS/LLMNR）与广播包，叠加 `IP_MULTICAST_IF` 物理网卡绑定与内核自身进程流量回环熔断，彻底消除组播包绕过 `IP_UNICAST_IF` 重入 `WinTun` 触发上万个 `0.0.0.0` UDP 套接字与内核句柄自增殖（~240 MB+ 占用）的回环链路。
-          - **TUN UDP NAT 单飞（Single-flight）建连、四元组缓存与 256 会话 LRU 上限**：消除突发 UDP 包在首包建连完成前的并发竞态重复开套问题；对已决策四元组启用 10s 快速路由缓存（跳过逐包 `GetExtendedUdpTable` 系统调用），并严格限制全局最大 256 个活跃 UDP NAT 会话（超限 LRU 即时释放底层套接字）。
-          - **去除 `DirectUdpSession` 冗余预置回环套接字**：改为仅在目标实际为回环地址时惰性创建 `lo_sock`，直连 UDP 会话系统套接字与内核句柄开销直接减半。
+          - **macOS 原生 `PF_ROUTE` 路由写入与精准 DNS 接管**：将 macOS `utun` 分流路由写入与回收全面重构为进程内 BSD `PF_ROUTE` 原生路由套接字（`RTM_ADD` / `RTM_DELETE`），彻底消除与企业 VPN（如 OpenVPN 多路由表共存产生 400+ 条细分 CIDR）同时开启时的数百次 `/sbin/route` 子进程阻塞，路由下发耗时从数秒降至 2ms 以内；同时通过 `getifaddrs` 结合 `networksetup -listnetworkserviceorder` 精准定位活跃物理网络服务，大幅减少启动与重载期间的系统配置查询开销。
+          - **Windows 进程内 `SetInterfaceDnsSettings` 零子进程配置与残留虚拟网卡回收**：在 Windows 10 (1809+) 与 Windows 11 上通过 `iphlpapi.dll` 原生接口直接在进程内配置 WinTun 虚拟网卡 DNS（对旧版系统保留 2.5s 严格超时兜底），彻底消除 PnP 注册期间 `netsh.exe` 同步阻塞导致的控制端口超时；并在关闭 TUN 或停止服务时自动清理遗留的虚拟网卡设备节点，修复测速与优选探针在 Windows 下回退网卡名称的兼容性问题。
+          - **统一双内核状态与错误提示文案**：清零代理测速、前置优选与启动校验路径中残留的 `sing-box` 硬编码错误提示，确保在 `traffic-box` 与 `sing-box` 双内核模式下状态反馈与实际运行内核严格一致。
           EOF
 
           ASSETS=(

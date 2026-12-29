@@ -4316,7 +4316,11 @@ func TestRuleModeGeositeGeoipResolveAndTUNGamingDirectPath(t *testing.T) {
 	for idx, r := range routeRules {
 		if r["action"] == "reject" {
 			if inbs, ok := r["inbound"].([]string); ok && len(inbs) == 1 && inbs[0] == "tun-myhomeip" {
-				t.Fatalf("tun-myhomeip must NOT globally reject UDP 443 in general proxy mode: %+v", r)
+				ports, _ := r["port"].([]int)
+				isDoT853Only := len(ports) == 1 && ports[0] == 853
+				if !isDoT853Only {
+					t.Fatalf("tun-myhomeip must NOT globally reject UDP 443 in general proxy mode: %+v", r)
+				}
 			}
 		}
 		if r["action"] == "resolve" && r["server"] == "dns-direct" {

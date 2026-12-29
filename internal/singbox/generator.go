@@ -113,6 +113,7 @@ type Manager struct {
 	preferredWinTUNName string
 	tunSubnet           string
 	tunFallbackWarn     string
+	purgedStaleDNSOnce  bool
 	wfpGuard            netenv.TUNLeakGuard
 	ownerUID            int
 	ownerGID            int
@@ -2562,7 +2563,9 @@ func isNonRotatableSingBoxStartErr(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "配置校验失败:") ||
 		strings.HasPrefix(msg, "启动 sing-box 失败:") ||
-		strings.HasPrefix(msg, "启动 traffic-box 失败:")
+		strings.HasPrefix(msg, "启动 traffic-box 失败:") ||
+		strings.HasPrefix(msg, "未找到 ") ||
+		strings.Contains(msg, "启动已取消")
 }
 
 func (m *Manager) probeOwnClashAPILocked(timeout time.Duration) bool {
@@ -2639,9 +2642,7 @@ func (m *Manager) startAndVerifyWithOptionsLocked(raw []byte, newHash string, cf
 		m.stateMu.Unlock()
 	}()
 	m.purgeStaleTunGatewayRoutesLocked()
-	if withTUN {
-		CleanupStaleMyHomeIPWinTunAdapters()
-	}
+	CleanupStaleMyHomeIPWinTunAdapters()
 
 	logFile, err := os.OpenFile(m.logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -2822,6 +2823,7 @@ func (m *Manager) Apply(cfg model.AppConfig, env netenv.EnvironmentSnapshot, sni
 	if len(cfg.Proxies) == 0 && len(cfg.Clash.Nodes) == 0 {
 		m.stopLocked()
 		m.purgeStaleTunGatewayRoutesLocked()
+		CleanupStaleMyHomeIPWinTunAdapters()
 		m.lastHash = ""
 		m.stateMu.Lock()
 		if desiredBin != "" {
@@ -2972,6 +2974,7 @@ func (m *Manager) Stop() {
 	defer m.mu.Unlock()
 	m.stopLocked()
 	m.purgeStaleTunGatewayRoutesLocked()
+	CleanupStaleMyHomeIPWinTunAdapters()
 	m.lastHash = ""
 	m.stateMu.Lock()
 	m.activeTUN = false
@@ -3028,34 +3031,45 @@ func (m *Manager) purgeStaleTunGatewayRoutesLocked() {
 	}
 
 	// Self-heal any stale synthetic TUN DNS server (198.51.100.*) left on a physical macOS service after an abrupt crash.
-	if listOut, lErr := exec.Command("/usr/sbin/networksetup", "-listallnetworkservices").Output(); lErr == nil {
-		for _, rawSvc := range strings.Split(string(listOut), "\n") {
-			svc := strings.TrimSpace(rawSvc)
-			if svc == "" || strings.HasPrefix(svc, "*") || strings.HasPrefix(svc, "An asterisk") {
-				continue
-			}
-			dnsOut, dErr := exec.Command("/usr/sbin/networksetup", "-getdnsservers", svc).Output()
-			if dErr != nil {
-				continue
-			}
-			text := strings.TrimSpace(string(dnsOut))
-			if text == "" || strings.Contains(text, "There aren't any DNS Servers") || !strings.Contains(text, "198.51.100.") {
-				continue
-			}
-			var keep []string
-			for _, ln := range strings.Split(text, "\n") {
-				ipStr := strings.TrimSpace(ln)
-				if ipStr != "" && !strings.HasPrefix(ipStr, "198.51.100.") {
-					keep = append(keep, ipStr)
+	// Run unconditionally once per daemon boot, and thereafter only when /etc/resolv.conf still mentions 198.51.100.*,
+	// avoiding 9 redundant networksetup subprocess calls on every normal reload.
+	needDNSSweep := !m.purgedStaleDNSOnce
+	if !needDNSSweep {
+		if resolvBytes, rErr := os.ReadFile("/etc/resolv.conf"); rErr == nil && strings.Contains(string(resolvBytes), "198.51.100.") {
+			needDNSSweep = true
+		}
+	}
+	if needDNSSweep {
+		m.purgedStaleDNSOnce = true
+		if listOut, lErr := exec.Command("/usr/sbin/networksetup", "-listallnetworkservices").Output(); lErr == nil {
+			for _, rawSvc := range strings.Split(string(listOut), "\n") {
+				svc := strings.TrimSpace(rawSvc)
+				if svc == "" || strings.HasPrefix(svc, "*") || strings.HasPrefix(svc, "An asterisk") {
+					continue
 				}
+				dnsOut, dErr := exec.Command("/usr/sbin/networksetup", "-getdnsservers", svc).Output()
+				if dErr != nil {
+					continue
+				}
+				text := strings.TrimSpace(string(dnsOut))
+				if text == "" || strings.Contains(text, "There aren't any DNS Servers") || !strings.Contains(text, "198.51.100.") {
+					continue
+				}
+				var keep []string
+				for _, ln := range strings.Split(text, "\n") {
+					ipStr := strings.TrimSpace(ln)
+					if ipStr != "" && !strings.HasPrefix(ipStr, "198.51.100.") {
+						keep = append(keep, ipStr)
+					}
+				}
+				args := []string{"-setdnsservers", svc}
+				if len(keep) == 0 {
+					args = append(args, "Empty")
+				} else {
+					args = append(args, keep...)
+				}
+				_ = exec.Command("/usr/sbin/networksetup", args...).Run()
 			}
-			args := []string{"-setdnsservers", svc}
-			if len(keep) == 0 {
-				args = append(args, "Empty")
-			} else {
-				args = append(args, keep...)
-			}
-			_ = exec.Command("/usr/sbin/networksetup", args...).Run()
 		}
 	}
 }
@@ -3280,18 +3294,44 @@ type AutoMatchResult struct {
 	Error       string      `json:"error,omitempty"`
 }
 
+// FallbackPhysicalInterface resolves a platform-appropriate physical interface name for temporary probe
+// instances when physNIC was not supplied, avoiding macOS-only "en0" on Windows hosts.
+func FallbackPhysicalInterface(physNIC string) string {
+	if trimmed := strings.TrimSpace(physNIC); trimmed != "" {
+		return trimmed
+	}
+	if runtime.GOOS == "windows" {
+		if detected := strings.TrimSpace(netenv.Detect(21899, 21999, "").PhysicalInterface); detected != "" {
+			if ifi, err := net.InterfaceByName(detected); err == nil && ifi != nil && (ifi.Flags&net.FlagUp) != 0 {
+				return detected
+			}
+		}
+		return ""
+	}
+	return "en0"
+}
+
+func buildProbeDirectNicOutbound(physNIC string) map[string]any {
+	ob := map[string]any{
+		"type": "direct",
+		"tag":  "direct-nic",
+	}
+	if physNIC != "" {
+		ob["bind_interface"] = physNIC
+	}
+	return ob
+}
+
 // AutoMatchTransit concurrently tests candidate standalone encrypted nodes over physNIC against the target
 // residential proxy (e.g. 203.0.113.42:1080) and selects the fastest node that passes end-to-end verification.
 func AutoMatchTransit(ctx context.Context, binPath, physNIC string, proxy model.ResidentialProxy, candidates []TransitCandidate) (AutoMatchResult, error) {
 	if binPath == "" {
-		return AutoMatchResult{}, errors.New("未找到 sing-box 可执行文件")
+		return AutoMatchResult{}, errors.New("未找到代理内核可执行文件")
 	}
 	if len(candidates) == 0 {
 		return AutoMatchResult{}, errors.New("未在本机 Clash 配置中发现可提取的独立节点，请手动粘贴一条 hy2:// / vless:// / trojan:// / ss:// 链接")
 	}
-	if physNIC == "" {
-		physNIC = "en0"
-	}
+	physNIC = FallbackPhysicalInterface(physNIC)
 
 	type wiredCandidate struct {
 		cand TransitCandidate
@@ -3356,11 +3396,7 @@ func AutoMatchTransit(ctx context.Context, binPath, physNIC string, proxy model.
 
 	inbounds := make([]map[string]any, 0, len(selected))
 	outbounds := []map[string]any{
-		{
-			"type":           "direct",
-			"tag":            "direct-nic",
-			"bind_interface": physNIC,
-		},
+		buildProbeDirectNicOutbound(physNIC),
 	}
 	rules := make([]map[string]any, 0, len(selected))
 	for _, w := range selected {
@@ -3513,14 +3549,12 @@ func TestClashNodes(ctx context.Context, binPath, physNIC string, nodes []model.
 // TestClashNodesStream measures HTTP 204 latency concurrently and invokes onResult as each node completes.
 func TestClashNodesStream(ctx context.Context, binPath, physNIC string, nodes []model.ClashNode, onResult func(nodeID string, latencyMs int64)) (map[string]int64, error) {
 	if binPath == "" {
-		return nil, errors.New("未找到 sing-box 可执行文件")
+		return nil, errors.New("未找到代理内核可执行文件")
 	}
 	if len(nodes) == 0 {
 		return map[string]int64{}, nil
 	}
-	if physNIC == "" {
-		physNIC = "en0"
-	}
+	physNIC = FallbackPhysicalInterface(physNIC)
 
 	results := make(map[string]int64, len(nodes))
 	const batchSize = 32
@@ -3587,7 +3621,7 @@ func testClashNodeBatch(ctx context.Context, binPath, physNIC string, batch []mo
 
 	inbounds := make([]map[string]any, 0, len(wired))
 	outbounds := []map[string]any{
-		{"type": "direct", "tag": "direct-nic", "bind_interface": physNIC},
+		buildProbeDirectNicOutbound(physNIC),
 	}
 	rules := make([]map[string]any, 0, len(wired))
 	for _, w := range wired {
@@ -4611,11 +4645,9 @@ func (m *Manager) PollOutboundErrors() []OutboundErrorEvent {
 // with bounded concurrency (max 4 concurrent residential connections) and anti-flap hysteresis.
 func EvaluateOptimalClashTransit(ctx context.Context, binPath, physNIC string, proxy model.ResidentialProxy, nodes []model.ClashNode) (OptimalTransitDecision, error) {
 	if binPath == "" {
-		return OptimalTransitDecision{}, errors.New("未找到 sing-box 可执行文件")
+		return OptimalTransitDecision{}, errors.New("未找到代理内核可执行文件")
 	}
-	if physNIC == "" {
-		physNIC = "en0"
-	}
+	physNIC = FallbackPhysicalInterface(physNIC)
 	candidates := SelectTransitProbeCandidates(proxy, nodes, 20)
 	if len(candidates) == 0 {
 		return OptimalTransitDecision{}, errors.New("当前订阅没有可用于优选的节点")
@@ -4671,7 +4703,7 @@ func EvaluateOptimalClashTransit(ctx context.Context, binPath, physNIC string, p
 
 	inbounds := make([]map[string]any, 0, len(wired))
 	outbounds := []map[string]any{
-		{"type": "direct", "tag": "direct-nic", "bind_interface": physNIC},
+		buildProbeDirectNicOutbound(physNIC),
 	}
 	rules := make([]map[string]any, 0, len(wired))
 	for _, w := range wired {
