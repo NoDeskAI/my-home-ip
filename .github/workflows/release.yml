@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v3.0.7)"
+        description: "Release tag (e.g. v3.0.8)"
         required: true
         type: string
 
@@ -19,9 +19,9 @@ jobs:
     name: Build & Publish macOS + Windows Release
     runs-on: macos-latest
     env:
-      KERNEL_BASE_TAG: "v3.0.6"
+      KERNEL_BASE_TAG: "v3.0.7"
       TRAFFIC_BOX_REPO: "Xy718/traffic-box"
-      TRAFFIC_BOX_TAG: "v1.0.5"
+      TRAFFIC_BOX_TAG: "v1.0.6"
       SINGBOX_VERSION: "1.13.19"
       WINTUN_VERSION: "0.14.1"
     steps:
@@ -185,12 +185,11 @@ jobs:
           TAG="${{ steps.ver.outputs.tag }}"
           NOTES_FILE="$(mktemp)"
           cat <<'EOF' > "$NOTES_FILE"
-          ### 内置 `traffic-box v1.0.5` 内存根因治理（常驻内存从 1.2 GB 压降至 ~32 MB）
+          ### 内置 `traffic-box v1.0.6` 彻底根治 TUN UDP 套接字自增殖风暴与高内存占用
 
-          - **TUN `smoltcp` TCP 缓冲收敛与半关闭/被拒连接即时 `RST` 回收**：将本地虚拟 TUN 单连接缓冲区由 `512 KB + 双 256 槽通道` 收敛至 `48 KB + 16 槽背压通道`；对被拒绝（如 853 DoT）、拨号失败及取消的 TCP 流改用 `RST` 即时释放（并提供无状态零分配 `RST+ACK` 快路径与已知 Fake-IP 零等待直拨），彻底消除半关闭 `FinWait` 僵尸套接字滞留 300 秒导致的 GB 级内存堆积。
-          - **`.srs` 规则集单栈 DFS 解码与 `RegexSet` 合并**：将 `geosite-noncn.srs` 等规则集内 150+ 条独立 `Regex` 合并为单一有界 `RegexSet`，并用单缓冲迭代 DFS 替代 LOUDS 字典树 BFS 解码、去除重复域名数组拷贝，大幅降低多线程正则 DFA 缓存膨胀。
-          - **Hysteria2 / TUIC 空闲 QUIC 节点自动回收**：引入活跃流引用计数的保活与空闲回收器，被选中的活跃节点持续保活，而 `clash-auto` 测速唤醒的未选中 QUIC 节点在无流空闲 20 秒后自动关闭释放全部窗口内存。
-          - **Fake-IP 容量环异步防抖落盘与 DoH 连接池复用**：将 `FakeIpStore` 收敛为 8192 容量环并改为 15 秒异步防抖落盘（消除高频同步克隆整表），同时共享全局 `rustls` 根证书库、复用加密 DoH Keep-Alive TLS 长连接并补充 30 秒空记录负缓存。
+          - **TUN 组播/广播入口拦截与本进程自回环熔断**：在 TUN 三层入口直接丢弃组播（`224.0.0.0/4`，如 SSDP/mDNS/LLMNR）与广播包，叠加 `IP_MULTICAST_IF` 物理网卡绑定与内核自身进程流量回环熔断，彻底消除组播包绕过 `IP_UNICAST_IF` 重入 `WinTun` 触发上万个 `0.0.0.0` UDP 套接字与内核句柄自增殖（~240 MB+ 占用）的回环链路。
+          - **TUN UDP NAT 单飞（Single-flight）建连、四元组缓存与 256 会话 LRU 上限**：消除突发 UDP 包在首包建连完成前的并发竞态重复开套问题；对已决策四元组启用 10s 快速路由缓存（跳过逐包 `GetExtendedUdpTable` 系统调用），并严格限制全局最大 256 个活跃 UDP NAT 会话（超限 LRU 即时释放底层套接字）。
+          - **去除 `DirectUdpSession` 冗余预置回环套接字**：改为仅在目标实际为回环地址时惰性创建 `lo_sock`，直连 UDP 会话系统套接字与内核句柄开销直接减半。
           EOF
 
           ASSETS=(
