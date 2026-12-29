@@ -210,8 +210,11 @@ func (u *Updater) installVerifiedZip(_ context.Context, tmpDir, zipPath string, 
 
 	u.mu.Lock()
 	u.status.Phase = "installing"
-	u.status.ProgressPct = 94
+	if u.status.ProgressPct < 94 {
+		u.status.ProgressPct = 94
+	}
 	u.status.Message = "正在替换新版本程序文件..."
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 
 	installDir := u.resolveWindowsInstallDir()
@@ -240,12 +243,14 @@ func (u *Updater) installVerifiedZip(_ context.Context, tmpDir, zipPath string, 
 		u.status.ProgressPct = 100
 		u.status.HasUpdate = false
 		u.status.Message = "更新安装完成"
+		u.bumpStateSeqLocked()
 		u.mu.Unlock()
 		return nil
 	}
 	u.status.Phase = "restarting"
 	u.status.ProgressPct = 100
 	u.status.Message = "更新已完成，正在重启新版本服务与托盘..."
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 
 	go func() {

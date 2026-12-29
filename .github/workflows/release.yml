@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v3.0.9)"
+        description: "Release tag (e.g. v3.0.10)"
         required: true
         type: string
 
@@ -19,7 +19,7 @@ jobs:
     name: Build & Publish macOS + Windows Release
     runs-on: macos-latest
     env:
-      KERNEL_BASE_TAG: "v3.0.8"
+      KERNEL_BASE_TAG: "v3.0.9"
       TRAFFIC_BOX_REPO: "Xy718/traffic-box"
       TRAFFIC_BOX_TAG: "v1.0.7"
       SINGBOX_VERSION: "1.13.19"
@@ -133,7 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${{ steps.ver.outputs.version }}"
-          (cd web && npm ci)
+          (cd web && npm ci && npm test)
           TRAFFIC_BOX_BIN="$RUNNER_TEMP/kernels/traffic-box" bash scripts/build.sh
 
           MAC_ZIP="dist/MyHomeIP-v${VERSION}-macos-arm64.zip"
@@ -185,11 +185,11 @@ jobs:
           TAG="${{ steps.ver.outputs.tag }}"
           NOTES_FILE="$(mktemp)"
           cat <<'EOF' > "$NOTES_FILE"
-          ### 双端 TUN 原生毫秒级启动加速与内核提示统一（内置 `traffic-box v1.0.7`）
+          ### 状态轮询单飞协调与在线升级进度防抖加固
 
-          - **macOS 原生 `PF_ROUTE` 路由写入与精准 DNS 接管**：将 macOS `utun` 分流路由写入与回收全面重构为进程内 BSD `PF_ROUTE` 原生路由套接字（`RTM_ADD` / `RTM_DELETE`），彻底消除与企业 VPN（如 OpenVPN 多路由表共存产生 400+ 条细分 CIDR）同时开启时的数百次 `/sbin/route` 子进程阻塞，路由下发耗时从数秒降至 2ms 以内；同时通过 `getifaddrs` 结合 `networksetup -listnetworkserviceorder` 精准定位活跃物理网络服务，大幅减少启动与重载期间的系统配置查询开销。
-          - **Windows 进程内 `SetInterfaceDnsSettings` 零子进程配置与残留虚拟网卡回收**：在 Windows 10 (1809+) 与 Windows 11 上通过 `iphlpapi.dll` 原生接口直接在进程内配置 WinTun 虚拟网卡 DNS（对旧版系统保留 2.5s 严格超时兜底），彻底消除 PnP 注册期间 `netsh.exe` 同步阻塞导致的控制端口超时；并在关闭 TUN 或停止服务时自动清理遗留的虚拟网卡设备节点，修复测速与优选探针在 Windows 下回退网卡名称的兼容性问题。
-          - **统一双内核状态与错误提示文案**：清零代理测速、前置优选与启动校验路径中残留的 `sing-box` 硬编码错误提示，确保在 `traffic-box` 与 `sing-box` 双内核模式下状态反馈与实际运行内核严格一致。
+          - **前端通用串行单飞轮询与单调状态保护**：抽取通用轮询协调器（`createPollCoordinator` / `startSerialPollLoop`）全面接管 `/api/status`、`/api/monitor`、`/api/clash/rules` 与 `/api/update` 周期刷新，彻底消除弱网或高负载下的并发请求堆积与乱序回写；同时对在线升级状态机实施序号屏障（`state_seq` / `pipeline_run_id`）与单调进度收敛，杜绝下载进度条因乱序响应而左右回跳。
+          - **后端更新快照零子进程快路径与 `gh` 凭证单飞缓存**：在活跃检查/下载/校验/安装阶段，`GET /api/update` 直接走纯内存零子进程快照并附带 `Cache-Control: no-store` 响应头；空闲期 `gh` 凭证探测接入 `ghTokenMu` 单飞锁与 60s 负缓存，消除多请求并发拉起 `gh auth token` 的抖动。
+          - **活跃升级流水线状态机防覆盖保护**：当后台版本检查与用户点击升级并发交错时，`CheckForUpdates` 仅更新版本列表元数据，严禁将正在进行的 `downloading` / `verifying` / `installing` 状态重置回 `idle`。
           EOF
 
           ASSETS=(

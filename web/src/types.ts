@@ -300,6 +300,8 @@ export interface UpdateStatus {
   gh_verification_url?: string;
   gh_login_error?: string;
   phase: UpdatePhase;
+  state_seq?: number;
+  pipeline_run_id?: number;
   progress_pct: number;
   downloaded_bytes: number;
   total_bytes: number;

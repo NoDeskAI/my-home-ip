@@ -140,6 +140,8 @@ type UpdateStatus struct {
 	GHVerificationURL string               `json:"gh_verification_url,omitempty"`
 	GHLoginError      string               `json:"gh_login_error,omitempty"`
 	Phase             string               `json:"phase"` // "idle" | "checking" | "downloading" | "verifying" | "installing" | "restarting" | "done" | "error"
+	StateSeq          uint64               `json:"state_seq"`
+	PipelineRunID     uint64               `json:"pipeline_run_id,omitempty"`
 	ProgressPct       int                  `json:"progress_pct"`
 	DownloadedBytes   int64                `json:"downloaded_bytes"`
 	TotalBytes        int64                `json:"total_bytes"`
@@ -152,6 +154,7 @@ type UpdateStatus struct {
 type Updater struct {
 	mu                 sync.Mutex
 	checkMu            sync.Mutex
+	ghTokenMu          sync.Mutex
 	srv                *Server
 	apiBaseURL         string
 	targetAppPath      string
@@ -169,10 +172,21 @@ type Updater struct {
 	ghLoginError       string
 	ghLoginCancel      context.CancelFunc
 	ghLoginSeq         uint64
+	stateSeq           uint64
+	pipelineRunID      uint64
 	releases           []cachedReleaseEntry
 	zipAsset           ghReleaseAsset
 	sumsAsset          *ghReleaseAsset
 	status             UpdateStatus
+}
+
+func isUpdatePipelineActivePhase(phase string) bool {
+	return phase == "downloading" || phase == "verifying" || phase == "installing" || phase == "restarting"
+}
+
+func (u *Updater) bumpStateSeqLocked() {
+	u.stateSeq++
+	u.status.StateSeq = u.stateSeq
 }
 
 func newUpdater(srv *Server) *Updater {
@@ -180,11 +194,13 @@ func newUpdater(srv *Server) *Updater {
 		srv:          srv,
 		apiBaseURL:   "https://api.github.com",
 		ghLoginPhase: "idle",
+		stateSeq:     1,
 		status: UpdateStatus{
 			CurrentVersion: DaemonVersion,
 			Repo:           model.DefaultUpdateRepo,
 			AuthSource:     "none",
 			Phase:          "idle",
+			StateSeq:       1,
 		},
 	}
 }
@@ -365,18 +381,15 @@ func (u *Updater) fetchPublicReleasesViaAtomFeed(ctx context.Context, cfg model.
 	return items, nil
 }
 
-func (u *Updater) Snapshot() UpdateStatus {
-	cfg := u.srv.store.Snapshot()
-	_, src := u.resolveAuthToken(cfg)
-	ghInstalled := u.resolveGHBinary(false) != ""
-	repo := effectiveUpdateRepo(cfg)
-
-	u.mu.Lock()
-	defer u.mu.Unlock()
+func (u *Updater) buildSnapshotLocked(cfg model.AppConfig, repo, authSrc string, ghInstalled bool) UpdateStatus {
+	if u.stateSeq == 0 {
+		u.stateSeq = 1
+	}
+	u.status.StateSeq = u.stateSeq
 	st := u.status
 	st.CurrentVersion = u.effectiveCurrentVersionLocked()
 	st.Repo = repo
-	st.AuthSource = src
+	st.AuthSource = authSrc
 	st.HasCustomToken = strings.TrimSpace(cfg.Update.GitHubToken) != ""
 	st.GHInstalled = ghInstalled
 	st.GHLoginPhase = u.ghLoginPhase
@@ -387,6 +400,37 @@ func (u *Updater) Snapshot() UpdateStatus {
 		st.Releases = append([]ReleaseVersionInfo(nil), u.status.Releases...)
 	}
 	return st
+}
+
+func (u *Updater) Snapshot() UpdateStatus {
+	cfg := u.srv.store.Snapshot()
+	repo := effectiveUpdateRepo(cfg)
+
+	// Fast pure-memory path during active check/download/verify/install/restart phases:
+	// never spawn `gh auth token` subprocesses or touch the filesystem on high-frequency progress polls.
+	u.mu.Lock()
+	if isUpdatePipelineActivePhase(u.status.Phase) || u.status.Phase == "checking" {
+		src := "none"
+		if strings.TrimSpace(cfg.Update.GitHubToken) != "" {
+			src = "custom_token"
+		} else if u.ghTokenCache != "" {
+			src = "gh_cli"
+		} else if u.status.AuthSource != "" && u.status.AuthSource != "public" && u.status.AuthSource != "public_atom" {
+			src = u.status.AuthSource
+		}
+		ghInstalled := !u.disableGHCLI && (u.ghBinOverride != "" || u.ghBinCache != "" || u.status.GHInstalled)
+		st := u.buildSnapshotLocked(cfg, repo, src, ghInstalled)
+		u.mu.Unlock()
+		return st
+	}
+	u.mu.Unlock()
+
+	_, src := u.resolveAuthToken(cfg)
+	ghInstalled := u.resolveGHBinary(false) != ""
+
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.buildSnapshotLocked(cfg, repo, src, ghInstalled)
 }
 
 func (u *Updater) effectiveUserHome() string {
@@ -607,28 +651,44 @@ func readGHHostsYMLToken(userHome string) string {
 }
 
 // resolveAuthToken returns (token, source) where source is "custom_token", "gh_cli", or "none".
+// Protected by single-flight u.ghTokenMu and a 60s negative/positive cache TTL so concurrent status polls
+// never stampede `gh auth token` subprocesses or reorder HTTP responses.
 func (u *Updater) resolveAuthToken(cfg model.AppConfig) (string, string) {
 	if custom := strings.TrimSpace(cfg.Update.GitHubToken); custom != "" {
 		return custom, "custom_token"
 	}
+	const ghTokenCacheTTL = 60 * time.Second
+
 	u.mu.Lock()
 	if u.disableGHCLI {
 		u.mu.Unlock()
 		return "", "none"
 	}
-	if !u.ghTokenCachedAt.IsZero() {
-		ttl := 45 * time.Second
-		if u.ghTokenCache == "" {
-			ttl = 8 * time.Second
+	if !u.ghTokenCachedAt.IsZero() && time.Since(u.ghTokenCachedAt) < ghTokenCacheTTL {
+		tok := u.ghTokenCache
+		u.mu.Unlock()
+		if tok != "" {
+			return tok, "gh_cli"
 		}
-		if time.Since(u.ghTokenCachedAt) < ttl {
-			tok := u.ghTokenCache
-			u.mu.Unlock()
-			if tok != "" {
-				return tok, "gh_cli"
-			}
-			return "", "none"
+		return "", "none"
+	}
+	u.mu.Unlock()
+
+	u.ghTokenMu.Lock()
+	defer u.ghTokenMu.Unlock()
+
+	u.mu.Lock()
+	if u.disableGHCLI {
+		u.mu.Unlock()
+		return "", "none"
+	}
+	if !u.ghTokenCachedAt.IsZero() && time.Since(u.ghTokenCachedAt) < ghTokenCacheTTL {
+		tok := u.ghTokenCache
+		u.mu.Unlock()
+		if tok != "" {
+			return tok, "gh_cli"
 		}
+		return "", "none"
 	}
 	u.mu.Unlock()
 
@@ -834,14 +894,14 @@ func (u *Updater) CheckForUpdates(ctx context.Context) (UpdateStatus, error) {
 	defer u.checkMu.Unlock()
 
 	u.mu.Lock()
-	if u.status.Phase == "downloading" || u.status.Phase == "verifying" || u.status.Phase == "installing" || u.status.Phase == "restarting" {
-		st := u.status
+	if isUpdatePipelineActivePhase(u.status.Phase) {
 		u.mu.Unlock()
-		return st, nil
+		return u.Snapshot(), nil
 	}
 	u.status.Phase = "checking"
 	u.status.Error = ""
 	u.status.Message = "正在检查 GitHub Release 新版本..."
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 
 	cfg := u.srv.store.Snapshot()
@@ -861,11 +921,14 @@ func (u *Updater) CheckForUpdates(ctx context.Context) (UpdateStatus, error) {
 	if err != nil {
 		now := time.Now()
 		u.mu.Lock()
-		u.status.Phase = "idle"
-		u.status.Error = fmt.Sprintf("请求 GitHub Release 失败: %s", sanitizeUpdateError(err))
-		u.status.Message = ""
+		if !isUpdatePipelineActivePhase(u.status.Phase) {
+			u.status.Phase = "idle"
+			u.status.Error = fmt.Sprintf("请求 GitHub Release 失败: %s", sanitizeUpdateError(err))
+			u.status.Message = ""
+		}
 		u.status.LastCheckedAt = now.Format("15:04:05")
 		u.status.LastCheckedUnix = now.Unix()
+		u.bumpStateSeqLocked()
 		u.mu.Unlock()
 		return u.Snapshot(), err
 	}
@@ -909,12 +972,15 @@ func (u *Updater) CheckForUpdates(ctx context.Context) (UpdateStatus, error) {
 			}
 			now := time.Now()
 			u.mu.Lock()
-			u.status.Phase = "idle"
-			u.status.AuthSource = authSrc
-			u.status.Error = apiErr.Error()
-			u.status.Message = ""
+			if !isUpdatePipelineActivePhase(u.status.Phase) {
+				u.status.Phase = "idle"
+				u.status.AuthSource = authSrc
+				u.status.Error = apiErr.Error()
+				u.status.Message = ""
+			}
 			u.status.LastCheckedAt = now.Format("15:04:05")
 			u.status.LastCheckedUnix = now.Unix()
+			u.bumpStateSeqLocked()
 			u.mu.Unlock()
 			return u.Snapshot(), apiErr
 		}
@@ -922,11 +988,14 @@ func (u *Updater) CheckForUpdates(ctx context.Context) (UpdateStatus, error) {
 			apiErr := fmt.Errorf("GitHub API 返回 HTTP %d", resp.StatusCode)
 			now := time.Now()
 			u.mu.Lock()
-			u.status.Phase = "idle"
-			u.status.Error = apiErr.Error()
-			u.status.Message = ""
+			if !isUpdatePipelineActivePhase(u.status.Phase) {
+				u.status.Phase = "idle"
+				u.status.Error = apiErr.Error()
+				u.status.Message = ""
+			}
 			u.status.LastCheckedAt = now.Format("15:04:05")
 			u.status.LastCheckedUnix = now.Unix()
+			u.bumpStateSeqLocked()
 			u.mu.Unlock()
 			return u.Snapshot(), apiErr
 		}
@@ -934,11 +1003,14 @@ func (u *Updater) CheckForUpdates(ctx context.Context) (UpdateStatus, error) {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&releases); err != nil {
 			now := time.Now()
 			u.mu.Lock()
-			u.status.Phase = "idle"
-			u.status.Error = fmt.Sprintf("解析 Release 响应失败: %v", err)
-			u.status.Message = ""
+			if !isUpdatePipelineActivePhase(u.status.Phase) {
+				u.status.Phase = "idle"
+				u.status.Error = fmt.Sprintf("解析 Release 响应失败: %v", err)
+				u.status.Message = ""
+			}
 			u.status.LastCheckedAt = now.Format("15:04:05")
 			u.status.LastCheckedUnix = now.Unix()
+			u.bumpStateSeqLocked()
 			u.mu.Unlock()
 			return u.Snapshot(), err
 		}
@@ -1026,9 +1098,11 @@ func (u *Updater) CheckForUpdates(ctx context.Context) (UpdateStatus, error) {
 	now := time.Now()
 	nowStr := now.Format("15:04:05")
 	u.mu.Lock()
-	u.status.Phase = "idle"
-	u.status.Error = ""
-	u.status.Message = ""
+	if !isUpdatePipelineActivePhase(u.status.Phase) {
+		u.status.Phase = "idle"
+		u.status.Error = ""
+		u.status.Message = ""
+	}
 	u.status.LastCheckedAt = nowStr
 	u.status.LastCheckedUnix = now.Unix()
 	u.releases = entries
@@ -1073,6 +1147,7 @@ func (u *Updater) CheckForUpdates(ctx context.Context) (UpdateStatus, error) {
 		u.zipAsset = ghReleaseAsset{}
 		u.sumsAsset = nil
 	}
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 	return u.Snapshot(), nil
 }
@@ -1192,6 +1267,8 @@ func (u *Updater) StartApplyUpdateVersion(targetVersion string) error {
 		}
 	}
 
+	u.pipelineRunID++
+	u.status.PipelineRunID = u.pipelineRunID
 	u.status.TargetVersion = chosenVerStr
 	u.status.Phase = "downloading"
 	u.status.ProgressPct = 2
@@ -1199,6 +1276,7 @@ func (u *Updater) StartApplyUpdateVersion(targetVersion string) error {
 	u.status.TotalBytes = chosenZip.Size
 	u.status.Error = ""
 	u.status.Message = fmt.Sprintf("准备下载 v%s 安装包...", chosenVerStr)
+	u.bumpStateSeqLocked()
 	skipRestart := u.skipRestart
 	u.mu.Unlock()
 
@@ -1218,13 +1296,19 @@ func (u *Updater) setPipelineError(err error) error {
 	u.status.Phase = "error"
 	u.status.Error = sanitizeUpdateError(err)
 	u.status.Message = ""
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 	return err
 }
 
 func (u *Updater) runApplyPipeline(zipAsset ghReleaseAsset, sumsAsset *ghReleaseAsset, targetVerStr string) error {
 	cfg := u.srv.store.Snapshot()
-	token, _ := u.resolveAuthToken(cfg)
+	needAPIToken := strings.TrimSpace(zipAsset.BrowserDownloadURL) == "" ||
+		(sumsAsset != nil && strings.TrimSpace(sumsAsset.BrowserDownloadURL) == "" && strings.TrimSpace(sumsAsset.URL) != "")
+	var token string
+	if needAPIToken {
+		token, _ = u.resolveAuthToken(cfg)
+	}
 
 	u.mu.Lock()
 	skipRestart := u.skipRestart
@@ -1307,6 +1391,12 @@ func (u *Updater) runApplyPipeline(zipAsset ghReleaseAsset, sumsAsset *ghRelease
 				}
 			}
 			u.mu.Lock()
+			if downloaded < u.status.DownloadedBytes {
+				downloaded = u.status.DownloadedBytes
+			}
+			if pct < u.status.ProgressPct {
+				pct = u.status.ProgressPct
+			}
 			u.status.DownloadedBytes = downloaded
 			u.status.TotalBytes = totalSize
 			u.status.ProgressPct = pct
@@ -1315,6 +1405,7 @@ func (u *Updater) runApplyPipeline(zipAsset ghReleaseAsset, sumsAsset *ghRelease
 			} else {
 				u.status.Message = fmt.Sprintf("正在下载更新包 (%s / %s)...", model.FormatByteSize(downloaded), model.FormatByteSize(totalSize))
 			}
+			u.bumpStateSeqLocked()
 			u.mu.Unlock()
 		}
 		if rErr == io.EOF {
@@ -1332,8 +1423,11 @@ func (u *Updater) runApplyPipeline(zipAsset ghReleaseAsset, sumsAsset *ghRelease
 	// Step 3: Verify SHA256 & extract bundle
 	u.mu.Lock()
 	u.status.Phase = "verifying"
-	u.status.ProgressPct = 86
+	if u.status.ProgressPct < 86 {
+		u.status.ProgressPct = 86
+	}
 	u.status.Message = "正在校验 SHA256 签名与包完整性..."
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
@@ -1490,6 +1584,7 @@ func (u *Updater) CancelGHLogin() {
 	}
 	u.ghUserCode = ""
 	u.ghLoginError = ""
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -1517,7 +1612,10 @@ func (u *Updater) StartGHLogin() (UpdateStatus, error) {
 	u.ghUserCode = ""
 	u.ghVerifyURL = "https://github.com/login/device"
 	u.ghLoginError = ""
-	u.status.Error = ""
+	if !isUpdatePipelineActivePhase(u.status.Phase) {
+		u.status.Error = ""
+	}
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 
 	if prevCancel != nil {
@@ -1560,6 +1658,7 @@ func (u *Updater) StartGHLogin() (UpdateStatus, error) {
 			u.ghLoginCancel = nil
 			u.ghLoginPhase = "error"
 			u.ghLoginError = fmt.Sprintf("启动 GitHub CLI 登录失败: %v", err)
+			u.bumpStateSeqLocked()
 		}
 		u.mu.Unlock()
 		return u.Snapshot(), err
@@ -1598,6 +1697,7 @@ func (u *Updater) StartGHLogin() (UpdateStatus, error) {
 						}
 						u.ghLoginPhase = "waiting_browser"
 						u.ghLoginError = ""
+						u.bumpStateSeqLocked()
 					}
 					u.mu.Unlock()
 				}
@@ -1618,6 +1718,7 @@ func (u *Updater) StartGHLogin() (UpdateStatus, error) {
 				u.ghLoginPhase = "idle"
 				u.ghUserCode = ""
 				u.ghLoginError = ""
+				u.bumpStateSeqLocked()
 			}
 			u.mu.Unlock()
 			return
@@ -1641,6 +1742,7 @@ func (u *Updater) StartGHLogin() (UpdateStatus, error) {
 				u.ghLoginPhase = "error"
 				u.ghUserCode = ""
 				u.ghLoginError = msg
+				u.bumpStateSeqLocked()
 			}
 			u.mu.Unlock()
 			return
@@ -1654,7 +1756,10 @@ func (u *Updater) StartGHLogin() (UpdateStatus, error) {
 			u.ghLoginPhase = "succeeded"
 			u.ghUserCode = ""
 			u.ghLoginError = ""
-			u.status.Error = ""
+			if !isUpdatePipelineActivePhase(u.status.Phase) {
+				u.status.Error = ""
+			}
+			u.bumpStateSeqLocked()
 		}
 		u.mu.Unlock()
 

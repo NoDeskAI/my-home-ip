@@ -29,7 +29,7 @@ import (
 	"my-home-ip/internal/singbox"
 )
 
-const DaemonVersion = "3.0.9"
+const DaemonVersion = "3.0.10"
 
 func defaultPhysNICFallback() string {
 	if runtime.GOOS == "windows" {
@@ -4166,6 +4166,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }

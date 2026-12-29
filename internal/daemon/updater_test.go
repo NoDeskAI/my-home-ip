@@ -3,6 +3,7 @@ package daemon
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -531,4 +534,249 @@ func TestMultiVersionDeltaAndTargetVersionInstall(t *testing.T) {
 	if codeDefApply != http.StatusBadRequest {
 		t.Fatalf("expected 400 when applying default update while local is ahead, got %d", codeDefApply)
 	}
+}
+
+func TestUpdaterSingleFlightSnapshotZeroSubprocessDuringDownloadAndActiveCheckGuard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock gh binary test runs on darwin/linux")
+	}
+
+	tmpDir := t.TempDir()
+	targetApp := filepath.Join(tmpDir, "MyHomeIP.app")
+	if err := os.MkdirAll(filepath.Join(targetApp, "Contents/MacOS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(targetApp, "Contents/MacOS/myhomeipd"), []byte("ver-2.3.0"), 0o755)
+	_ = os.WriteFile(filepath.Join(targetApp, "Contents/MacOS/MyHomeIP"), []byte("ui-ver-2.3.0"), 0o755)
+
+	// Slow mock `gh` binary simulating an expired macOS Keychain token (250ms per invocation, exit 1).
+	ghCallsLog := filepath.Join(tmpDir, "gh_calls.log")
+	mockGH := filepath.Join(tmpDir, "gh")
+	ghScript := "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then\n  echo call >> \"" + ghCallsLog + "\"\n  sleep 0.25\n  exit 1\nfi\nexit 1\n"
+	if err := os.WriteFile(mockGH, []byte(ghScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	countGHCalls := func() int {
+		b, err := os.ReadFile(ghCallsLog)
+		if err != nil || len(b) == 0 {
+			return 0
+		}
+		return len(strings.Split(strings.TrimSpace(string(b)), "\n"))
+	}
+
+	// Build a multi-chunk (~600 KB) valid .app zip so download progress advances through intermediate percentages.
+	bigPayload := "daemon-v3.0.10-" + strings.Repeat("Z", 600*1024)
+	zipRaw, zipSHA := buildTestAppZip(t, bigPayload)
+
+	halfSentCh := make(chan struct{})
+	resumeDownloadCh := make(chan struct{})
+	var closeResumeOnce sync.Once
+	defer closeResumeOnce.Do(func() { close(resumeDownloadCh) })
+	var halfOnce sync.Once
+	var checkEnteredCh = make(chan struct{}, 4)
+	var releaseCheckCh = make(chan struct{})
+	var closeReleaseOnce sync.Once
+	defer closeReleaseOnce.Do(func() { close(releaseCheckCh) })
+	var gateCheck atomic.Bool
+	var forceCheck500 atomic.Bool
+
+	var srvURL string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/repos/") {
+			if gateCheck.Load() {
+				select {
+				case checkEnteredCh <- struct{}{}:
+				default:
+				}
+				<-releaseCheckCh
+			}
+			if forceCheck500.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"temporary error"}`))
+				return
+			}
+			rels := []ghReleaseItem{
+				{
+					TagName:     "v3.0.10",
+					Name:        "v3.0.10",
+					Body:        "Smooth monotonic progress",
+					PublishedAt: "2026-12-29T07:00:00Z",
+					Assets: []ghReleaseAsset{
+						{
+							ID:                 1,
+							Name:               "MyHomeIP-v3.0.10-macos-arm64.zip",
+							URL:                srvURL + "/download/v3.0.10.zip",
+							BrowserDownloadURL: srvURL + "/download/v3.0.10.zip",
+							Size:               int64(len(zipRaw)),
+							Digest:             "sha256:" + zipSHA,
+						},
+					},
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(rels)
+			return
+		}
+		if r.URL.Path == "/download/v3.0.10.zip" {
+			w.Header().Set("Content-Length", jsonNumberString(len(zipRaw)))
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			mid := len(zipRaw) / 2
+			_, _ = w.Write(zipRaw[:mid])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			halfOnce.Do(func() { close(halfSentCh) })
+			<-resumeDownloadCh
+			_, _ = w.Write(zipRaw[mid:])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ghSrv.Close()
+	srvURL = ghSrv.URL
+
+	store, err := model.NewStore(filepath.Join(tmpDir, "cfg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(store, "", tmpDir)
+	defer srv.Shutdown()
+	srv.Updater().ConfigureForTest(ghSrv.URL, targetApp)
+	srv.Updater().SetGHBinaryForTest(mockGH)
+	srv.Updater().SetCurrentVersionForTest("2.3.0")
+
+	apiSrv := httptest.NewServer(srv.Handler())
+	defer apiSrv.Close()
+
+	getUpdate := func() (UpdateStatus, string) {
+		req, _ := http.NewRequest(http.MethodGet, apiSrv.URL+"/api/update", nil)
+		req.Header.Set("X-MyHomeIP-Token", store.Token())
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		defer resp.Body.Close()
+		cc := resp.Header.Get("Cache-Control")
+		var st UpdateStatus
+		_ = json.NewDecoder(resp.Body).Decode(&st)
+		return st, cc
+	}
+
+	// 1. Cold-cache idle stampede test: 16 concurrent GET /api/update polls must invoke `gh auth token` ONLY ONCE
+	//    and return Cache-Control: no-store.
+	var wg sync.WaitGroup
+	var gotNoStore atomic.Bool
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, cc := getUpdate()
+			if strings.Contains(cc, "no-store") {
+				gotNoStore.Store(true)
+			}
+		}()
+	}
+	wg.Wait()
+	if !gotNoStore.Load() {
+		t.Fatal("expected Cache-Control: no-store header on /api/update")
+	}
+	if calls := countGHCalls(); calls != 1 {
+		t.Fatalf("expected single-flight ghTokenMu to invoke gh auth token exactly 1 time across 16 concurrent polls, got %d", calls)
+	}
+
+	// Seed release metadata, then start an in-flight background CheckForUpdates BEFORE kicking off download
+	// so we verify a late CheckForUpdates completion never clobbers an active "downloading" pipeline.
+	if _, cErr := srv.Updater().CheckForUpdates(context.Background()); cErr != nil {
+		t.Fatalf("initial CheckForUpdates failed: %v", cErr)
+	}
+
+	gateCheck.Store(true)
+	bgCheckDone := make(chan error, 1)
+	go func() {
+		_, cErr := srv.Updater().CheckForUpdates(context.Background())
+		bgCheckDone <- cErr
+	}()
+	<-checkEnteredCh
+
+	// Start download pipeline (ConfigureForTest sets skipRestart=true, so run it in a goroutine while gated mid-stream).
+	applyDone := make(chan error, 1)
+	go func() {
+		applyDone <- srv.Updater().StartApplyUpdateVersion("3.0.10")
+	}()
+	<-halfSentCh
+
+	// Wait until the first half chunk has updated progress_pct > 20
+	deadline := time.Now().Add(2 * time.Second)
+	var midSt UpdateStatus
+	for time.Now().Before(deadline) {
+		midSt, _ = getUpdate()
+		if midSt.Phase == "downloading" && midSt.ProgressPct >= 20 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if midSt.Phase != "downloading" || midSt.ProgressPct < 20 || midSt.PipelineRunID == 0 || midSt.StateSeq == 0 {
+		t.Fatalf("expected active downloading snapshot with progress>=20 and non-zero seq/runID, got %+v", midSt)
+	}
+
+	// 2. Active-download zero-subprocess test: invalidate gh cache while downloading and fire 16 concurrent polls.
+	//    Zero `gh auth token` subprocesses may spawn while Phase == "downloading"!
+	srv.Updater().InvalidateGHCache()
+	callsBeforeActivePolls := countGHCalls()
+	pollStart := time.Now()
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, _ := getUpdate()
+			if st.Phase != "downloading" || st.ProgressPct < midSt.ProgressPct {
+				t.Errorf("unexpected regressed snapshot during active download: %+v (want pct>=%d)", st, midSt.ProgressPct)
+			}
+		}()
+	}
+	wg.Wait()
+	if elapsed := time.Since(pollStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("expected 16 pure-memory active-download snapshots under 200ms (mock gh sleeps 250ms), took %v", elapsed)
+	}
+	if callsAfter := countGHCalls(); callsAfter != callsBeforeActivePolls {
+		t.Fatalf("expected 0 gh auth token subprocesses during active download, before=%d after=%d", callsBeforeActivePolls, callsAfter)
+	}
+
+	// 3. Release the in-flight CheckForUpdates (HTTP 200) -> MUST NOT clobber Phase="downloading" back to "idle"!
+	gateCheck.Store(false)
+	closeReleaseOnce.Do(func() { close(releaseCheckCh) })
+	if bgErr := <-bgCheckDone; bgErr != nil {
+		t.Fatalf("background CheckForUpdates failed: %v", bgErr)
+	}
+	afterCheckSt, _ := getUpdate()
+	if afterCheckSt.Phase != "downloading" || afterCheckSt.ProgressPct < midSt.ProgressPct || afterCheckSt.Error != "" {
+		t.Fatalf("late CheckForUpdates clobbered active download state: %+v", afterCheckSt)
+	}
+
+	// 4. New CheckForUpdates triggered mid-download short-circuits immediately without hitting GitHub or altering state!
+	forceCheck500.Store(true)
+	midCheckSt, midCheckErr := srv.Updater().CheckForUpdates(context.Background())
+	forceCheck500.Store(false)
+	if midCheckErr != nil || midCheckSt.Phase != "downloading" || midCheckSt.ProgressPct < midSt.ProgressPct || midCheckSt.Error != "" {
+		t.Fatalf("mid-download CheckForUpdates should short-circuit cleanly without clobbering state: st=%+v err=%v", midCheckSt, midCheckErr)
+	}
+
+	// Finish streaming the remaining half of the zip and verify clean completion into temp targetApp.
+	closeResumeOnce.Do(func() { close(resumeDownloadCh) })
+	if aErr := <-applyDone; aErr != nil {
+		t.Fatalf("StartApplyUpdateVersion failed: %v", aErr)
+	}
+	doneSt, _ := getUpdate()
+	if doneSt.Phase != "done" || doneSt.ProgressPct != 100 || doneSt.StateSeq <= afterCheckSt.StateSeq {
+		t.Fatalf("expected monotonic completion phase=done pct=100 seq>%d, got %+v", afterCheckSt.StateSeq, doneSt)
+	}
+}
+
+func jsonNumberString(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

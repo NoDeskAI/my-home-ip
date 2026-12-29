@@ -71,6 +71,12 @@ import {
   resolveSeriesPreset,
   type SeriesPreset,
 } from "@/presets";
+import {
+  createPollCoordinator,
+  isActiveUpdatePipelinePhase,
+  mergeMonotonicUpdateStatus,
+  startSerialPollLoop,
+} from "@/polling";
 import type {
   ActiveConnectionItem,
   ClashCustomRule,
@@ -271,7 +277,11 @@ async function api<T = unknown>(path: string, method = "GET", body?: unknown): P
   const headers: Record<string, string> = {
     "X-MyHomeIP-Token": getToken(),
   };
-  const opts: RequestInit = { method, headers };
+  const opts: RequestInit = {
+    method,
+    headers,
+    cache: "no-store",
+  };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -928,75 +938,107 @@ export default function App() {
 
   const PENDING_TUN_AFTER_AUTH_KEY = "myhomeip_pending_tun_after_auth";
   const statusEpochRef = useRef(0);
-  const refreshStatus = useCallback(async () => {
-    const reqEpoch = statusEpochRef.current;
-    try {
-      let s = await api<StatusResponse>("/api/status");
-      if (s.privileged) {
-        let wantEnableTun = false;
-        try {
-          if (window.sessionStorage.getItem(PENDING_TUN_AFTER_AUTH_KEY) === "1") {
-            window.sessionStorage.removeItem(PENDING_TUN_AFTER_AUTH_KEY);
-            wantEnableTun = true;
-          }
-        } catch {
-          // ignore sessionStorage errors
-        }
-        if (wantEnableTun && !s.config.tun_enabled) {
-          try {
-            await api("/api/toggle", "POST", { tun_enabled: true });
-          } catch (tunErr) {
-            showMsg(tunErr instanceof Error ? tunErr.message : "TUN 模式开启失败", "destructive");
-          }
-          s = await api<StatusResponse>("/api/status");
-        }
-      }
-      if (reqEpoch !== statusEpochRef.current) return;
-      setStatus(s);
-      setStatusErr("");
-    } catch (e) {
-      if (reqEpoch !== statusEpochRef.current) return;
-      setStatusErr(e instanceof Error ? e.message : "连接守护服务失败");
-    }
-  }, []);
+  const statusPollRef = useRef(createPollCoordinator<StatusResponse>());
+  const rulesPollRef = useRef(createPollCoordinator<ClashRulesResponse>());
+  const monitorPollRef = useRef(createPollCoordinator<MonitorResponse>());
+  const updatePollRef = useRef(createPollCoordinator<UpdateStatus>());
 
-  const refreshMergedRules = useCallback(async () => {
-    try {
-      const res = await api<ClashRulesResponse>("/api/clash/rules");
-      setMergedRules(res.rules || []);
-      if (Array.isArray(res.cn_domains)) {
-        setCnDomains(res.cn_domains);
-      }
-      setCnDomainsCustomized(Boolean(res.cn_domains_customized));
-    } catch {
-      // background status polling handles connectivity errors
-    }
+  const refreshStatus = useCallback(async (opts?: { force?: boolean }) => {
+    const reqEpoch = statusEpochRef.current;
+    await statusPollRef.current.run(
+      async () => {
+        let s = await api<StatusResponse>("/api/status");
+        if (s.privileged) {
+          let wantEnableTun = false;
+          try {
+            if (window.sessionStorage.getItem(PENDING_TUN_AFTER_AUTH_KEY) === "1") {
+              window.sessionStorage.removeItem(PENDING_TUN_AFTER_AUTH_KEY);
+              wantEnableTun = true;
+            }
+          } catch {
+            // ignore sessionStorage errors
+          }
+          if (wantEnableTun && !s.config.tun_enabled) {
+            try {
+              await api("/api/toggle", "POST", { tun_enabled: true });
+            } catch (tunErr) {
+              showMsg(tunErr instanceof Error ? tunErr.message : "TUN 模式开启失败", "destructive");
+            }
+            s = await api<StatusResponse>("/api/status");
+          }
+        }
+        return s;
+      },
+      (s) => {
+        if (reqEpoch !== statusEpochRef.current) return;
+        setStatus(s);
+        setStatusErr("");
+      },
+      (e) => {
+        if (reqEpoch !== statusEpochRef.current) return;
+        setStatusErr(e instanceof Error ? e.message : "连接守护服务失败");
+      },
+      { force: opts?.force ?? true }
+    );
+  }, [showMsg]);
+
+  const refreshMergedRules = useCallback(async (opts?: { force?: boolean }) => {
+    await rulesPollRef.current.run(
+      () => api<ClashRulesResponse>("/api/clash/rules"),
+      (res) => {
+        setMergedRules(res.rules || []);
+        if (Array.isArray(res.cn_domains)) {
+          setCnDomains(res.cn_domains);
+        }
+        setCnDomainsCustomized(Boolean(res.cn_domains_customized));
+      },
+      undefined,
+      { force: opts?.force ?? true }
+    );
   }, []);
 
   const refreshClashRulesAndStatus = useCallback(async () => {
-    await Promise.all([refreshStatus(), refreshMergedRules()]);
+    await Promise.all([refreshStatus({ force: true }), refreshMergedRules({ force: true })]);
   }, [refreshMergedRules, refreshStatus]);
 
-  const refreshMonitor = useCallback(async () => {
-    try {
-      const m = await api<MonitorResponse>("/api/monitor");
-      setMonitorData(m);
-    } catch {
-      // status poll handles connectivity errors
-    }
+  const refreshMonitor = useCallback(async (opts?: { force?: boolean }) => {
+    await monitorPollRef.current.run(
+      () => api<MonitorResponse>("/api/monitor"),
+      (m) => {
+        setMonitorData(m);
+      },
+      undefined,
+      { force: opts?.force ?? false }
+    );
   }, []);
 
-  const refreshUpdate = useCallback(async () => {
-    try {
-      const u = await api<UpdateStatus>("/api/update");
-      setUpdateInfo(u);
-      if (u.phase === "idle" || u.phase === "done" || u.phase === "error") {
+  const applyIncomingUpdateStatus = useCallback((incoming: UpdateStatus) => {
+    setUpdateInfo((prev) => {
+      const merged = mergeMonotonicUpdateStatus(prev, incoming);
+      if (merged.phase === "idle" || merged.phase === "done" || merged.phase === "error") {
         setApplyingUpdate(false);
       }
-    } catch {
-      setApplyingUpdate(false);
-    }
+      return merged;
+    });
   }, []);
+
+  const refreshUpdate = useCallback(async (opts?: { force?: boolean }) => {
+    await updatePollRef.current.run(
+      () => api<UpdateStatus>("/api/update"),
+      (u) => {
+        applyIncomingUpdateStatus(u);
+      },
+      () => {
+        setUpdateInfo((prev) => {
+          if (!isActiveUpdatePipelinePhase(prev?.phase)) {
+            setApplyingUpdate(false);
+          }
+          return prev;
+        });
+      },
+      { force: opts?.force ?? false }
+    );
+  }, [applyIncomingUpdateStatus]);
 
   const refreshInstalledApps = useCallback(
     async (silent = true) => {
@@ -1034,20 +1076,16 @@ export default function App() {
 
   useEffect(() => {
     void loadInit();
-    const id = window.setInterval(() => {
-      void refreshStatus();
-    }, 2000);
-    const updBgId = window.setInterval(() => {
-      void refreshUpdate();
-    }, 20000);
+    const stopStatusLoop = startSerialPollLoop(() => refreshStatus({ force: false }), 2000);
+    const stopUpdateBgLoop = startSerialPollLoop(() => refreshUpdate({ force: false }), 20000);
     const onFocus = () => {
-      void refreshStatus();
+      void refreshStatus({ force: false });
       void refreshInstalledApps(true);
     };
     window.addEventListener("focus", onFocus);
     return () => {
-      window.clearInterval(id);
-      window.clearInterval(updBgId);
+      stopStatusLoop();
+      stopUpdateBgLoop();
       window.removeEventListener("focus", onFocus);
     };
   }, [loadInit, refreshInstalledApps, refreshStatus, refreshUpdate]);
@@ -1071,28 +1109,19 @@ export default function App() {
   }, [activeNav, refreshInstalledApps, refreshSystemCache]);
 
   const isUpdatePipelineActive =
-    applyingUpdate ||
-    updateInfo?.phase === "downloading" ||
-    updateInfo?.phase === "verifying" ||
-    updateInfo?.phase === "installing" ||
-    updateInfo?.phase === "restarting";
+    applyingUpdate || isActiveUpdatePipelinePhase(updateInfo?.phase);
 
   useEffect(() => {
     if (!updateDialogOpen && !isUpdatePipelineActive) return;
     const intervalMs = isUpdatePipelineActive ? 350 : 4000;
-    const id = window.setInterval(() => {
-      void refreshUpdate();
-    }, intervalMs);
-    return () => window.clearInterval(id);
+    return startSerialPollLoop(() => refreshUpdate({ force: false }), intervalMs);
   }, [isUpdatePipelineActive, refreshUpdate, updateDialogOpen]);
 
   useEffect(() => {
-    void refreshMonitor();
     const intervalMs = activeNav === "monitor" ? 1000 : 2500;
-    const id = window.setInterval(() => {
-      void refreshMonitor();
-    }, intervalMs);
-    return () => window.clearInterval(id);
+    return startSerialPollLoop(() => refreshMonitor({ force: false }), intervalMs, {
+      immediate: true,
+    });
   }, [activeNav, refreshMonitor]);
 
   useEffect(() => {
@@ -2507,7 +2536,8 @@ export default function App() {
     setCheckingUpdate(true);
     try {
       const res = await api<UpdateStatus>("/api/update/check", "POST", {});
-      setUpdateInfo(res);
+      updatePollRef.current.invalidateInFlight();
+      applyIncomingUpdateStatus(res);
       if (!opts?.silent) {
         if (res.error) {
           showMsg(res.error, "destructive");
@@ -2526,7 +2556,7 @@ export default function App() {
     }
   };
 
-  const currentUpdateVer = updateInfo?.current_version || status?.version || "3.0.9";
+  const currentUpdateVer = updateInfo?.current_version || status?.version || "3.0.10";
   const availableReleases = updateInfo?.releases || [];
   const hasCurrentInReleases = useMemo(
     () => availableReleases.some((r) => r.version === currentUpdateVer),
@@ -2550,10 +2580,12 @@ export default function App() {
 
   const handleApplyUpdate = async (targetVer?: string) => {
     setApplyingUpdate(true);
+    updatePollRef.current.invalidateInFlight();
     try {
       const payload = targetVer ? { target_version: targetVer } : {};
       const res = await api<UpdateStatus>("/api/update/apply", "POST", payload);
-      setUpdateInfo(res);
+      updatePollRef.current.invalidateInFlight();
+      applyIncomingUpdateStatus(res);
     } catch (e) {
       setApplyingUpdate(false);
       showMsg(e instanceof Error ? e.message : "启动更新失败", "destructive");
@@ -3296,7 +3328,7 @@ export default function App() {
                 data-tip-desc="点击查看更新说明并一键完成升级"
                 className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-500/30 hover:bg-emerald-500/25 dark:text-emerald-400 transition-colors cursor-pointer"
               >
-                <span>v{status?.version || "3.0.9"}</span>
+                <span>v{status?.version || "3.0.10"}</span>
                 <ArrowUp className="h-2.5 w-2.5 stroke-[2.5]" />
               </button>
             ) : (
@@ -3308,7 +3340,7 @@ export default function App() {
                 data-tip-desc="点击检查 GitHub Release 新版本"
                 className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:bg-muted/80 hover:text-foreground transition-colors cursor-pointer"
               >
-                v{status?.version || "3.0.9"}
+                v{status?.version || "3.0.10"}
               </button>
             )}
           </div>
@@ -6790,7 +6822,7 @@ export default function App() {
                       <div className="flex items-center justify-between gap-2 px-3 py-2">
                         <div className="flex items-center gap-2">
                           <span className="text-muted-foreground">当前版本</span>
-                          <code className="font-mono font-semibold">v{status?.version || "3.0.9"}</code>
+                          <code className="font-mono font-semibold">v{status?.version || "3.0.10"}</code>
                           {updateInfo?.has_update && updateInfo.latest_version && (
                             <Badge variant="success" className="px-1.5 py-0 font-mono text-[10px]">
                               可升级 v{updateInfo.latest_version}

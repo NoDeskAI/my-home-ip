@@ -74,8 +74,11 @@ func (u *Updater) installVerifiedZip(ctx context.Context, tmpDir, zipPath string
 
 	u.mu.Lock()
 	u.status.Phase = "installing"
-	u.status.ProgressPct = 94
+	if u.status.ProgressPct < 94 {
+		u.status.ProgressPct = 94
+	}
 	u.status.Message = "正在原子替换 /Applications/MyHomeIP.app..."
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 
 	targetApp := u.resolveTargetAppBundlePath()
@@ -127,12 +130,14 @@ func (u *Updater) installVerifiedZip(ctx context.Context, tmpDir, zipPath string
 		u.status.ProgressPct = 100
 		u.status.HasUpdate = false
 		u.status.Message = "更新安装完成"
+		u.bumpStateSeqLocked()
 		u.mu.Unlock()
 		return nil
 	}
 	u.status.Phase = "restarting"
 	u.status.ProgressPct = 100
 	u.status.Message = "更新已完成，正在重启新版本服务与窗口..."
+	u.bumpStateSeqLocked()
 	u.mu.Unlock()
 
 	go func() {
